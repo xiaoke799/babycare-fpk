@@ -419,6 +419,10 @@ def export_all_data():
         'exported_at': datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
         'babies': []
     }
+    # 🔴 导出缺表必须可见：此前某张表 SELECT 抛异常时被静默写成 []，
+    #    用户 window.open 下载到的「全量备份」实际缺数据却毫无提示。
+    #    顶层 warnings 是新增字段，不改 babies[].{table} 结构，向后兼容。
+    export_warnings = []
 
     for baby in babies:
         baby_id = baby['id']
@@ -440,12 +444,21 @@ def export_all_data():
                         from utils import scrub_secrets_from_settings_rows
                         items = scrub_secrets_from_settings_rows(items)
                     baby_data[table] = items
-            except Exception:
+            except Exception as exc:
+                # 不再静默吞：异常记日志 + 进 warnings，用户下载文件/selftest 都能看见
+                current_app.logger.error('导出表 %s 失败（宝宝 %s）: %s', table, baby_id, exc)
                 baby_data[table] = []
+                export_warnings.append({
+                    'baby_id': baby_id, 'table': table, 'error': str(exc)
+                })
         all_data['babies'].append(baby_data)
 
+    all_data['warnings'] = export_warnings
     response = jsonify({'success': True, 'data': all_data})
     response.headers['Content-Disposition'] = 'attachment; filename=babycare-export.json'
+    if export_warnings:
+        # HTTP 层也给个信号：前端/运维脚本不解析 JSON 也能发现导出不完整
+        response.headers['X-Export-Warnings'] = str(len(export_warnings))
     return response
 
 
