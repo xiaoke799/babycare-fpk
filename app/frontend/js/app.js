@@ -11496,8 +11496,8 @@ function exportAllData() {
             const url = URL.createObjectURL(blob);
             const a = document.createElement('a');
             a.href = url;
-            // 用本地日期（getToday），不能用 toISOString().slice(0,10) —— 那是 UTC，
-            // 东八区凌晨会写到前一天，用户按文件名找备份时对不上（项目铁律）
+            // 用本地日期（getToday），不能用 UTC 日期串 —— 东八区凌晨会写到前一天，
+            // 用户按文件名找备份时对不上（项目铁律）
             const stamp = getToday().replace(/-/g, '');
             a.download = 'babycare-export-' + stamp + '.json';
             document.body.appendChild(a);
