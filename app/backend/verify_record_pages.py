@@ -42,7 +42,9 @@ from urllib.parse import urlparse, parse_qs
 BACKEND = os.path.dirname(os.path.abspath(__file__))
 FRONTEND = os.path.abspath(os.path.join(BACKEND, "..", "frontend"))
 APP_PREFIX = "/app/babycare-fpk/"
-PORT = 8921
+# 🔴 别用 8900~8999：Windows 的 excludedportrange 常整段保留给 Hyper-V/WSL，
+#    netstat 看不到监听但 bind 就是 EACCES（2026-12-12 实测 8921 中招）。
+PORT = 18081
 EDGE = r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"
 
 PASSED, FAILED = [], []
