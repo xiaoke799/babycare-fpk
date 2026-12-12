@@ -134,7 +134,36 @@ settings_bp.rows_to_list = orig_rows_to_list
 dump_and_check(False, "还原后")
 
 print()
-print("=== ④ 负向对照：静态判据对变形源码的敏感性 ===")
+print("=== ④ 前端最后一公里：warnings 必须让用户看见 ===")
+js = open(os.path.join(HERE, "..", "frontend", "js", "app.js"), encoding="utf-8").read()
+fstart = js.find("function exportAllData()")
+assert fstart > 0, "找不到 exportAllData"
+fend = js.find("\n// ==================== 批量记录", fstart)
+fbody = js[fstart:fend if fend > fstart else None]
+# 🔴 判据先剥注释：注释里写的「不用 window.open」「不能用 toISOString」
+#    是解释，不是代码；不剥就会假红（铁律：断言先剥注释再判）
+import re
+fbody = re.sub(r"/\*.*?\*/", "", fbody, flags=re.S)
+fbody = re.sub(r"//[^\n]*", "", fbody)
+chk("window.open" not in fbody,
+    "前端不再用 window.open（那样读不到 warnings）")
+chk("fetch(" in fbody and "res.json()" in fbody,
+    "前端用 fetch + 读 JSON（能拿到 warnings）")
+chk("warnings" in fbody and "showToast.warning" in fbody,
+    "有 warnings 时用醒目提示告知用户")
+chk("createObjectURL" in fbody and "a.download" in fbody,
+    "仍能把数据下载成文件（功能没丢）")
+chk("revokeObjectURL" in fbody,
+    "下载后释放 blob URL（不泄漏内存）")
+chk("getToday()" in fbody and "toISOString().slice" not in fbody,
+    "下载文件名用本地日期（不用 UTC，避免跨时区差一天）")
+chk("AbortController" in fbody and "err.name === 'AbortError'" in fbody,
+    "有超时与超时提示（大库导出可能很慢）")
+chk("showToast.error" in fbody,
+    "失败分支可见（不是静默吞）")
+
+print()
+print("=== ⑤ 负向对照：静态判据对变形源码的敏感性 ===")
 # 把源码里的 warnings 赋值删掉（模拟回到修复前），静态判据必须能看见。
 # 真正的动态负向已在 ③ 用 monkeypatch 验证（46 条 warnings + header）。
 broken_body = body.replace("all_data['warnings'] = export_warnings", "pass")

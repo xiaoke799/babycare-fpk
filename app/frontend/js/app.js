@@ -11460,8 +11460,61 @@ function drawSleepChart(dailyData) {
 // ==================== 数据导入导出 ====================
 
 function exportAllData() {
-    window.open(App.apiBase + '/api/export-all', '_blank');
+    // 不用 window.open：那样既读不到 HTTP 头、也读不到 JSON 里的 warnings，
+    // 后端发现「某张表导出失败」时用户完全无感（2026-12-12 修的静默丢表
+    // 就卡在最后一公里）。改成 fetch → 读 header/JSON → blob 下载。
     showToast('全部数据备份中...');
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 60000);
+    fetch(App.apiBase + '/api/export-all', { signal: ctrl.signal })
+        .then(async res => {
+            const ct = res.headers.get('content-type') || '';
+            if (!res.ok) {
+                // 401 时 api() 会弹登录框，但这里走独立 fetch 拿不到那套机制；
+                // 给明确提示，用户刷新页面即可走正常登录（不重复造登录重放）
+                showToast.error(res.status === 401
+                    ? '登录已过期，请刷新页面后重试'
+                    : '导出失败（HTTP ' + res.status + '）');
+                return null;
+            }
+            if (!ct.includes('application/json')) {
+                showToast.error('导出失败：服务返回的不是数据文件');
+                return null;
+            }
+            const payload = await res.json();
+            const warnings = (payload.data && payload.data.warnings) || [];
+            if (warnings.length) {
+                // 缺表必须让用户看见，不能静默下载一份残缺备份
+                const tables = warnings.map(w => w.table).filter(Boolean).join('、');
+                console.error('导出缺表:', warnings);
+                showToast.warning('导出不完整：' + warnings.length + ' 张表读取失败（' +
+                    tables + '），文件已下载但请检查');
+            } else {
+                showToast('备份已开始下载');
+            }
+            const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+            const url = URL.createObjectURL(blob);
+            const a = document.createElement('a');
+            a.href = url;
+            // 用本地日期（getToday），不能用 toISOString().slice(0,10) —— 那是 UTC，
+            // 东八区凌晨会写到前一天，用户按文件名找备份时对不上（项目铁律）
+            const stamp = getToday().replace(/-/g, '');
+            a.download = 'babycare-export-' + stamp + '.json';
+            document.body.appendChild(a);
+            a.click();
+            document.body.removeChild(a);
+            setTimeout(() => URL.revokeObjectURL(url), 1000);
+            return payload;
+        })
+        .catch(err => {
+            if (err && err.name === 'AbortError') {
+                showToast.error('导出超时，请重试');
+            } else {
+                showToast.error('导出失败，请检查网络后重试');
+            }
+            console.error('导出失败:', err);
+        })
+        .finally(() => clearTimeout(timer));
 }
 
 // ==================== 批量记录 ====================
