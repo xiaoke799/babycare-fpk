@@ -1,17 +1,19 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""门禁：Token 状态读取失败不得被伪装成「未配置」（前端静默失败类）。
+"""门禁：状态读取失败不得被伪装成正常状态（前端静默失败类）。
 
 背景（2026-12-13）：
     loadIntegrationTokenStatus / loadWebhookTokenStatus 原本 catch(() => {}) 静默吞掉。
     接口失败（网络/权限）时界面照旧显示「未配置」，用户据此去「重新生成 Token」，
     把 Home Assistant / 床头按钮正在用的 Token 覆盖掉 —— 静默失败诱导了破坏性操作。
-    修法：catch 内如实显示「状态读取失败（请刷新重试，勿据此重新生成）」。
+    loadAutoBackupConfig 同型：状态元素初始 HTML 就是「未启用」，读取失败时停在那里，
+    让用户以为自动备份没开（实际可能开着）。
+    修法：catch 内 console.error + 如实显示「状态读取失败」，绝不显示正常态文案。
 
 判据（静态 + 负向对照）：
-  1. 两个状态函数都存在，且 then 分支仍正确显示「已配置/未配置」；
-  2. 各自的 catch 块内：出现「读取...失败」字样 + console.error + 「勿据此重新生成」；
-  3. catch 块内**不得**出现「未配置」（失败态绝不能伪装成未配置）；
+  1. 三个状态函数都存在，then 分支仍正确显示正常状态；
+  2. 各自 catch 块含 console.error + 「状态读取失败」（Token 还要求「勿据此重新生成」）；
+  3. catch 块内**不得**出现被伪装的正常态文案（未配置 / 未启用）；
   4. 负向对照：把 catch 块抹成空 catch，判据必须转红（证明不是恒真）。
 """
 import os
@@ -87,31 +89,39 @@ def extract_catch(fn, clean=True):
 
 print('=== ① 静态判据 ===')
 js = read(APP_JS)
+# (函数名, 标签, then 分支必含特征, catch 必含特征, catch 禁止的伪装文案)
 FUNCS = [
-    ('loadIntegrationTokenStatus', '集成 Token', '智能家居 Token'),
-    ('loadWebhookTokenStatus', 'Webhook Token', 'Webhook Token'),
+    ('loadIntegrationTokenStatus', '集成 Token',
+     ['智能家居 Token：已配置', '智能家居 Token：未配置'],
+     ['console.error', '状态读取失败', '勿据此重新生成'], '未配置'),
+    ('loadWebhookTokenStatus', 'Webhook Token',
+     ['Webhook Token：已配置', 'Webhook Token：未配置'],
+     ['console.error', '状态读取失败', '勿据此重新生成'], '未配置'),
+    ('loadAutoBackupConfig', '自动备份配置',
+     ['statusEl.textContent'],  # then 分支正常写状态
+     ['console.error', '状态读取失败'], '未启用'),
 ]
-for fname, label, shown in FUNCS:
+for fname, label, must_have, catch_must, masked_text in FUNCS:
     fn = extract_function(js, fname)
     check(fn is not None, f'{label} 状态函数存在')
     if not fn:
         continue
-    check(shown + '：已配置' in fn and shown + '：未配置' in fn,
-          f'{label} then 分支仍正确显示已配置/未配置')
+    check(all(x in fn for x in must_have),
+          f'{label} then 分支仍正确显示正常状态')
     catch = extract_catch(fn)
     check(catch is not None, f'{label} 有 catch 分支')
     if not catch:
         continue
-    check('console.error' in catch, f'{label} catch 有日志', catch[:80])
-    check('状态读取失败' in catch, f'{label} catch 如实提示读取失败', catch[:80])
-    check('勿据此重新生成' in catch, f'{label} catch 提示勿重新生成', catch[:80])
-    check('未配置' not in catch, f'{label} catch 不把失败伪装成未配置', catch[:80])
+    for token in catch_must:
+        check(token in catch, f'{label} catch 含「{token}」', catch[:80])
+    check(masked_text not in catch,
+          f'{label} catch 不把失败伪装成「{masked_text}」', catch[:80])
 
-# 负向对照：把两个 catch 回调体抹空后，判据必须转红。
+# 负向对照：把三个 catch 回调体抹空后，判据必须转红。
 print()
 print('=== ② 负向对照（把 catch 抹空，判据须转红）===')
 mutated = js
-for fname, _, _ in FUNCS:
+for fname, *_ in FUNCS:
     fn = extract_function(mutated, fname)
     if not fn:
         continue
@@ -121,13 +131,13 @@ for fname, _, _ in FUNCS:
     mutated = mutated.replace(catch, '() => {}', 1)
 
 neg_red = False
-for fname, label, shown in FUNCS:
+for fname, _, _, catch_must, _ in FUNCS:
     fn = extract_function(mutated, fname)
     catch = extract_catch(fn) if fn else None
     if catch is None:
         continue
-    # 抹空后：日志/失败提示/勿重生成 三条都应消失
-    if 'console.error' in catch or '状态读取失败' in catch or '勿据此重新生成' in catch:
+    # 抹空后：catch 必含的特征应全部消失
+    if any(token in catch for token in catch_must):
         neg_red = False
         break
     neg_red = True

@@ -14926,7 +14926,16 @@ function loadAutoBackupConfig() {
         }
         if (autoTag) autoTag.style.display = data.last_run ? 'inline' : 'none';
     })
-    .catch(err => console.error('加载自动备份配置失败:', err));
+    .catch(err => {
+        // 🔴 读取失败不能停在初始的「未启用」（2026-12-13）：
+        //    状态元素初始 HTML 就是「未启用」，接口失败时用户会以为自动备份没开，
+        //    实际可能正开着。如实显示失败，别让人按错误状态做判断。
+        console.error('加载自动备份配置失败:', err);
+        const statusEl = document.getElementById('autoBackupStatus');
+        if (statusEl) statusEl.textContent = '自动备份状态读取失败（请刷新重试）';
+        const autoTag = document.getElementById('backupAutoTag');
+        if (autoTag) autoTag.style.display = 'none';
+    });
 }
 
 function downloadBackup(filename) {
