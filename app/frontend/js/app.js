@@ -14611,7 +14611,15 @@ function loadIntegrationTokenStatus() {
         if (!el) return;
         const ok = !!(res && res.data && res.data.configured);
         el.textContent = ok ? '智能家居 Token：已配置（明文仅生成时显示）' : '智能家居 Token：未配置';
-    }).catch(() => {});
+    }).catch(err => {
+        // 🔴 读取失败不能被伪装成「未配置」（2026-12-13）：
+        //    网络/权限问题也会走到这里。若照旧显示「未配置」，用户会以为真没配，
+        //    于是去重生成 Token —— 把已经配好、Home Assistant 正在用的 Token 覆盖掉。
+        //    失败就是失败，如实显示，不诱导破坏性操作。
+        console.error('读取集成 Token 状态失败:', err);
+        const el = document.getElementById('integrationTokenStatus');
+        if (el) el.textContent = '智能家居 Token：状态读取失败（请刷新重试，勿据此重新生成）';
+    });
 }
 
 function generateIntegrationToken() {
@@ -21121,7 +21129,12 @@ function loadWebhookTokenStatus() {
     api('/api/settings/webhook-token').then(res => {
         const on = res && res.success && res.data && res.data.configured;
         el.textContent = on ? 'Webhook Token：已配置' : 'Webhook Token：未配置';
-    }).catch(() => {});
+    }).catch(err => {
+        // 🔴 同集成 Token：读取失败不能伪装成「未配置」，否则用户会去重生成、
+        //    覆盖掉床头按钮/自动化脚本正在用的 Token。如实显示失败。
+        console.error('读取 Webhook Token 状态失败:', err);
+        el.textContent = 'Webhook Token：状态读取失败（请刷新重试，勿据此重新生成）';
+    });
 }
 
 function generateWebhookToken() {
