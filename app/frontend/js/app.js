@@ -14236,8 +14236,20 @@ function importDataToServer(data) {
     .then(r => r.json())
     .then(res => {
         if (res.success) {
-            const total = Object.values(res.imported).reduce((a, b) => a + b, 0);
-            showDataTip(`导入成功！共导入 ${total} 条记录`, 'success');
+            const total = Object.values(res.imported || {}).reduce((a, b) => a + b, 0);
+            // 🔴 后端即使部分失败也返回 success:true（失败数在 res.failed）。
+            //    旧版这里只看 success 就报「导入成功」，把失败藏了起来 ——
+            //    用户以为数据全进去了，实际丢了却不知道（同「导出 warnings」那类静默失败）。
+            const failed = res.failed || {};
+            const failedCount = Object.values(failed).reduce((a, b) => a + b, 0);
+            if (failedCount > 0) {
+                const names = Object.keys(failed).join('、');
+                console.error('导入部分失败:', failed);
+                showDataTip(`导入完成，但有 ${failedCount} 条失败（${names}）` +
+                    `，成功 ${total} 条；请检查后重试`, 'error');
+            } else {
+                showDataTip(`导入成功！共导入 ${total} 条记录`, 'success');
+            }
             // 刷新当前页面数据
             if (typeof loadDashboard === 'function') loadDashboard();
         } else {
