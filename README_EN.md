@@ -85,6 +85,9 @@ BabyCare (育儿宝) is a native NAS parenting app for the fnOS platform (by fnO
 
 ### ⏱️ Tools
 - Feeding timer, sleep timer (can auto-create records on stop)
+- **12/24-hour time format**: switch under "Settings → General → Time format".
+  Time entry uses an in-app control independent of the device's system clock format —
+  setting a tablet to 12-hour mode will not bring back an AM/PM picker
 - Soothing sounds (synthesised locally, no external audio files)
 - **Family members & recorder**: tag who logged each record
 - **Daily milk target**: estimated from age and weight, or customised to a

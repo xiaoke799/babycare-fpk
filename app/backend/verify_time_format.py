@@ -28,6 +28,8 @@ APP_JS = os.path.join(ROOT, 'app', 'frontend', 'js', 'app.js')
 INDEX = os.path.join(ROOT, 'app', 'frontend', 'index.html')
 MAIN_CSS = os.path.join(ROOT, 'app', 'frontend', 'css', 'main.css')
 SETTINGS_PY = os.path.join(ROOT, 'app', 'backend', 'blueprints', 'settings.py')
+README = os.path.join(ROOT, 'README.md')
+README_EN = os.path.join(ROOT, 'README_EN.md')
 EDGE = r'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe'
 
 FAILURES = []
@@ -52,23 +54,41 @@ idx = read(INDEX)
 css = read(MAIN_CSS)
 setpy = read(SETTINGS_PY)
 
-check("定义 customElements 'time-field'", "customElements.define('time-field'" in js)
-check('value 接口归一成 T 格式', "padStart(2, '0')}:${m[3]}" in js)
-check('升级函数保留 data-field', 'old.type = \'hidden\'' in js and 'data-field' in js)
-check('MutationObserver 自动升级动态弹窗', 'new MutationObserver(() => window.upgradeTimeFields(document))' in js)
-check('时制事件广播', "new Event('time-format-changed')" in js)
-check('设置页有时间格式下拉', 'id="settingsTimeFormat"' in idx)
-check('loadSettings 读取 time_format', 'settings.time_format' in js)
-check('保存设置写入 time_format', 'time_format: document.getElementById' in js)
-check('formatClock 显示格式化已定义', 'function formatClock(v)' in js)
-check('时间线显示走 formatClock', 'formatClock(event.time)' in js)
-check('后端 settings 通用 kv 可存 time_format（无需白名单）',
-      'INSERT OR REPLACE INTO settings' in setpy)
-check('CSS 有 time-field 布局', 'time-field .tf-root' in css and '.batch-record-row time-field' in css)
+# ⚠ check 签名是 check(ok, name, detail)——条件在前，判据名在后。
+#   曾经这里全写成 check('判据名', 条件)，非空字符串恒为 truthy，导致静态判据全假绿
+#   （负向注入后仍"全部通过"才暴露）。修参数顺序是假绿类缺陷的标准修法。
+check("customElements.define('time-field'" in js, "定义 customElements 'time-field'")
+check("padStart(2, '0')}:${m[3]}" in js, 'value 接口归一成 T 格式')
+check('old.type = \'hidden\'' in js and 'data-field' in js, '升级函数保留 data-field')
+check('new MutationObserver(() => window.upgradeTimeFields(document))' in js,
+      'MutationObserver 自动升级动态弹窗')
+check("new Event('time-format-changed')" in js, '时制事件广播')
+check('id="settingsTimeFormat"' in idx, '设置页有时间格式下拉')
+check('settings.time_format' in js, 'loadSettings 读取 time_format')
+check('time_format: document.getElementById' in js, '保存设置写入 time_format')
+check('function formatClock(v)' in js, 'formatClock 显示格式化已定义')
+check('formatClock(event.time)' in js, '时间线显示走 formatClock')
+check('INSERT OR REPLACE INTO settings' in setpy,
+      '后端 settings 通用 kv 可存 time_format（无需白名单）')
+check('time-field .tf-root' in css and '.batch-record-row time-field' in css,
+      'CSS 有 time-field 布局')
 
-# 判据负向对照：静态文本删掉拉取逻辑后必须能看见（证明判据不是恒真）
+# 文档可发现性：功能加好但 README 不提，用户照样找不到设置入口（最初的痛点）。
+readme = read(README)
+readme_en = read(README_EN)
+check('时间格式' in readme and '通用偏好' in readme, 'README 中文记录时间格式设置入口')
+check('12/24-hour' in readme_en and 'Time format' in readme_en,
+      'README_EN 记录 12/24-hour 设置入口')
+
+# 判据负向对照：证明「loadSettings 读取 time_format」这条判据不是恒真。
+# ⚠ 不能只 check('settings.time_format' not in mutated)——那验证的是字符串替换生效，
+#   永远为真，是假判据。必须把注入后的文本喂回「同一条正向判据的判定式」，断言它变 False。
 mutated = js.replace('settings.time_format', 'settings._not_time_format')
-check('负向对照：删掉 time_format 读取后判据转红', 'settings.time_format' not in mutated)
+original_check = 'settings.time_format' in js
+mutated_check = 'settings.time_format' in mutated
+check(original_check and not mutated_check,
+      '负向对照：删掉 time_format 读取后正向判据由真转假',
+      f'original={original_check} mutated={mutated_check}')
 
 # ---------- ② 真浏览器 E2E ----------
 print()
@@ -157,7 +177,7 @@ __CONTROL__
         dom = read(outf)
         m = re.search(r'<pre id="result">(.*?)</pre>', dom, re.S)
         result = htmlmod.unescape(m.group(1)) if m else ''
-        check('E2E 探针跑完（DONE）', 'DONE' in result, result[:200])
+        check('DONE' in result, 'E2E 探针跑完（DONE）', result[:200])
         for ln in result.splitlines():
             if ln.startswith('[FAIL]') or ln.startswith('[EXCEPTION]'):
                 FAILURES.append('E2E: ' + ln)
