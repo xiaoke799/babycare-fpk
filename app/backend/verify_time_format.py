@@ -1,0 +1,173 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""门禁：记录时间支持应用内 12/24 小时制设置（不随设备系统设置变化）。
+
+背景（2026-12-13）：
+    用户在 Android 平板把系统时间设成 12 小时后，录入框弹出的原生滚轮也是 12 小时制
+    （AM/PM）。实测 lang 属性无效——原生 <input type=datetime-local> 的时制由设备系统决定，
+    网页无法覆盖。方案：自定义元素 <time-field> 保持与原生一致的 value 接口
+    （'YYYY-MM-DDTHH:MM'），内部用日期框 + 时/分下拉 + 上午/下午自绘。
+
+本门禁做两类验证（都必要）：
+  ① 静态判据：控件定义、设置项接线（前端下拉 / loadSettings / 保存 / 广播）、
+     显示层 formatClock、CSS 存在。防止"写了控件但没接进设置页"这种半吊子修复。
+  ② 真浏览器 E2E：抽取 app.js 的控件代码，用 Edge 无头加载，断言升级/时制切换/
+     12↔24 换算/value 往返/动态插入回填。静态判据证明不了这些行为真的能跑。
+
+⚠ Edge 无头 --dump-dom 在 Windows 上 stdout 要靠重定向到文件才拿得到。
+"""
+import os
+import re
+import sys
+import html as htmlmod
+import tempfile
+import subprocess
+
+ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
+APP_JS = os.path.join(ROOT, 'app', 'frontend', 'js', 'app.js')
+INDEX = os.path.join(ROOT, 'app', 'frontend', 'index.html')
+MAIN_CSS = os.path.join(ROOT, 'app', 'frontend', 'css', 'main.css')
+SETTINGS_PY = os.path.join(ROOT, 'app', 'backend', 'blueprints', 'settings.py')
+EDGE = r'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe'
+
+FAILURES = []
+
+
+def check(ok, name, detail=''):
+    print('  [%s] %s%s' % ('ok' if ok else 'FAIL', name, '' if ok else ' <-- ' + str(detail)))
+    if not ok:
+        FAILURES.append(name)
+    return ok
+
+
+def read(p):
+    with open(p, encoding='utf-8') as f:
+        return f.read()
+
+
+# ---------- ① 静态判据 ----------
+print('=== ① 静态接线判据 ===')
+js = read(APP_JS)
+idx = read(INDEX)
+css = read(MAIN_CSS)
+setpy = read(SETTINGS_PY)
+
+check("定义 customElements 'time-field'", "customElements.define('time-field'" in js)
+check('value 接口归一成 T 格式', "padStart(2, '0')}:${m[3]}" in js)
+check('升级函数保留 data-field', 'old.type = \'hidden\'' in js and 'data-field' in js)
+check('MutationObserver 自动升级动态弹窗', 'new MutationObserver(() => window.upgradeTimeFields(document))' in js)
+check('时制事件广播', "new Event('time-format-changed')" in js)
+check('设置页有时间格式下拉', 'id="settingsTimeFormat"' in idx)
+check('loadSettings 读取 time_format', 'settings.time_format' in js)
+check('保存设置写入 time_format', 'time_format: document.getElementById' in js)
+check('formatClock 显示格式化已定义', 'function formatClock(v)' in js)
+check('时间线显示走 formatClock', 'formatClock(event.time)' in js)
+check('后端 settings 通用 kv 可存 time_format（无需白名单）',
+      'INSERT OR REPLACE INTO settings' in setpy)
+check('CSS 有 time-field 布局', 'time-field .tf-root' in css and '.batch-record-row time-field' in css)
+
+# 判据负向对照：静态文本删掉拉取逻辑后必须能看见（证明判据不是恒真）
+mutated = js.replace('settings.time_format', 'settings._not_time_format')
+check('负向对照：删掉 time_format 读取后判据转红', 'settings.time_format' not in mutated)
+
+# ---------- ② 真浏览器 E2E ----------
+print()
+print('=== ② 真浏览器 E2E（Edge 无头） ===')
+if not os.path.exists(EDGE):
+    check(False, 'Edge 可执行文件存在', EDGE)
+else:
+    # 抽取 App 定义 + defineTimeField IIFE + formatClock（app.js 第 6..235 行区间）
+    lines = js.splitlines()
+    start = next((i for i, l in enumerate(lines) if l.startswith('const App = {')), None)
+    end = next((i for i, l in enumerate(lines) if l.startswith('// ==================== 工具函数')), None)
+    if start is None or end is None or end <= start:
+        check(False, '能定位控件代码区间', f'start={start} end={end}')
+    else:
+        control_code = '\n'.join(lines[start:end])
+        probe_html = '''<!DOCTYPE html><html lang="zh-CN"><head><meta charset="UTF-8"></head><body>
+<input type="datetime-local" id="fStart" value="2026-12-13T14:30" data-field="start_time">
+<input type="datetime-local" id="fEnd" value="2026-12-13T09:05">
+<div id="dyn"></div>
+<pre id="result">RUNNING</pre>
+<script>
+__CONTROL__
+</script>
+<script>
+(function(){
+  var out=[];
+  function chk(n,c,d){out.push((c?'[OK] ':'[FAIL] ')+n+(c?'':' :: '+d));}
+  try{
+    var tfs=document.querySelectorAll('time-field');
+    chk('原生框全部升级', tfs.length===2, 'count='+tfs.length);
+    var tf=document.getElementById('fStart');
+    chk('time-field 接管 id', !!tf && tf.tagName==='TIME-FIELD', tf&&tf.tagName);
+    var hidden=document.querySelector('input[type=hidden][data-field=start_time]');
+    chk('data-field 承载到 hidden', !!hidden, hidden?hidden.value:'missing');
+    chk('24h 下拉 00-23', tf._hour.options.length===24, 'opts='+tf._hour.options.length);
+    chk('24h 隐藏上午下午', tf._ampm.style.display==='none', tf._ampm.style.display);
+    chk('value 往返 14:30', tf.value==='2026-12-13T14:30', tf.value);
+    chk('hidden 与 value 同步', hidden.value===tf.value, hidden.value);
+    tf._hour.value='09'; tf._hour.dispatchEvent(new Event('change',{bubbles:true}));
+    chk('改小时写回 value', tf.value==='2026-12-13T09:30', tf.value);
+    App.timeFormat='12h'; window.dispatchEvent(new Event('time-format-changed'));
+    chk('12h 下拉 1-12', tf._hour.options.length===12, 'opts='+tf._hour.options.length);
+    chk('12h 显示上午下午', tf._ampm.style.display!=='none', tf._ampm.style.display);
+    chk('12h 09:30 显示上午9', tf._hour.value==='9'&&tf._ampm.value==='AM', tf._hour.value+' '+tf._ampm.value);
+    tf._hour.value='3'; tf._ampm.value='PM'; tf._hour.dispatchEvent(new Event('change',{bubbles:true}));
+    chk('12h 下午3点存 15:30', tf.value==='2026-12-13T15:30', tf.value);
+    tf.value='2026-12-13T00:10'; tf.refresh();
+    chk('午夜 00:10 显示上午12', tf._hour.value==='12'&&tf._ampm.value==='AM', tf._hour.value+' '+tf._ampm.value);
+    var f24=(App.timeFormat='24h', formatClock('2026-12-13 14:30:00'));
+    chk('formatClock 24h', f24==='14:30', f24);
+    App.timeFormat='12h';
+    var f12=formatClock('2026-12-13 14:30:00');
+    chk('formatClock 12h', f12==='下午 2:30', f12);
+    // 动态插入 + 后置回填（编辑弹窗时序）
+    document.getElementById('dyn').innerHTML='<input type="datetime-local" id="dyn1" value="2026-06-01T20:15" data-field="start_time">';
+    setTimeout(function(){
+      var d=document.getElementById('dyn1');
+      chk('动态插入自动升级', !!d&&d.tagName==='TIME-FIELD', d?d.tagName:'missing');
+      if(d&&d.tagName==='TIME-FIELD'){
+        d.value='2026-07-02T08:45';
+        chk('后置 value 回填生效', d.value==='2026-07-02T08:45', d.value);
+        // 此时 App.timeFormat 已被前面的用例切到 12h：hour 下拉是 8（非 08），min 仍是 45
+        chk('回填同步下拉(12h)', d._hour.value==='8'&&d._min.value==='45'&&d._ampm.value==='AM',
+            d._hour.value+':'+d._min.value+' '+d._ampm.value);
+      }
+      document.getElementById('result').textContent=out.join('\\n')+'\\nDONE';
+    },120);
+  }catch(e){
+    out.push('[EXCEPTION] '+e.message);
+    document.getElementById('result').textContent=out.join('\\n')+'\\nDONE';
+  }
+  document.getElementById('result').textContent=out.join('\\n');
+})();
+</script></body></html>'''.replace('__CONTROL__', control_code)
+
+        tmpdir = tempfile.mkdtemp(prefix='tf_gate_')
+        page = os.path.join(tmpdir, 'tf.html')
+        outf = os.path.join(tmpdir, 'dom.html')
+        with open(page, 'w', encoding='utf-8') as f:
+            f.write(probe_html)
+        with open(outf, 'w', encoding='utf-8') as fout:
+            subprocess.run([EDGE, '--headless=new', '--disable-gpu', '--no-sandbox',
+                            '--virtual-time-budget=4000', '--dump-dom',
+                            'file:///' + page.replace('\\', '/')],
+                           stdout=fout, stderr=subprocess.DEVNULL, timeout=90)
+        dom = read(outf)
+        m = re.search(r'<pre id="result">(.*?)</pre>', dom, re.S)
+        result = htmlmod.unescape(m.group(1)) if m else ''
+        check('E2E 探针跑完（DONE）', 'DONE' in result, result[:200])
+        for ln in result.splitlines():
+            if ln.startswith('[FAIL]') or ln.startswith('[EXCEPTION]'):
+                FAILURES.append('E2E: ' + ln)
+            elif ln.startswith('[OK]'):
+                print('        ' + ln)
+
+print()
+if FAILURES:
+    print('FAIL: %d 项' % len(FAILURES))
+    for f in FAILURES:
+        print('  - ' + f)
+    sys.exit(1)
+print('全部通过')

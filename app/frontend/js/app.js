@@ -12,6 +12,222 @@ const App = {
     apiBase: (window.GATEWAY_PREFIX || '')  // 网关前缀（fnOS 平台转发时自动检测）
 };
 
+// ==================== 自绘时间录入控件（12/24 小时制可切换）====================
+// 原生 <input type="datetime-local"> 的 12/24 小时显示由设备系统设置决定，网页无法覆盖
+// （实测 lang 属性无效，Android 平板系统设 12 小时就弹 AM/PM 滚轮）。
+// 这里用自定义元素保持与原生完全一致的 value 接口（'YYYY-MM-DDTHH:MM'），
+// 让所有 collectXxx / 回填逻辑零改动；内部用「日期框 + 时/分下拉 + 上午/下午」自绘。
+// 时制由 App.timeFormat 决定，与设备系统设置彻底解耦。
+(function defineTimeField() {
+    let _initFmt = '24h';
+    try { _initFmt = localStorage.getItem('babycare_time_format') || '24h'; } catch (e) { /* 隐私模式忽略 */ }
+    App.timeFormat = (_initFmt === '12h') ? '12h' : '24h';
+
+    if (!window.customElements || customElements.get('time-field')) return;
+
+    // 归一成 'YYYY-MM-DDTHH:MM'；同时接受带空格/秒的库内格式
+    function norm(v) {
+        if (v == null || v === '') return '';
+        const m = /^(\d{4}-\d{2}-\d{2})[T ](\d{1,2}):(\d{2})(?::\d{2})?/.exec(String(v).trim());
+        return m ? `${m[1]}T${m[2].padStart(2, '0')}:${m[3]}` : '';
+    }
+    function use12() { return App.timeFormat === '12h'; }
+
+    class TimeField extends HTMLElement {
+        static get observedAttributes() { return ['value']; }
+        constructor() { super(); this._value = ''; this._built = false; this._last12 = null; }
+
+        connectedCallback() {
+            if (this._built) return;
+            this._built = true;
+            this._value = norm(this.getAttribute('value'));
+            this._render();
+        }
+
+        attributeChangedCallback(name, oldV, newV) {
+            if (name !== 'value' || !this._built) return;
+            const nv = norm(newV);
+            if (nv !== this._value) { this._value = nv; this._syncUI(); }
+        }
+
+        get value() { return this._value; }
+        set value(v) {
+            const nv = norm(v);
+            if (nv === this._value) return;
+            this._value = nv;
+            this._syncUI();
+        }
+
+        _render() {
+            this.innerHTML = '';
+            // 承载 input：优先复用升级时被降级的原生 input（保留其 data-field 与已绑事件），
+            // 否则新建一个 hidden input。它的 value 始终是标准 datetime-local 格式。
+            if (this._carrier) {
+                this._hidden = this._carrier;
+            } else {
+                const h = document.createElement('input');
+                h.type = 'hidden';
+                if (this.hasAttribute('data-field')) h.setAttribute('data-field', this.getAttribute('data-field'));
+                this.appendChild(h);
+                this._hidden = h;
+            }
+
+            const root = document.createElement('span');
+            root.className = 'tf-root';
+
+            const date = document.createElement('input');
+            date.type = 'date';
+            date.className = 'tf-date';
+            date.setAttribute('aria-label', '日期');
+            date.addEventListener('change', () => this._onInternal());
+
+            const hour = document.createElement('select');
+            hour.className = 'tf-hour';
+            hour.setAttribute('aria-label', '时');
+            hour.addEventListener('change', () => this._onInternal());
+
+            const colon = document.createElement('span');
+            colon.className = 'tf-colon';
+            colon.textContent = ':';
+
+            const min = document.createElement('select');
+            min.className = 'tf-min';
+            min.setAttribute('aria-label', '分');
+            min.addEventListener('change', () => this._onInternal());
+
+            const ampm = document.createElement('select');
+            ampm.className = 'tf-ampm';
+            ampm.setAttribute('aria-label', '上午或下午');
+            ampm.addEventListener('change', () => this._onInternal());
+
+            root.appendChild(date);
+            root.appendChild(hour);
+            root.appendChild(colon);
+            root.appendChild(min);
+            root.appendChild(ampm);
+            this.appendChild(root);
+
+            this._date = date; this._hour = hour; this._min = min; this._ampm = ampm;
+            for (let m = 0; m < 60; m++) {
+                const o = document.createElement('option');
+                o.value = String(m).padStart(2, '0');
+                o.textContent = o.value;
+                min.appendChild(o);
+            }
+            this._syncUI();
+        }
+
+        _fillHour() {
+            if (this._last12 === use12()) return;   // 时制没变就不重建，保住用户当前选中
+            this._last12 = use12();
+            const hour = this._hour, ampm = this._ampm;
+            hour.innerHTML = '';
+            if (use12()) {
+                for (let h = 1; h <= 12; h++) {
+                    const o = document.createElement('option');
+                    o.value = String(h); o.textContent = String(h); hour.appendChild(o);
+                }
+                ampm.innerHTML = '<option value="AM">上午</option><option value="PM">下午</option>';
+                ampm.style.display = '';
+            } else {
+                for (let h = 0; h < 24; h++) {
+                    const o = document.createElement('option');
+                    o.value = String(h).padStart(2, '0'); o.textContent = o.value; hour.appendChild(o);
+                }
+                ampm.style.display = 'none';
+                ampm.innerHTML = '';
+            }
+        }
+
+        _syncUI() {
+            if (!this._built || !this._hidden) return;
+            this._fillHour();
+            this._hidden.value = this._value;
+            if (!this._value) { this._date.value = ''; return; }
+            const [d, hm] = this._value.split('T');
+            const hh = hm.slice(0, 2), mm = hm.slice(3, 5);
+            this._date.value = d;
+            this._min.value = mm;
+            if (use12()) {
+                let h = parseInt(hh, 10);
+                this._ampm.value = h >= 12 ? 'PM' : 'AM';
+                h = h % 12; if (h === 0) h = 12;
+                this._hour.value = String(h);
+            } else {
+                this._hour.value = hh;
+            }
+        }
+
+        _onInternal() {
+            const d = this._date.value;
+            if (!d) { this.value = ''; return; }
+            const mm = this._min.value || '00';
+            let hh;
+            if (use12()) {
+                let h = parseInt(this._hour.value, 10) || 12;
+                if (this._ampm.value === 'PM' && h < 12) h += 12;
+                if (this._ampm.value === 'AM' && h === 12) h = 0;
+                hh = String(h).padStart(2, '0');
+            } else {
+                hh = this._hour.value || '00';
+            }
+            this.value = `${d}T${hh}:${mm}`;
+            // 让外层（如批量记录的 change 收集）照常收到变化
+            this._hidden.dispatchEvent(new Event('change', { bubbles: true }));
+        }
+
+        refresh() { this._syncUI(); }
+    }
+    customElements.define('time-field', TimeField);
+
+    // 把原生 datetime-local 原地降级为 hidden（保留 id/data-field/事件），前面插入 time-field 接管 UI。
+    window.upgradeTimeFields = function (root) {
+        const scope = root || document;
+        const found = [];
+        if (scope.matches && scope.matches('input[type="datetime-local"]')) found.push(scope);
+        if (scope.querySelectorAll) scope.querySelectorAll('input[type="datetime-local"]').forEach(el => found.push(el));
+        found.forEach(old => {
+            if (old.dataset.tfUpgraded) return;
+            const tf = document.createElement('time-field');
+            ['class', 'title'].forEach(k => { if (old.hasAttribute(k)) tf.setAttribute(k, old.getAttribute(k)); });
+            tf.setAttribute('value', old.value || '');
+            if (old.id) { tf.id = old.id; old.removeAttribute('id'); }   // id 归 time-field，供 getElementById 取值
+            old.removeAttribute('required');                             // 校验由各 collectXxx 手工负责
+            old.type = 'hidden';                                         // 保留 data-field 与已绑 change 监听
+            old.dataset.tfUpgraded = '1';
+            tf._carrier = old;
+            old.parentNode && old.parentNode.insertBefore(tf, old);
+        });
+    };
+
+    window.refreshTimeFields = function () {
+        document.querySelectorAll('time-field').forEach(el => { if (el.refresh) el.refresh(); });
+    };
+    window.addEventListener('time-format-changed', () => window.refreshTimeFields());
+
+    function boot() { window.upgradeTimeFields(document); }
+    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot);
+    else boot();
+
+    // 动态插入的弹窗/批量行同样自动升级（微任务时机，晚于同步的 .value= 回填）
+    new MutationObserver(() => window.upgradeTimeFields(document))
+        .observe(document.documentElement, { childList: true, subtree: true });
+})();
+
+/** 按用户设置把库内时间格式化为时钟显示：24h → '14:30'，12h → '下午 2:30' */
+function formatClock(v) {
+    if (v == null || v === '') return '';
+    const m = /(\d{1,2}):(\d{2})/.exec(String(v));
+    if (!m) return String(v);
+    let h = parseInt(m[1], 10), mm = m[2];
+    if (App.timeFormat === '12h') {
+        const ap = h >= 12 ? '下午' : '上午';
+        h = h % 12; if (h === 0) h = 12;
+        return `${ap} ${h}:${mm}`;
+    }
+    return `${String(h).padStart(2, '0')}:${mm}`;
+}
+
 // ==================== 工具函数 ====================
 
 /**
@@ -1019,7 +1235,7 @@ function initMascot() {
         }
         const ts = document.createElement('span');
         ts.className = 'chat-msg-time';
-        ts.textContent = new Date().toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' });
+        ts.textContent = formatClock(nowLocalStr());
         wrap.appendChild(ts);
         chatBody.appendChild(wrap);
         chatBody.scrollTop = chatBody.scrollHeight;
@@ -4823,7 +5039,7 @@ function markSkinOnLatest(skinCondition) {
             showToast.warning('还没有换尿布记录，先记录一次再来标注');
             return;
         }
-        const when = latest.change_time ? String(latest.change_time).slice(11, 16) : '';
+        const when = latest.change_time ? formatClock(latest.change_time) : '';
         api(`/api/babies/${App.currentBaby}/diaper/${latest.id}`, {
             method: 'PUT',
             body: JSON.stringify({
@@ -6434,7 +6650,7 @@ const TIMELINE_TYPE_MAP = {
 function timelineItemHtml(event) {
     const t = TIMELINE_TYPE_MAP[event.type] || { icon: '记', class: '', title: () => '记录' };
     const detail = getTimelineDetail(event);
-    const time = event.time ? String(event.time).substring(11, 16) : '';
+    const time = event.time ? formatClock(event.time) : '';
     return `
         <div class="timeline-item">
             <div class="timeline-icon ${t.class}">${t.icon}</div>
@@ -7774,11 +7990,22 @@ function loadSettings() {
         const heightEl = document.getElementById('settingsHeightUnit');
         const tempEl = document.getElementById('settingsTempUnit');
         const sizeEl = document.getElementById('settingsPageSize');
+        const fmtEl = document.getElementById('settingsTimeFormat');
 
         if (weightEl && settings.weight_unit) weightEl.value = settings.weight_unit;
         if (heightEl && settings.height_unit) heightEl.value = settings.height_unit;
         if (tempEl && settings.temp_unit) tempEl.value = settings.temp_unit;
         if (sizeEl && settings.page_size) sizeEl.value = settings.page_size;
+
+        // 时间格式：后端为准；后端未保存过时沿用本地（首启默认值），再同步三处
+        let stored = '24h';
+        try { stored = localStorage.getItem('babycare_time_format') || '24h'; } catch (e) { /* 隐私模式忽略 */ }
+        const fmt = (settings.time_format === '12h' || settings.time_format === '24h')
+            ? settings.time_format : stored;
+        App.timeFormat = fmt;
+        try { localStorage.setItem('babycare_time_format', fmt); } catch (e) { /* 隐私模式忽略 */ }
+        if (fmtEl) fmtEl.value = fmt;
+        if (typeof refreshTimeFields === 'function') refreshTimeFields();
     });
     // 加载"保持登录状态"设置（默认关闭）
     const keepLogin = localStorage.getItem('babycare_keep_login') === '1';
@@ -7794,7 +8021,8 @@ function initSettings() {
                 weight_unit: document.getElementById('settingsWeightUnit')?.value || 'kg',
                 height_unit: document.getElementById('settingsHeightUnit')?.value || 'cm',
                 temp_unit: document.getElementById('settingsTempUnit')?.value || '°C',
-                page_size: document.getElementById('settingsPageSize')?.value || '20'
+                page_size: document.getElementById('settingsPageSize')?.value || '20',
+                time_format: document.getElementById('settingsTimeFormat')?.value || '24h'
             };
 
             api('/api/settings', {
@@ -7808,6 +8036,11 @@ function initSettings() {
                 }
                 const tip = document.getElementById('settingsTip');
                 if (res.success) {
+                    // 时间格式立即生效：同步内存 + localStorage + 广播给所有 time-field
+                    const fmt = data.time_format === '12h' ? '12h' : '24h';
+                    App.timeFormat = fmt;
+                    try { localStorage.setItem('babycare_time_format', fmt); } catch (e) { /* 隐私模式忽略 */ }
+                    window.dispatchEvent(new Event('time-format-changed'));
                     if (tip) {
                         tip.textContent = '设置已保存';
                         tip.style.display = 'block';
@@ -16802,7 +17035,7 @@ function showActivityLogsModal(activityId, logs) {
                                 <div class="activity-log-item">
                                     <div class="log-header">
                                         <span class="log-mood">${moodEmoji[log.mood] || '😊'}</span>
-                                        <span class="log-date">${date.toLocaleDateString('zh-CN')} ${date.toLocaleTimeString('zh-CN', {hour: '2-digit', minute: '2-digit'})}</span>
+                                        <span class="log-date">${date.toLocaleDateString('zh-CN')} ${formatClock(log.completed_at)}</span>
                                         <span class="log-duration">${log.duration_minutes}分钟</span>
                                     </div>
                                     ${log.note ? `<div class="log-note">${escapeHtml(log.note)}</div>` : ''}

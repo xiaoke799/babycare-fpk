@@ -15408,3 +15408,75 @@ input:checked + .toggle-slider:before {
 .followup-item.is-done {
     opacity: 0.72;
 }
+
+/* ==================== 自绘时间控件 time-field ====================
+   取代原生 datetime-local（其 12/24 小时制由设备系统决定，网页改不了）。
+   内部日期框 + 时/分/上午下午下拉，时制由设置 App.timeFormat 决定。 */
+time-field {
+    display: block;
+}
+
+time-field .tf-root {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: nowrap;
+}
+
+/* 覆盖 .form-group input/select 的 width:100%，让四个控件在一行内排布 */
+time-field .tf-root input,
+time-field .tf-root select {
+    width: auto;
+    flex: 0 0 auto;
+    padding: 10px 6px;
+}
+
+time-field .tf-date {
+    flex: 1 1 auto;
+    min-width: 0;
+}
+
+time-field .tf-hour,
+time-field .tf-min {
+    width: 66px;
+}
+
+time-field .tf-ampm {
+    width: 78px;
+}
+
+time-field .tf-colon {
+    font-size: 15px;
+    color: var(--text-light);
+    flex: 0 0 auto;
+}
+
+/* 批量记录行：控件多，压缩尺寸（对应原 input[type=datetime-local]{width:140px}） */
+.batch-record-row time-field {
+    width: 140px;
+    flex: 0 0 140px;
+}
+
+.batch-record-row time-field .tf-root {
+    gap: 2px;
+}
+
+.batch-record-row time-field .tf-root input,
+.batch-record-row time-field .tf-root select {
+    padding: 4px 2px;
+    font-size: 12px;
+}
+
+.batch-record-row time-field .tf-date {
+    width: 108px;
+    font-size: 11px;
+}
+
+.batch-record-row time-field .tf-hour,
+.batch-record-row time-field .tf-min {
+    width: 40px;
+}
+
+.batch-record-row time-field .tf-ampm {
+    width: 52px;
+}
