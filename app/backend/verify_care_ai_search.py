@@ -172,6 +172,15 @@ with app.app_context():
         (other_id, 'bath', f'{today} 16:00:00', '别家宝宝'),
     )
     other_bath_id = cur_other.lastrowid
+    # 脏数据宝宝：SQLite 弱类型下 amount 列混入非数字文本（老库迁移/手工改库可达）
+    dirty_id = db.execute(
+        "INSERT INTO babies (name, birthday, gender) VALUES (?, ?, ?)",
+        ("脏数据宝", "2023-01-01", "other"),
+    ).lastrowid
+    db.execute(
+        "INSERT INTO care_events (baby_id, event_type, start_time, amount, unit) VALUES (?,?,?,?,?)",
+        (dirty_id, 'water', f'{today} 10:00:00', 'abc', 'ml'),
+    )
     db.commit()
 
 with app.app_context():
@@ -199,6 +208,15 @@ with app.app_context():
     chk(cs.get('water_ml') == 150, 'care_summary.water_ml=150', cs.get('water_ml'))
     chk(cs.get('last_time_by_type', {}).get('bath', '').startswith(today),
         'care_summary.last_time_by_type 带最近时间', cs.get('last_time_by_type'))
+
+    # 脏数据抗崩：amount 混入非数字文本时，analyze 不能整工具崩掉，脏值按 0 计。
+    # 修复前 float('abc') 抛 ValueError，被 execute_tool 吞成 success=False。
+    dirty = ai_tools.execute_tool('analyze_baby_data', {'days': 7}, db, dirty_id)
+    dirty_cs = dirty.get('care') or {}
+    chk(dirty.get('success') is True and dirty_cs.get('count') == 1,
+        '脏数据下 analyze 不崩、照护记录仍统计', dirty)
+    chk(dirty_cs.get('water_ml') == 0,
+        '脏水量不计入 water_ml（按 0）', dirty_cs.get('water_ml'))
 
 client = app.test_client()
 with client.session_transaction() as s:

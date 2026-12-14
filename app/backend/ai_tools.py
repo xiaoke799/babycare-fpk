@@ -1442,7 +1442,13 @@ def _run_analyze_baby_data(args: Dict[str, Any], db: sqlite3.Connection, baby_id
         t = r.get("event_type") or "other"
         care_by_type[t] = care_by_type.get(t, 0) + 1
         if t == "water":
-            care_water_ml += float(r.get("amount") or 0)
+            # 容错：写入端有 validate_amount 收口，但老库迁移/手工改库可能混入
+            # 非数字。这里单条脏值按 0 计，不能让它拖垮整个 analyze 工具
+            # （对比 feeding_total_ml 用 SUM，SQLite 遇文本自带容错）。
+            try:
+                care_water_ml += float(r.get("amount") or 0)
+            except (ValueError, TypeError):
+                pass
         if t not in care_last:
             care_last[t] = r.get("start_time")      # 已按时间倒序，第一次出现就是最近一次
     care_summary = {
