@@ -105,14 +105,14 @@ def get_tool_definitions(baby_id: Optional[int] = None,
         },
         {
             "name": "query_records",
-            "description": "按类型与时间范围查询宝宝的记录列表。支持的类型: feeding(喂养), sleep(睡眠), diaper(如厕), growth(生长), health(健康/体温)。",
+            "description": "按类型与时间范围查询宝宝的记录列表。支持的类型: feeding(喂养), sleep(睡眠), diaper(如厕), growth(生长), health(健康/体温), care(日常照护: 洗澡/抚触/玩耍/游泳/户外/喝水/补剂)。",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "record_type": {
                         "type": "string",
-                        "enum": ["feeding", "sleep", "diaper", "growth", "health"],
-                        "description": "要查询的记录类型",
+                        "enum": ["feeding", "sleep", "diaper", "growth", "health", "care"],
+                        "description": "要查询的记录类型（care=洗澡/按摩/玩耍/游泳/户外/喝水/补剂等日常照护）",
                     },
                     "days": {
                         "type": "integer",
@@ -441,7 +441,7 @@ def get_tool_definitions(baby_id: Optional[int] = None,
         },
         {
             "name": "analyze_baby_data",
-            "description": "综合分析宝宝最近一段时间的数据，生成包含生长、喂养、睡眠的周报或月报。",
+            "description": "综合分析宝宝最近一段时间的数据，生成包含生长、喂养、睡眠、日常照护（洗澡/喝水/抚触等）的周报或月报。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -762,6 +762,7 @@ def _run_query_records(args: Dict[str, Any], db: sqlite3.Connection, baby_id: in
         "diaper": ("diaper_records", "change_time"),
         "growth": ("growth_records", "record_date"),
         "health": ("health_records", "record_date"),
+        "care": ("care_events", "start_time"),
     }
     if record_type not in table_map:
         return {"success": False, "error": f"不支持的记录类型: {record_type}"}
@@ -1426,6 +1427,31 @@ def _run_analyze_baby_data(args: Dict[str, Any], db: sqlite3.Connection, baby_id
     ).fetchone()
     latest_growth_dict = dict(latest_growth) if latest_growth else None
 
+    # 日常照护（洗澡/按摩/玩耍/游泳/户外/喝水/补剂/其他）：
+    # 小萌要能回答「今天洗了几次澡 / 喝了多少水 / 上次抚触是什么时候」，
+    # 这块不进上下文就只能含糊其辞。
+    care_rows = db.execute(
+        "SELECT * FROM care_events WHERE baby_id = ? AND start_time >= ? ORDER BY start_time DESC",
+        (baby_id, since),
+    ).fetchall()
+    care_list = [dict(r) for r in care_rows]
+    care_by_type: Dict[str, int] = {}
+    care_water_ml = 0.0
+    care_last = {}
+    for r in care_list:
+        t = r.get("event_type") or "other"
+        care_by_type[t] = care_by_type.get(t, 0) + 1
+        if t == "water":
+            care_water_ml += float(r.get("amount") or 0)
+        if t not in care_last:
+            care_last[t] = r.get("start_time")      # 已按时间倒序，第一次出现就是最近一次
+    care_summary = {
+        "count": len(care_list),
+        "by_type": care_by_type,
+        "water_ml": round(care_water_ml),
+        "last_time_by_type": care_last,
+    }
+
     period_name = "周报" if days <= 7 else ("月报" if days <= 30 else f"{days}天报")
     return {
         "success": True,
@@ -1434,6 +1460,7 @@ def _run_analyze_baby_data(args: Dict[str, Any], db: sqlite3.Connection, baby_id
         "age_months": age_months,
         "feeding": {"count": feeding_count, "total_amount": feeding_total_ml, "by_type": feeding_types},
         "sleep": {"count": sleep_count, "total_hours": sleep_hours},
+        "care": care_summary,
         "latest_growth": latest_growth_dict,
     }
 

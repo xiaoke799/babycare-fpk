@@ -3192,6 +3192,7 @@ const SEARCH_JUMP_PAGE = {
     feeding: 'feeding',
     sleep: 'sleep',
     diaper: 'diaper',
+    care: 'care',
     solidfood: 'solidfood',
     photo: 'photos',
 };
@@ -3243,7 +3244,10 @@ async function doGlobalSearch(q) {
 
 function searchResultItemHtml(h) {
     const t = TIMELINE_TYPE_MAP[h.type] || { icon: '记', class: '', title: () => '记录' };
-    const title = h.title || t.title(h) || '记录';
+    // 照护记录的 title 是英文键（bath/massage…），翻成中文再显示
+    const raw = h.title || '';
+    const title = (h.type === 'care' && CARE_EVENT_LABEL[raw]) ? CARE_EVENT_LABEL[raw]
+        : (raw || t.title(h) || '记录');
     const time = h.time ? String(h.time).substring(0, 10) : '';
     const jump = SEARCH_JUMP_PAGE[h.type];
     return `

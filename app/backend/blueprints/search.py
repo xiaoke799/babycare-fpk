@@ -18,6 +18,7 @@
 from flask import Blueprint, request, jsonify
 
 from utils import get_db, _get_int_arg
+from blueprints.care_events import CARE_EVENT_TYPE_LABEL
 from logger import get_logger
 
 bp = Blueprint("search", __name__)
@@ -45,6 +46,8 @@ _SEARCH_SOURCES = [
     ("feeding", "feeding_records", "start_time", "feeding_type", ["note"]),
     ("sleep", "sleep_records", "start_time", "sleep_quality", ["note"]),
     ("diaper", "diaper_records", "change_time", "diaper_type", ["note"]),
+    # 日常照护：type 列存的是 bath/massage…，搜「洗澡」要能命中（下面按中文标签翻译）
+    ("care", "care_events", "start_time", "event_type", ["note"]),
 ]
 
 _SNIPPET_RADIUS = 30   # 关键字前后各取多少字
@@ -97,9 +100,18 @@ def search_baby(baby_id):
         select_sql = "".join(", {} AS c{}".format(c, i) for i, c in enumerate(cols))
         where_sql = " OR ".join(
             "{} LIKE ? ESCAPE '\\'".format(c) for c in cols)
+        # 照护类型存英文键（bath/massage…），用户搜的是中文（洗澡/按摩）：
+        # 把命中的中文标签翻回枚举值一并查，否则「搜洗澡」永远零结果。
+        extra_params = []
+        if type_key == "care":
+            matched = [k for k, v in CARE_EVENT_TYPE_LABEL.items() if q in v]
+            if matched:
+                where_sql = "({} OR event_type IN ({}))".format(
+                    where_sql, ",".join("?" * len(matched)))
+                extra_params = matched
         query = "SELECT id, {} AS time{} FROM {} WHERE baby_id = ? AND ({})".format(
             time_col, select_sql, table, where_sql)
-        params = [baby_id] + [pattern] * len(cols)
+        params = [baby_id] + [pattern] * len(cols) + extra_params
 
         try:
             rows = db.execute(query, params).fetchall()
@@ -110,6 +122,11 @@ def search_baby(baby_id):
 
         for r in rows:
             title = r["c0"]
+            # 照护的标题列存的是英文键（bath/water…），后端先翻成中文：
+            # ① 靠中文标签命中时摘要 fallback 到标题，不翻译会露出 "bath"；
+            # ② 前端虽也有一层兜底翻译，但 API 返回中文对调用方更一致。
+            if type_key == "care":
+                title = CARE_EVENT_TYPE_LABEL.get(str(title), title)
             # 摘要优先取「非标题列里第一个命中的」，这样用户看到的是上下文而不是标题本身
             snippet = ""
             for i in range(1, len(cols)):
