@@ -101,6 +101,10 @@ with app.app_context():
     db.execute("INSERT INTO temperature_records (baby_id, measure_time, temperature, measure_method, is_fever, note, author)"
                " VALUES (?,?,?,?,?,?,?)",
                (baby_id, '2025-02-01 09:00:00', 38.5, 'armpit', 1, '=1+1 危险公式', '妈妈'))
+    # 尿布：both/dry/green/rash 这些值以前没映射、导出成裸英文，专门覆盖
+    db.execute("INSERT INTO diaper_records (baby_id, change_time, diaper_type, color, skin_condition, author)"
+               " VALUES (?,?,?,?,?,?)",
+               (baby_id, '2025-02-01 10:00:00', 'both', 'green', 'rash', '妈妈'))
     db.commit()
 
 resp = client.get(f'/api/babies/{baby_id}/export-tables')
@@ -163,6 +167,30 @@ chk(cell_value(temp_csv, '测量方式') == '腋下',
 chk(cell_value(temp_csv, '是否发烧') == '是',
     '体温 is_fever=1 单元格恰好是「是」', cell_value(temp_csv, '是否发烧'))
 
+# 🔴 尿布：类型/颜色/皮肤状况全部翻中文，不许裸英文（曾把 both 写成错键 mixed）
+diaper_csv = client.get(f'/api/babies/{baby_id}/export-table?table=diaper').data.decode('utf-8-sig')
+chk(cell_value(diaper_csv, '类型') == '大小便',
+    '尿布 diaper_type=both 单元格恰好是「大小便」', cell_value(diaper_csv, '类型'))
+chk(cell_value(diaper_csv, '颜色') == '绿色',
+    '尿布 color=green 单元格恰好是「绿色」', cell_value(diaper_csv, '颜色'))
+chk(cell_value(diaper_csv, '皮肤状况') == '红臀',
+    '尿布 skin_condition=rash 单元格恰好是「红臀」', cell_value(diaper_csv, '皮肤状况'))
+
+# 静态：diaper 导出映射的键必须都是真实枚举值（防 mixed 死键复活）
+from validators import VALID_DIAPER_TYPES  # noqa: E402
+diaper_map = TABLE_EXPORTS['diaper'][3]['diaper_type']
+chk(set(diaper_map) == set(VALID_DIAPER_TYPES),
+    '尿布导出类型映射键 = 真实枚举（无死键/无遗漏）',
+    '映射=%s 枚举=%s' % (sorted(diaper_map), sorted(VALID_DIAPER_TYPES)))
+
+# 静态：后端皮肤标签与前端 DIAPER_SKIN_LABELS 值一致（两处各一份，走岔就露英文）
+from blueprints.babies import DIAPER_SKIN_LABEL  # noqa: E402
+import re as _re
+fe_skin = _re.search(r'const DIAPER_SKIN_LABELS = \{(.*?)\};', js, _re.S)
+fe_skin_pairs = dict(_re.findall(r"(\w+):\s*'([^']+)'", fe_skin.group(1))) if fe_skin else {}
+chk(fe_skin_pairs == DIAPER_SKIN_LABEL,
+    '前后端尿布皮肤标签一致', '前端=%s 后端=%s' % (fe_skin_pairs, DIAPER_SKIN_LABEL))
+
 # CSV 公式注入：备注 '=1+1' 必须被转义成 "'=1+1"
 note_cell = cell_value(temp_csv, '备注')
 chk(note_cell.startswith("'=1+1"),
@@ -179,6 +207,11 @@ print('=== ④ 负向对照（抹掉白名单判断后注入测试须转红）==
 # 证明静态判据不是恒真：把白名单判断文本改掉，判据必须失配
 mutated = babies_py.replace('key not in TABLE_EXPORTS', 'key not in _NO_SUCH_WHITELIST')
 chk('key not in TABLE_EXPORTS' not in mutated, '负向对照：删白名单判断后静态判据转红')
+
+# 尿布映射死键复活的负向对照：把 both 换回不存在的 mixed，键集合判据必须失配
+deadkey = babies_py.replace("'both': '大小便'", "'mixed': '混合'", 1)
+chk(deadkey != babies_py, '负向对照：确实把 both 换回死键 mixed')
+chk("'both': '大小便'" not in deadkey, '负向对照：死键复活后静态判据转红')
 
 print()
 if fails:

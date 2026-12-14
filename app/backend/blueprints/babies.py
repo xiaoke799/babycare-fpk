@@ -18,7 +18,15 @@ from constants import BABY_SCOPED_TABLES
 from validators import validate_date
 # 照护类型中文标签（CSV 导出用）：真值源在 care_events，别在这里抄第二份
 from blueprints.care_events import CARE_EVENT_TYPE_LABEL
+# 尿布颜色标签：真值源在 analytics，别抄第二份（analytics 不反向导入 babies，单向安全）
+from blueprints.analytics import DIAPER_COLOR_LABEL
 import safety_code
+
+# 尿布皮肤状况中文标签：后端此前无真值源，前端有一份同值的 DIAPER_SKIN_LABELS，
+# 由 verify_table_export.py 守住两边一致（值走岔会导出成裸英文键）。
+DIAPER_SKIN_LABEL = {
+    'normal': '正常', 'slight_red': '轻微发红', 'rash': '红臀', 'severe_rash': '重度红臀',
+}
 
 bp = Blueprint("babies", __name__, url_prefix="/api/babies")
 
@@ -322,7 +330,11 @@ TABLE_EXPORTS = {
         ('skin_condition', '皮肤状况'), ('brand', '品牌'), ('note', '备注'),
         ('author', '记录人'),
     ], 'change_time', {
-        'diaper_type': {'wet': '小便', 'dirty': '大便', 'mixed': '混合'},
+        # 🔴 真实取值是 validators.VALID_DIAPER_TYPES = wet/dirty/both/dry。
+        # 旧版写了不存在的 'mixed'（真实是 both），both/dry 会导出成裸英文。
+        'diaper_type': {'wet': '小便', 'dirty': '大便', 'both': '大小便', 'dry': '干爽'},
+        'color': DIAPER_COLOR_LABEL,
+        'skin_condition': DIAPER_SKIN_LABEL,
     }),
     'temperature': ('体温', [
         ('measure_time', '测量时间'), ('temperature', '体温(°C)'),
