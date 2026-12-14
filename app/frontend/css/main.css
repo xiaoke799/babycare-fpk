@@ -13171,7 +13171,7 @@ input:checked + .toggle-slider:before {
     display: grid;
     /* 6 个按钮（喂奶/睡眠/尿布/成长/照护/批量）：64px 时 375px 屏只放得下 5 个，
        第 6 个单独掉到第二行；52px 起 6 个正好一行，窄屏也不会孤立一个。 */
-    grid-template-columns: repeat(auto-fit, minmax(52px, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(46px, 1fr));
     gap: 8px;
     padding: 0;
 }
@@ -13217,6 +13217,31 @@ input:checked + .toggle-slider:before {
     font-size: 12px;
     font-weight: 600;
     color: var(--text-primary);
+}
+
+/* 手机竖屏：首页 6 个快捷按钮（喂奶/睡眠/尿布/成长/照护/批量）显式 6 列一行。
+   用 auto-fit 时轨道最小宽受图标圈（42px + 内边距）撑着，375px 下只排得下 5 个，
+   第 6 个会单独掉到第二行。显式列数 + 收小图标与内边距才稳。 */
+@media (max-width: 420px) {
+    .home-quick-actions {
+        grid-template-columns: repeat(6, 1fr);
+        gap: 6px;
+    }
+    .home-quick-btn {
+        padding: 12px 2px;
+        gap: 4px;
+    }
+    .home-quick-icon {
+        width: 36px;
+        height: 36px;
+    }
+    .home-quick-icon .ic-svg {
+        width: 20px;
+        height: 20px;
+    }
+    .home-quick-label {
+        font-size: 11px;
+    }
 }
 
 /* 区块标题 */
