@@ -681,7 +681,19 @@ body {
     color: var(--text-secondary);
     margin: 4px 0 12px;
 }
-.early-groups { display: flex; flex-direction: column; gap: 14px; }
+/* 今日进度：贴在分组上方，配合每项的打勾一眼看出还差几项 */
+.early-progress {
+    display: inline-block;
+    margin: 0 0 12px;
+    padding: 4px 12px;
+    border-radius: 999px;
+    background: var(--bg-color);
+    border: 1px solid var(--border-color);
+    font-size: 12px;
+    color: var(--primary-color);
+    font-weight: 600;
+}
+.early-groups { display: flex; flex-direction: column; gap: 12px; }
 .early-group-title {
     font-size: 13px;
     font-weight: 600;

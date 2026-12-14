@@ -79,7 +79,8 @@ val = read('app/backend/validators.py')
 for name in ('VALID_SUPPLEMENT_SUBSTANCES', 'VALID_STOOL_TEXTURES', 'VALID_STOOL_AMOUNTS'):
     chk(f'{name} =' in val, f'白名单 {name} 存在')
 from validators import (VALID_SUPPLEMENT_SUBSTANCES, VALID_STOOL_TEXTURES,
-                        VALID_STOOL_AMOUNTS, VALID_CARE_EVENT_TYPES)  # noqa: E402
+                        VALID_STOOL_AMOUNTS, VALID_CARE_EVENT_TYPES,
+                        VALID_DOSE_UNITS)  # noqa: E402
 chk({'AD', 'D3', 'DHA'} <= VALID_SUPPLEMENT_SUBSTANCES, '补剂白名单含大写缩写 AD/D3/DHA',
     VALID_SUPPLEMENT_SUBSTANCES)
 chk({'稀水', '糊状', '软条', '干硬'} <= VALID_STOOL_TEXTURES, '性状白名单含纸质本取值')
@@ -152,6 +153,35 @@ chk('careTodayEarly' in js and 'earlyCount' in js and 'careTodaySupplement' in j
 chk('function markEarlyCheckedToday' in js and "classList.add('checked')" in js
     and '.early-checkin-btn.checked' in read('app/frontend/css/main.css'),
     '早教弹窗回显今日已打卡（纸质本的打勾体验）')
+# 进度可见：统计栏与弹窗都要显示「已完成 / 总数」，否则家长不知道还差几项
+chk('id="careEarlyTotal"' in idx and 'careEarlyTotal' in js
+    and "CARE_EVENT_TYPES.filter(t => t.group).length" in js,
+    '早教总数从清单现算（不写死，加减项目自动跟着变）')
+chk('id="earlyProgress"' in js and 'function updateEarlyProgress' in js
+    and 'updateEarlyProgress()' in js,
+    '早教弹窗显示今日进度并在打卡后即时刷新')
+
+# 前后端白名单一致性：三套枚举两处各写一份，走岔了就是「前端能选、后端 400」
+# 或「后端支持、前端选不到」。补剂与单位此前没有任何门禁守着。
+import re as _re  # noqa: E402
+
+def _js_array(name):
+    m = _re.search(r'const %s = \[[^\]]*?\];' % name, js, _re.S)
+    return set(_re.findall(r"'([^']+)'", m.group(0))) if m else None
+
+fe_sub = _js_array('CARE_SUBSTANCES')
+fe_unit = _js_array('CARE_DOSE_UNITS')
+chk(fe_sub == set(VALID_SUPPLEMENT_SUBSTANCES),
+    '前后端补剂种类白名单一致（否则前端能选、后端 400）',
+    {'前端多': sorted((fe_sub or set()) - VALID_SUPPLEMENT_SUBSTANCES),
+     '后端多': sorted(VALID_SUPPLEMENT_SUBSTANCES - (fe_sub or set()))})
+chk(fe_unit == set(VALID_DOSE_UNITS),
+    '前后端剂量单位白名单一致',
+    {'前端多': sorted((fe_unit or set()) - VALID_DOSE_UNITS),
+     '后端多': sorted(VALID_DOSE_UNITS - (fe_unit or set()))})
+# 大便性状/量前端是模板内联的 option，逐值检查都在
+chk(all(x in js for x in VALID_STOOL_TEXTURES) and all(x in js for x in VALID_STOOL_AMOUNTS),
+    '前端尿布表单覆盖全部性状/量取值')
 
 ana_src = read('app/backend/blueprints/analytics.py')
 # 判「真的按 distinct 项统计」这段 SQL，而不是只判 'early_items' 这个键名

@@ -6996,6 +6996,7 @@ function showEarlyLearnModal() {
             <input type="datetime-local" id="earlyCheckinTime" value="${careToLocal(null)}">
         </div>
         <p class="early-checkin-tip">点一下即记一条，自动进入时间线；同一项一天可打卡多次。</p>
+        <div class="early-progress" id="earlyProgress">今日已完成 0 / ${CARE_EVENT_TYPES.filter(t => t.group).length} 项</div>
         <div class="early-groups">${groupsHtml}</div>
     `;
     // 动态插入的按钮：插入后立刻在此函数内绑定（不靠外部初始化）
@@ -7020,7 +7021,17 @@ function markEarlyCheckedToday() {
         document.querySelectorAll('.early-checkin-btn').forEach(btn => {
             if (done.has(btn.dataset.early)) markEarlyBtnChecked(btn);
         });
+        updateEarlyProgress();
     });
+}
+
+/** 刷新弹窗里的「今日已完成 X / 总数」进度（按已打勾的按钮数算） */
+function updateEarlyProgress() {
+    const el = document.getElementById('earlyProgress');
+    if (!el) return;
+    const done = document.querySelectorAll('.early-checkin-btn.checked').length;
+    const total = CARE_EVENT_TYPES.filter(t => t.group).length;
+    el.textContent = `今日已完成 ${done} / ${total} 项`;
 }
 
 /** 把单个早教按钮标成「今日已打卡」（保留原 label，避免多次标记叠出 ✓✓） */
@@ -7052,6 +7063,7 @@ async function earlyCheckin(btn) {
             return;
         }
         markEarlyBtnChecked(btn);         // 打卡成功 → 永久打勾（今天已完成）
+        updateEarlyProgress();            // 弹窗还开着，进度要跟着变
         showToast.success('已打卡');
         loadCarePage();
         loadDashboard();
@@ -7068,6 +7080,9 @@ async function earlyCheckin(btn) {
 function initCarePage() {
     document.getElementById('addCareBtnPage')?.addEventListener('click', () => showCareModal('bath'));
     document.getElementById('earlyLearnBtn')?.addEventListener('click', showEarlyLearnModal);
+    // 早教总项数从清单现算，不写死 —— 以后加/减项目，统计栏自动跟着变
+    const earlyTotalEl = document.getElementById('careEarlyTotal');
+    if (earlyTotalEl) earlyTotalEl.textContent = CARE_EVENT_TYPES.filter(t => t.group).length;
     document.querySelectorAll('#careQuickActions [data-care]').forEach(btn => {
         btn.addEventListener('click', () => showCareModal(btn.dataset.care));
     });
