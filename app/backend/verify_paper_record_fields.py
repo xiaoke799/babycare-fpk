@@ -192,7 +192,9 @@ chk(_care_branch in js,
 chk('function loadCareReport' in js,
     '照护报表有独立实现（否则上面那条只能靠 case 里一句不存在的调用成立）')
 _care_rep = js.split('function loadCareReport', 1)[-1].split('\nfunction ', 1)[0]
-chk("/care-events?" in _care_rep and 'start: startStr' in _care_rep,
+_fetch_all = js.split('function fetchAllCareInRange', 1)[-1].split('\nfunction ', 1)[0]
+chk('fetchAllCareInRange(startStr, endStr)' in _care_rep
+    and 'start: startStr' in _fetch_all and 'end: endStr' in _fetch_all,
     '照护报表按 30 天区间拉 care-events（不是拉全量再前端筛）')
 chk('new Set(earlyItems.map(t => t.value))' in _care_rep,
     '早教项目清单从类型真值源现算（不在报表里另抄一份 16 项）')
@@ -200,8 +202,11 @@ chk('earlyDone.size' in _care_rep and 'earlyRecords.length' in _care_rep,
     '早教同时给「覆盖几项」与「做了多少次」（只给一个会误读）')
 chk("r.substance || '未填种类'" in _care_rep,
     '补剂按种类分（AD/D3/DHA 才是家长关心的颗粒度）')
-chk('res.has_more' in _care_rep,
-    '被 limit 截断时明确提示（否则数字偏小被当成真结论）')
+chk('if (res.has_more && acc.length < maxRecords) return next(acc.length);' in _fetch_all
+    and 'offset: String(offset)' in _fetch_all and 'acc.push' in _fetch_all,
+    '超过单次 2000 条会翻页取全（截断会把总次数/覆盖/补剂全算小）', _fetch_all[:80])
+chk('res.truncated' in _care_rep and '20000' in _fetch_all,
+    '只有撞到兜底上限才提示（把「提示了但还是错的数字」换成取全）')
 _draw_care = js.split('function drawCareTrendChart', 1)[-1].split('\n// 绘制成长趋势图', 1)[0]
 chk('function drawCareTrendChart' in js and 'drawCareTrendChart(records, earlySet)' in _care_rep,
     '照护报表画每日趋势图（有卡片没图 = 看不出变化）')
@@ -217,8 +222,15 @@ chk("params.set('types', earlyKeys.join(','))" in _care_page,
     '早教 tab 用 types= 交给后端筛（16 项多类型）')
 chk('earlySet.has(r.event_type)' not in _care_page,
     '早教 tab 不再前端过滤（前端过滤会漏记录、分页也算错）')
-chk("request.args.get(\"types\")" in read('app/backend/blueprints/care_events.py'),
+_care_src = read('app/backend/blueprints/care_events.py')
+chk("request.args.get(\"types\")" in _care_src,
     '后端 list_care_events 认 types= 参数')
+# 纯参数打出的 500：types 重复 4 万次时全部合法，拼出的 IN (?,?,…) 会撞 SQLite
+# 变量上限 → 500「数据库操作失败」。去重后最多 25 个占位符（白名单本身 25 个）。
+chk('if item not in seen:' in _care_src and 'seen.add(item)' in _care_src,
+    'types 去重后再拼 IN（不去重能被纯参数打出 500）')
+chk('item[:32]' in _care_src,
+    '非法类型只回显前 32 字（4 万个值的回显会放大响应体）')
 # 真分页：多少条都得翻得完，不能像原来那样「写死 500 + 按钮只弹一句话」
 chk('CARE_PAGE_SIZE' in js and "params.set('limit', String(CARE_PAGE_SIZE))" in _care_page,
     '照护列表用页长常量，不再写死 500')
@@ -344,6 +356,22 @@ _over = client.get(f'/api/babies/{baby_id}/care-events?limit=2&offset=9999').get
 chk((_over.get('data') or []) == [] and _over.get('has_more') is False,
     'offset 越过总数回空且 has_more=false（按钮该消失）',
     (_over.get('data'), _over.get('has_more')))
+
+# 输入放大：重复 4 万个「合法」类型曾撞 SQLite 变量上限 → 500。
+# 去重之后只 1 个占位符，行为必须与「只传一个 bath」完全一致。
+_dup_types = client.get(f'/api/babies/{baby_id}/care-events?types=' + ','.join(['bath'] * 40000))
+_j = _dup_types.get_json() or {}
+_single = client.get(f'/api/babies/{baby_id}/care-events?types=bath').get_json() or {}
+chk(_dup_types.status_code == 200
+    and len(_j.get('data') or []) == len(_single.get('data') or [])
+    and _j.get('total') == _single.get('total'),
+    '重复 4 万个合法类型 = 只传一次的结果（去重生效，不撞变量上限）',
+    (_dup_types.status_code, _j.get('total'), _single.get('total')))
+_big_bad = client.get(f'/api/babies/{baby_id}/care-events?types=' + ','.join(['zzz'] * 40000))
+_bad_msg = (_big_bad.get_json() or {}).get('message') or ''
+chk(_big_bad.status_code == 400 and len(_bad_msg) < 80,
+    '4 万个非法类型回 400 且回显被截断（响应体不放大）',
+    (_big_bad.status_code, len(_bad_msg)))
 
 # 大便性状/量：POST + PUT
 r = client.post(f'/api/babies/{baby_id}/diaper', json={
@@ -627,6 +655,158 @@ chk(_broken_catch != _care_page and '.catch(' not in _broken_catch,
 _broken_tip = js.replace('careEmptyTip()', '""')
 chk(_broken_tip != js and 'careEmptyTip()' not in _broken_tip,
     '对照：空态改回写死文案后判据转红（非恒真）')
+
+# types 去重/截断判据的对照
+_broken_dedupe = _care_src.replace('if item not in seen:', 'if True:')
+chk(_broken_dedupe != _care_src and 'if item not in seen:' not in _broken_dedupe,
+    '对照：去掉去重后判据转红（非恒真）')
+_broken_trim = _care_src.replace('item[:32]', 'item')
+chk(_broken_trim != _care_src and 'item[:32]' not in _broken_trim,
+    '对照：去掉回显截断后判据转红（非恒真）')
+
+# ---------------------------------------------------------------------------
+# ⑤ 改类型后的字段归一化（HTTP PUT 与 AI update_record 必须同一口径）
+#
+# 背景：把一条「喝水 150ml」改成「洗澡」时，库里旧的 amount/unit 不会因为
+# 类型变了就自动作废 —— 列表于是显示「洗澡 · 150ml」。更恶劣的是 PUT 的
+# 可改列白名单漏了 substance：改补剂种类返回 200「已更新」，库里还是旧值
+# （静默失效，只有导出给医生看时才发现）。
+# ---------------------------------------------------------------------------
+print()
+print('=== ⑤ 改类型归一化（PUT / AI 就地改） ===')
+
+_care_put_src = _care_src.split('def update_care_event', 1)[-1]
+_care_norm_line = 'normalized = ("duration_minutes", "amount", "unit", "substance")'
+_care_vcf_src = _care_src.split('def validate_care_fields(', 1)[-1].split(
+    'def _validate_care_payload(', 1)[0]
+chk('def validate_care_fields(' in _care_src and 'jsonify' not in _care_vcf_src,
+    '照护校验是纯函数（不掺 Flask response，换来的才是 AI 与 HTTP 能共用一份）',
+    'jsonify' in _care_vcf_src)
+chk(_care_norm_line in _care_src,
+    '归一化列含 substance（漏了它，改补剂种类会静默不生效）', _care_norm_line)
+chk('type_changed' in _care_put_src and 'write_keys |= set(normalized)' in _care_put_src,
+    'PUT 改了 event_type 就整体重算剂量三件套（不残留旧值）')
+_ai_update_src = ai.split('def _run_update_record', 1)[-1]
+chk('if record_type == "care" and "event_type" in changed:' in _ai_update_src
+    and 'from blueprints.care_events import validate_care_fields' in _ai_update_src,
+    'AI update_record 改照护类型时复用同一校验重算', _ai_update_src[:120])
+
+# 动态：water(150ml) → bath，前端不会传 amount/unit，残留必须被清掉
+_r = client.post(f'/api/babies/{baby_id}/care-events', json={
+    'event_type': 'water', 'start_time': now, 'amount': 150, 'unit': 'ml'})
+_wid = ((_r.get_json() or {}).get('data') or {}).get('id')
+_r = client.put(f'/api/babies/{baby_id}/care-events/{_wid}', json={
+    'event_type': 'bath', 'start_time': now, 'duration_minutes': 20, 'note': ''})
+_d = (_r.get_json() or {}).get('data') or {}
+chk(_r.status_code == 200 and _d.get('amount') is None and _d.get('unit') == '',
+    'water→bath：残留的 150ml 被清掉（否则列表显示「洗澡 · 150ml」）',
+    {k: _d.get(k) for k in ('event_type', 'amount', 'unit', 'duration_minutes')})
+chk(_d.get('duration_minutes') == 20, 'water→bath：时长写入', _d.get('duration_minutes'))
+
+# 动态：改补剂种类必须真落库（白名单漏列时这里转红）
+_r = client.post(f'/api/babies/{baby_id}/care-events', json={
+    'event_type': 'supplement', 'start_time': now, 'amount': 1, 'unit': '粒', 'substance': 'AD'})
+_sid = ((_r.get_json() or {}).get('data') or {}).get('id')
+_r = client.put(f'/api/babies/{baby_id}/care-events/{_sid}', json={
+    'event_type': 'supplement', 'start_time': now, 'amount': 1, 'unit': '粒', 'substance': 'D3'})
+chk(((_r.get_json() or {}).get('data') or {}).get('substance') == 'D3',
+    'PUT 改补剂种类 AD→D3 真落库（静默失效会在这里转红）',
+    ((_r.get_json() or {}).get('data') or {}).get('substance'))
+
+# 动态：supplement → massage，剂量与种类都要跟着类型作废
+_r = client.put(f'/api/babies/{baby_id}/care-events/{_sid}', json={
+    'event_type': 'massage', 'start_time': now, 'duration_minutes': 10, 'note': ''})
+_d = (_r.get_json() or {}).get('data') or {}
+chk(_d.get('substance') == '' and _d.get('amount') is None and _d.get('unit') == '',
+    'supplement→massage：种类/剂量一起清空（否则显示「抚触 · AD」）',
+    {k: _d.get(k) for k in ('event_type', 'substance', 'amount', 'unit')})
+
+# 动态：只改备注不能顺手把剂量清掉（归一化只该在类型变化时做）
+_r = client.put(f'/api/babies/{baby_id}/care-events/{_wid}', json={
+    'event_type': 'bath', 'start_time': now, 'note': '水温合适'})
+_d = (_r.get_json() or {}).get('data') or {}
+chk(_d.get('duration_minutes') == 20 and _d.get('note') == '水温合适',
+    '只改备注不动其它字段', {k: _d.get(k) for k in ('duration_minutes', 'note')})
+
+# 动态：AI update_record 走同一口径
+import ai_tools  # noqa: E402
+with app.app_context():
+    _db2 = get_db()
+    _r2 = ai_tools.execute_tool('update_record', {
+        'record_type': 'care', 'record_id': _wid,
+        'fields': {'event_type': 'water', 'amount': 120, 'unit': 'ml'}}, _db2, baby_id)
+    _row = dict(_db2.execute(
+        "SELECT * FROM care_events WHERE id = ?", (_wid,)).fetchone())
+    _r3 = ai_tools.execute_tool('update_record', {
+        'record_type': 'care', 'record_id': _wid,
+        'fields': {'event_type': 'bath'}}, _db2, baby_id)
+    _row2 = dict(_db2.execute(
+        "SELECT * FROM care_events WHERE id = ?", (_wid,)).fetchone())
+chk(_r2.get('success') and _row['event_type'] == 'water' and _row['amount'] == 120,
+    'AI 改 bath→water 写入剂量', {k: _row.get(k) for k in ('event_type', 'amount')})
+chk(_r3.get('success') and _row2['duration_minutes'] == 0 and _row2['amount'] is None,
+    'AI 改 water→bath 同样清空剂量（与 PUT 同口径）',
+    {k: _row2.get(k) for k in ('event_type', 'duration_minutes', 'amount')})
+
+# 动态：「今天 19:20」这类相对日期+时刻组合必须能解析（模型最常这么写）
+from validators import validate_datetime  # noqa: E402
+from datetime import date, timedelta  # noqa: E402
+_ok, _val, _err = ai_tools._parse_datetime('今天 19:20', '照护时间')
+_yest = (date.today() - timedelta(days=1)).strftime('%Y-%m-%d')
+_ok_y, _val_y, _ = ai_tools._parse_datetime('昨天 19点30', '照护时间')
+chk(_ok and _val.endswith('19:20:00') and _val.startswith(date.today().strftime('%Y-%m-%d')),
+    '「今天 19:20」解析成今天的 19:20', (_ok, _val))
+chk(_ok_y and _val_y == f'{_yest} 19:30:00', '「昨天 19点30」解析成昨天 19:30',
+    (_ok_y, _val_y))
+# 对照：严格校验器本来不认这种写法 —— 证明上面的绿是新分支带来的，不是恒真
+_vok, _vval, _ = validate_datetime('今天 19:20', '时间')
+chk(not _vok, '对照：validate_datetime 仍不认相对写法（判据非恒真）', (_vok, _vval))
+
+# 对照：把纯校验临时换成「不做类型归一化」的旧行为 → 残留必须重新出现
+import blueprints.care_events as care_mod  # noqa: E402
+_orig_vcf = care_mod.validate_care_fields
+
+
+def _no_type_normalize(data, require_type=True):
+    v, err = _orig_vcf(data, require_type)
+    if err:
+        return None, err
+    for k in ('amount', 'unit', 'substance', 'duration_minutes'):
+        if k in data:                  # 旧行为：原样保留，不按新类型作废
+            v[k] = data[k]
+    return v, err
+
+
+try:
+    care_mod.validate_care_fields = _no_type_normalize
+    _rc = client.post(f'/api/babies/{baby_id}/care-events', json={
+        'event_type': 'water', 'start_time': now, 'amount': 150, 'unit': 'ml'})
+    _cid = ((_rc.get_json() or {}).get('data') or {}).get('id')
+    _rc = client.put(f'/api/babies/{baby_id}/care-events/{_cid}', json={
+        'event_type': 'bath', 'start_time': now, 'duration_minutes': 20, 'note': ''})
+    _cd = (_rc.get_json() or {}).get('data') or {}
+finally:
+    care_mod.validate_care_fields = _orig_vcf
+chk(_cd.get('amount') is not None,
+    '对照：去掉类型归一化后 150ml 残留确实出现（动态判据非恒真）',
+    {k: _cd.get(k) for k in ('event_type', 'amount', 'unit')})
+
+# 静态对照：判据读的那两行抹掉后必须转红
+chk(_care_src.replace(_care_norm_line, 'normalized = ("duration_minutes",)') != _care_src
+    and _care_norm_line not in _care_src.replace(_care_norm_line, 'normalized = ("duration_minutes",)'),
+    '对照：归一化列去掉 substance 后判据转红（非恒真）')
+chk(_ai_update_src.replace('if record_type == "care" and "event_type" in changed:', 'if False:')
+    != _ai_update_src
+    and 'if record_type == "care" and "event_type" in changed:' not in
+    _ai_update_src.replace('if record_type == "care" and "event_type" in changed:', 'if False:'),
+    '对照：AI 改类型不重算时判据转红（非恒真）')
+
+# 照护报表翻页判据的对照：退回「只取一页」必须转红
+_broken_fetch = _fetch_all.replace(
+    'if (res.has_more && acc.length < maxRecords) return next(acc.length);', '')
+chk(_broken_fetch != _fetch_all
+    and 'return next(acc.length)' not in _broken_fetch,
+    '对照：去掉翻页后判据转红（只取一页 = 数字偏小，非恒真）')
 
 print()
 if fails:

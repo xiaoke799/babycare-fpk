@@ -628,6 +628,22 @@ def _parse_datetime(
     raw = str(value).strip()
     text = _RELATIVE_DAY_WORDS.get(raw, raw)
 
+    # 「今天 15:30」「昨天 19点」—— 模型几乎总是把相对日期和时刻写在一起，
+    # 老实现只认「整串等于今天」，这种组合掉进下面的严格格式解析直接报格式错误，
+    # 于是「刚洗了澡」这类最普通的描述反而记不上。拆成日期偏移 + 时刻再解析。
+    if not isinstance(text, int):
+        for word, off in _RELATIVE_DAY_WORDS.items():
+            if text.startswith(word):
+                rest = text[len(word):].strip(' :,，')
+                if rest:
+                    target = datetime.date.today() + datetime.timedelta(days=off)
+                    ok2, val2, err2 = _parse_datetime(
+                        "%s %s" % (target.strftime("%Y-%m-%d"), rest),
+                        field_name, default_now=False,
+                    )
+                    return (True, val2, None) if ok2 else (False, None, err2)
+                break
+
     if isinstance(text, int):
         target = datetime.date.today() + datetime.timedelta(days=text)
         if text == 0:
@@ -1350,6 +1366,28 @@ def _run_update_record(args: Dict[str, Any], db: sqlite3.Connection, baby_id: in
 
     if not sets:
         return {"success": False, "error": f"没有可修改的字段。不认识的字段：{skipped or '无'}"}
+
+    # 照护记录：改了 event_type，时长/剂量/单位/补剂种类必须按新类型整体重算。
+    # 只写「传了的字段」会把旧值留在库里 —— water→bath 后 amount=150/unit=ml
+    # 还挂着，列表显示「洗澡 · 150ml」；supplement→massage 后 substance=AD 还在，
+    # 显示「抚触 · AD」。校验口径直接复用 care_events 的纯函数，不另抄一套。
+    if record_type == "care" and "event_type" in changed:
+        from blueprints.care_events import validate_care_fields
+
+        merged = dict(before)
+        merged.update(changed)
+        norm, err = validate_care_fields(merged, require_type=True)
+        if err:
+            return {"success": False, "error": err}
+        for col in ("duration_minutes", "amount", "unit", "substance"):
+            target = norm.get(col, before.get(col))
+            if f"{col} = ?" in sets:
+                i = sets.index(f"{col} = ?")      # 同一列不能出现两次
+                sets.pop(i)
+                values.pop(i)
+            sets.append(f"{col} = ?")
+            values.append(target)
+            changed[col] = target
 
     # 生长记录：改了身高或体重后 BMI 必须跟着重算，否则趋势图会出现旧 BMI
     if record_type == "growth":

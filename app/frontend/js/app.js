@@ -19990,9 +19990,38 @@ function loadDiaperReport(startStr, endStr) {
  *   早教按「次」计 = 一共做了多少次（频次）；
  *   补剂按种类分 = AD/D3/DHA 才是家长关心的颗粒度，不是「补剂 12 次」一句话。
  */
+/** 取范围内全部照护记录：后端单次上限 2000，超了必须翻页取完。
+ *
+ *  报表要的是准确数字，截断一次整份统计就偏小（总次数、早教覆盖、补剂种类
+ *  全都跟着错），而且家长没法从界面上看出哪里少了。此前只弹一句
+ *  「报表只统计了最近 2000 条」——告诉了也还是错的，不如把剩下的页取完。
+ *  maxRecords 是防死循环的兜底：30 天 2 万条已远超真实使用强度。
+ */
+function fetchAllCareInRange(startStr, endStr) {
+    const pageSize = 2000;
+    const maxRecords = 20000;
+    const acc = [];
+    const next = offset => api(`/api/babies/${App.currentBaby}/care-events?`
+        + new URLSearchParams({
+            start: startStr, end: endStr, limit: String(pageSize), offset: String(offset),
+        })).then(res => {
+        if (!res.success) return res;
+        const page = res.data || [];
+        acc.push(...page);
+        // 空页兜底：后端若把 has_more 算错（返回 true 但没数据），
+        // acc 不再增长，翻页条件却仍然成立 —— 会打请求直到把浏览器拖死。
+        if (page.length === 0) return Object.assign({}, res, { data: acc });
+        if (res.has_more && acc.length < maxRecords) return next(acc.length);
+        return Object.assign({}, res, {
+            data: acc,
+            truncated: !!(res.has_more && acc.length >= maxRecords),
+        });
+    });
+    return next(0);
+}
+
 function loadCareReport(startStr, endStr) {
-    const params = new URLSearchParams({ start: startStr, end: endStr, limit: '2000' });
-    api(`/api/babies/${App.currentBaby}/care-events?${params.toString()}`).then(res => {
+    fetchAllCareInRange(startStr, endStr).then(res => {
         if (!res.success) {
             renderReportError(res.message);
             return;
@@ -20076,9 +20105,8 @@ function loadCareReport(startStr, endStr) {
             { label: '日常照护', value: dailyText },
         ]);
 
-        // 后端 limit 上限 2000。被截断时报表数字会偏小，必须说出来，
-        // 否则家长会当成「这 30 天就这么多次」。
-        if (res.has_more) showToast('记录超过 2000 条，报表只统计了最近 2000 条');
+        // 已翻页取全；只有撞到兜底上限才会 truncate，这时候必须说出来。
+        if (res.truncated) showToast('记录超过 20000 条，报表只统计了最近 20000 条');
     }).catch(err => {
         renderReportError('照护报表加载失败');
         console.error('加载照护报表失败:', err);

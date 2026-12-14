@@ -49,11 +49,15 @@ CARE_EVENT_TYPE_LABEL = {
 DOSE_EVENT_TYPES = {"water", "supplement"}
 
 
-def _validate_care_payload(data, require_type=True):
-    """校验并归一化照护事件字段，返回 (values, error_response)。
+def validate_care_fields(data, require_type=True):
+    """校验并归一化照护事件字段，返回 (values, error_message)。
 
-    POST 与 PUT 共用同一套校验（各写一遍是改一处漏一处的重灾区）。
-    values 是 dict，PUT 只更新传了的字段。
+    🔴 纯函数，不碰 Flask response：HTTP 端点（POST/PUT）与 AI 工具（create_care_record）
+    共用同一套校验。两边各抄一套必然走岔 —— AI 放过一个后端会拒的值，用户从对话框
+    记下的就是一条脏记录，且只在报表/统计里才暴露。
+
+    POST 与 PUT 也共用（各写一遍是改一处漏一处的重灾区）。
+    values 是 dict，PUT 只更新传了的字段；出错时返回 (None, 中文原因)。
     """
     values = {}
 
@@ -61,38 +65,42 @@ def _validate_care_payload(data, require_type=True):
     if event_type or require_type:
         ok, event_type, err = validate_enum(event_type, VALID_CARE_EVENT_TYPES, "照护类型")
         if not ok:
-            return None, (jsonify({"success": False, "message": err}), 400)
+            return None, err
         if not event_type:
-            return None, (jsonify({"success": False, "message": "请选择照护类型"}), 400)
+            return None, "请选择照护类型"
         values["event_type"] = event_type
 
     if "start_time" in data or require_type:
         ok, start_time, err = validate_datetime(data.get("start_time"), "时间")
         if not ok:
-            return None, (jsonify({"success": False, "message": err}), 400)
+            return None, err
         if not start_time:
-            return None, (jsonify({"success": False, "message": "请填写时间"}), 400)
+            return None, "请填写时间"
         values["start_time"] = start_time
+
+    # 有效类型（改后的）：剂量/时长/补剂种类都按它判，别用 data 里的旧值
+    eff_type = values.get("event_type") or data.get("event_type")
 
     if "duration_minutes" in data:
         ok, duration, err = validate_duration(data.get("duration_minutes"), "时长")
         if not ok:
-            return None, (jsonify({"success": False, "message": err}), 400)
-        values["duration_minutes"] = duration or 0
+            return None, err
+        # 喝水/补剂记的是剂量不是时长：页面在这两个类型下连时长输入框都不显示，
+        # 留着旧值只会在列表里冒出「喝水 · 20分钟 · 150ml」这种没人填过的时长。
+        values["duration_minutes"] = 0 if eff_type in DOSE_EVENT_TYPES else (duration or 0)
 
     # 剂量只对喝水/补剂有意义：别的类型即使传了也归一化成空，
     # 不报错 —— 「把 bath 改成 water 再改回来」时残留的旧剂量不该把用户卡在 400 上。
-    eff_type = values.get("event_type") or data.get("event_type")
     if "amount" in data:
         ok, amount, err = validate_amount(data.get("amount"), "剂量")
         if not ok:
-            return None, (jsonify({"success": False, "message": err}), 400)
+            return None, err
         values["amount"] = amount if eff_type in DOSE_EVENT_TYPES else None
 
     if "unit" in data:
         ok, unit, err = validate_enum(data.get("unit"), VALID_DOSE_UNITS, "单位")
         if not ok:
-            return None, (jsonify({"success": False, "message": err}), 400)
+            return None, err
         if eff_type == "water":
             unit = "ml"          # 喝水量只有毫升，别让「滴」混进水量统计
         if eff_type not in DOSE_EVENT_TYPES:
@@ -101,7 +109,7 @@ def _validate_care_payload(data, require_type=True):
 
     # 补剂填了剂量却没选单位（1 粒？1 滴？1ml？）—— 这种记录以后没法汇总，直接问清楚
     if eff_type == "supplement" and values.get("amount") and not values.get("unit"):
-        return None, (jsonify({"success": False, "message": "请选择剂量单位"}), 400)
+        return None, "请选择剂量单位"
 
     # 补剂种类：只对 supplement 有意义。别类型传了归一化成空
     # （与 amount/unit 同款：改类型时残留的旧值不该把用户卡在 400）。
@@ -111,18 +119,23 @@ def _validate_care_payload(data, require_type=True):
     if "substance" in data:
         raw_substance = str(data.get("substance") or "").strip()
         if raw_substance and raw_substance not in VALID_SUPPLEMENT_SUBSTANCES:
-            return None, (jsonify({
-                "success": False,
-                "message": "补剂种类无效，有效值：%s" % ", ".join(sorted(VALID_SUPPLEMENT_SUBSTANCES)),
-            }), 400)
+            return None, "补剂种类无效，有效值：%s" % ", ".join(sorted(VALID_SUPPLEMENT_SUBSTANCES))
         values["substance"] = raw_substance if eff_type == "supplement" else ''
 
     if "note" in data:
         ok, note, err = validate_text_length(data.get("note"), NOTE_MAX_LENGTH, "备注")
         if not ok:
-            return None, (jsonify({"success": False, "message": err}), 400)
+            return None, err
         values["note"] = note or ""
 
+    return values, None
+
+
+def _validate_care_payload(data, require_type=True):
+    """HTTP 端点用的包装：把纯校验的错误原因包成 (jsonify, 400)。"""
+    values, err = validate_care_fields(data, require_type)
+    if err:
+        return None, (jsonify({"success": False, "message": err}), 400)
     return values, None
 
 
@@ -181,13 +194,28 @@ def list_care_events(baby_id):
         where.append("event_type = ?")
         params.append(event_type)
     if types_raw:
-        types = [t.strip() for t in types_raw.split(",") if t.strip()]
+        # 逐个校验 + 去重（保序）。
+        # 去重不是洁癖：`?types=bath,bath,…` 重复 4 万次时，校验全部合法，
+        # 拼出来的 `IN (?,?,…)` 会撞 SQLite 的变量上限，接口直接 500
+        # 「数据库操作失败」——一个纯参数就能打出的 500。去重后最多 25 个占位符
+        # （白名单本身就 25 个），顺带让 SQL 短下来。
+        types = []
+        seen = set()
+        for raw in types_raw.split(","):
+            item = raw.strip()
+            if not item:
+                continue
+            if item not in VALID_CARE_EVENT_TYPES:
+                # 只报第一个非法值：把 4 万个待校验值原样回显没有意义，还会放大响应体
+                return jsonify({
+                    "success": False,
+                    "message": "照护类型无效：%s" % item[:32],
+                }), 400
+            if item not in seen:
+                seen.add(item)
+                types.append(item)
         if not types:
             return jsonify({"success": False, "message": "照护类型无效"}), 400
-        # 逐个校验：拼错一个就 400，别静默少筛一类（少筛会让列表多出别的类型）
-        bad = [t for t in types if t not in VALID_CARE_EVENT_TYPES]
-        if bad:
-            return jsonify({"success": False, "message": "照护类型无效：%s" % ",".join(bad)}), 400
         where.append("event_type IN (%s)" % ",".join("?" * len(types)))
         params.extend(types)
     if start:
@@ -234,11 +262,22 @@ def update_care_event(baby_id, record_id):
     if err_resp:
         return err_resp
 
-    # 时间/类型必填（合并后一定有值）；其余字段只有传了才更新
-    updates = {}
-    for k in ("event_type", "start_time", "duration_minutes", "amount", "unit", "note"):
-        if k in data or k in ("event_type", "start_time"):
-            updates[k] = values.get(k)
+    # 时间/类型必填（合并后一定有值）；其余字段只有传了才更新。
+    # 🔴 例外：只要传了 event_type（类型可能变了），剂量三件套 + 时长就必须按新类型
+    # 整体重写。只写「data 里出现过的字段」会把旧值留在库里 —— water→bath 后
+    # amount=150/unit=ml 还挂着，列表显示「洗澡 · 150ml」；supplement→massage 后
+    # substance=AD 还在，显示「抚触 · AD」。这类残留只有界面看得见，统计里查不出来。
+    normalized = ("duration_minutes", "amount", "unit", "substance")
+    type_changed = "event_type" in data
+    write_keys = {"event_type", "start_time", "note"}
+    write_keys |= {k for k in normalized if k in data}
+    if type_changed:
+        write_keys |= set(normalized)
+    updates = {
+        k: values.get(k)
+        for k in ("event_type", "start_time", "duration_minutes", "amount", "unit", "substance", "note")
+        if k in write_keys
+    }
     if "author" in data:
         updates["author"] = normalize_author(data)
     if updates:
