@@ -7,7 +7,8 @@
 时间格式约定与喂奶一致：库里一律 'YYYY-MM-DD HH:MM:SS'。
 前端 datetime-local 给 'YYYY-MM-DDTHH:MM'，快捷按钮给 'YYYY-MM-DD HH:MM:SS'，
 混存会让按日期范围筛选漏记录（'T' > ' '）。入参走 validate_datetime 归一化，
-查询用 substr(start_time,1,10) 比日期、排序用 replace(start_time,'T',' ')'。
+查询用 substr(start_time,1,10) 比日期、排序直接按 start_time
+（库里格式既已统一，排序键再套 replace() 只会让索引失效、首屏全表扫）。
 """
 
 import datetime
@@ -166,7 +167,10 @@ def list_sleep_records(baby_id):
         query += " AND substr(start_time, 1, 10) <= ?"
         params.append(end[:10])
 
-    query += " ORDER BY replace(start_time, 'T', ' ') DESC"
+    # 排序直接按时间列：库内格式由写入端统一成 'YYYY-MM-DD HH:MM:SS'
+    # （启动清洗 + verify_time_normalization 门禁盯着），再套 replace() 会让
+    # SQLite 用不上 (baby_id, 时间列) 索引，首屏每次都要全表扫再排序。
+    query += " ORDER BY start_time DESC"
 
     try:
         limit = int(request.args.get("limit", 100))
@@ -255,7 +259,7 @@ def get_sleep_stats(baby_id):
 
     last_row = db.execute(
         "SELECT start_time FROM sleep_records WHERE baby_id = ? "
-        "ORDER BY replace(start_time, 'T', ' ') DESC LIMIT 1",
+        "ORDER BY start_time DESC LIMIT 1",
         (baby_id,),
     ).fetchone()
     last_time = last_row["start_time"] if last_row else None

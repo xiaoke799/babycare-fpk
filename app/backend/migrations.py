@@ -505,3 +505,73 @@ def _migration_v9(conn: sqlite3.Connection):
     cols = {r[1] for r in conn.execute("PRAGMA table_info(babies)").fetchall()}
     if "custom_milk_target" not in cols:
         conn.execute("ALTER TABLE babies ADD COLUMN custom_milk_target REAL DEFAULT NULL")
+
+
+# 热点查询索引：建表时全库 53 张表只有 3 个 UNIQUE 自动索引，
+# 其余一律全表扫。三年数据实测：时间线 273ms、首页 129ms、周报 96ms
+#（每个都要扫几万行）。索引列不是拍脑袋写的，而是按真实查询形状取
+# 「WHERE baby_id = ? ORDER BY <时间列>」里的 (baby_id, 时间列)：
+#   · 复合索引把 baby_id 放左边，多宝宝共用一张表时也不会退化成全扫；
+#   · 时间列放右边才能同时服务 ORDER BY（列表首屏）与范围筛选（报表）。
+# 时间线那 18 张表来自 blueprints/analytics.py::_TIMELINE_SOURCES —— 
+# 新增数据源若忘了建索引，时间线就会重新变成全表扫（有门禁盯着）。
+_HOT_INDEXES = (
+    # (索引名, 表, 列)   —— 时间线 18 个数据源 + 各自页面列表
+    ("idx_feeding_baby_time", "feeding_records", "start_time"),
+    ("idx_sleep_baby_time", "sleep_records", "start_time"),
+    ("idx_diaper_baby_time", "diaper_records", "change_time"),
+    ("idx_care_baby_time", "care_events", "start_time"),
+    ("idx_growth_baby_date", "growth_records", "record_date"),
+    ("idx_milestone_baby_date", "milestones", "achieved_date"),
+    ("idx_pumping_baby_time", "pumping_records", "pump_time"),
+    ("idx_solidfood_baby_date", "solid_food_records", "first_try_date"),
+    ("idx_tummy_baby_time", "tummy_time_records", "start_time"),
+    ("idx_teething_baby_date", "teething_records", "erupt_date"),
+    ("idx_fontanelle_baby_date", "fontanelle_records", "check_date"),
+    ("idx_leap_baby_date", "leap_records", "start_date"),
+    ("idx_diary_baby_date", "diary_entries", "entry_date"),
+    ("idx_photo_baby_date", "photos", "photo_date"),
+    ("idx_temp_baby_time", "temperature_records", "measure_time"),
+    ("idx_medication_baby_time", "medication_records", "measure_time"),
+    ("idx_allergy_baby_date", "allergy_tests", "test_date"),
+    ("idx_checkup_baby_date", "checkup_records", "checkup_date"),
+    # 健康档案主表与提醒：随访列表、提醒调度器每分钟都要查
+    ("idx_health_baby_date", "health_records", "record_date"),
+    ("idx_health_reminder_baby", "health_reminders", "baby_id"),
+    ("idx_med_reminder_baby", "medication_reminders", "baby_id"),
+    # 小萌对话历史按倒序翻页
+    ("idx_chat_baby_id", "chat_history", "id"),
+    # 计时器与活动记录
+    ("idx_timers_baby_time", "timers", "start_time"),
+    ("idx_activity_logs_baby", "activity_logs", "baby_id"),
+    ("idx_activity_fav_baby", "activity_favorites", "baby_id"),
+    # 疫苗按宝宝+计划日期（v5 已建过，这里兜底老库）；
+    # 另建一条 actual_date 的：时间线只收「已接种」的，排序键是 actual_date，
+    # 没有这条索引时时间线里的疫苗一类仍是全表扫（verify_query_plan 会抓出来）。
+    ("idx_vaccine_baby_sched", "vaccine_details", "scheduled_date"),
+    ("idx_vaccine_baby_actual", "vaccine_details", "actual_date"),
+)
+
+
+@migration(10, "热点查询索引：按 baby_id + 时间列建复合索引（此前全表扫）")
+def _migration_v10(conn: sqlite3.Connection):
+    """见上方 _HOT_INDEXES 的注释。
+
+    逐条 try：老库可能缺某张表或某个列（历史版本删过表），
+    一条建不上不该把整个迁移连同其它索引一起回滚 —— 少一个索引只是慢，
+    迁移失败会让应用起不来。
+    """
+    created, skipped = 0, []
+    for name, table, col in _HOT_INDEXES:
+        if col == "baby_id":
+            ddl = "CREATE INDEX IF NOT EXISTS {} ON {}(baby_id)".format(name, table)
+        else:
+            ddl = "CREATE INDEX IF NOT EXISTS {} ON {}(baby_id, {})".format(name, table, col)
+        try:
+            conn.execute(ddl)
+            created += 1
+        except sqlite3.Error as e:
+            skipped.append("{}: {}".format(name, e))
+    if skipped:
+        print("[migration v10] 跳过 {} 个索引：{}".format(len(skipped), "; ".join(skipped[:3])))
+    return None

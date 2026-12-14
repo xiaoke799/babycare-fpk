@@ -152,8 +152,10 @@ def list_feeding_records(baby_id):
         query += " AND substr(start_time, 1, 10) <= ?"
         params.append(end[:10])
 
-    # 排序前把 'T' 归一化成空格，避免两种格式混存时排在后面的记录抢到前面
-    query += " ORDER BY replace(start_time, 'T', ' ') DESC"
+    # 排序直接按时间列：库内格式由写入端统一成 'YYYY-MM-DD HH:MM:SS'
+    # （启动清洗 + verify_time_normalization 门禁盯着），再套 replace() 会让
+    # SQLite 用不上 (baby_id, 时间列) 索引，首屏每次都要全表扫再排序。
+    query += " ORDER BY start_time DESC"
 
     try:
         limit = int(request.args.get("limit", 100))
@@ -277,7 +279,7 @@ def get_feeding_stats(baby_id):
     # 上次喂奶 + 距今天数
     last_row = db.execute(
         "SELECT start_time FROM feeding_records WHERE baby_id = ? "
-        "ORDER BY replace(start_time, 'T', ' ') DESC LIMIT 1",
+        "ORDER BY start_time DESC LIMIT 1",
         (baby_id,),
     ).fetchone()
     last_time = last_row["start_time"] if last_row else None
@@ -291,7 +293,7 @@ def get_feeding_stats(baby_id):
     # 平均喂奶间隔（近 7 天，只算 12 小时内的相邻间隔）
     recent = db.execute(
         "SELECT start_time FROM feeding_records WHERE baby_id = ? AND substr(start_time, 1, 10) >= ? "
-        "ORDER BY replace(start_time, 'T', ' ')",
+        "ORDER BY start_time",
         (baby_id, week_start),
     ).fetchall()
     stamps = []
@@ -394,7 +396,7 @@ def list_pumping_records(baby_id):
     db = get_db()
     rows = db.execute(
         "SELECT * FROM pumping_records WHERE baby_id = ? "
-        "ORDER BY replace(pump_time, 'T', ' ') DESC LIMIT 100",
+        "ORDER BY pump_time DESC LIMIT 100",
         (baby_id,)
     ).fetchall()
     return jsonify({"success": True, "data": [dict(r) for r in rows]})

@@ -380,7 +380,7 @@ def health_summary(baby_id):
         # 表名是 temperature_records（不是 temperatures）
         latest_temp = db.execute(
             "SELECT temperature, measure_time, measure_method, is_fever FROM temperature_records "
-            "WHERE baby_id = ? ORDER BY replace(measure_time, 'T', ' ') DESC LIMIT 1",
+            "WHERE baby_id = ? ORDER BY measure_time DESC LIMIT 1",
             (baby_id,),
         ).fetchone()
         latest_temperature = (

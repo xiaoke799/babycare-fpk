@@ -83,13 +83,14 @@ def get_clinic_summary(baby_id):
     ).fetchall()
 
     # ---- 医生常问的四项：近期体温、用药史、过敏史、疫苗接种 ----
-    # 时间列可能是 'YYYY-MM-DD HH:MM:SS' 也可能是带 T 的 datetime-local 格式，
-    # 排序统一 replace 成空格，否则两类数据混着排会乱序。
+    # 时间列格式由写入端统一（启动清洗兜底），这里直接按列排序：
+    # 再套 replace(measure_time,'T',' ') 会让 (baby_id, measure_time) 索引失效，
+    # 排序键变成表达式就只能全表扫再临时排序。
     recent_temperatures = _safe_query(
         db,
         'SELECT temperature, measure_time, measure_method, is_fever, note '
         'FROM temperature_records WHERE baby_id = ? '
-        'ORDER BY replace(measure_time, \'T\', \' \') DESC LIMIT 10',
+        'ORDER BY measure_time DESC LIMIT 10',
         (baby_id,),
     )
 
@@ -97,7 +98,7 @@ def get_clinic_summary(baby_id):
         db,
         'SELECT medication_name, dosage, dosage_unit, measure_time, note '
         'FROM medication_records WHERE baby_id = ? '
-        'ORDER BY replace(measure_time, \'T\', \' \') DESC LIMIT 10',
+        'ORDER BY measure_time DESC LIMIT 10',
         (baby_id,),
     )
 
