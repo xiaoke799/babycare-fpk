@@ -292,6 +292,8 @@ def get_diaper_report(baby_id):
             "daily_stats": [],
             "color_distribution": {},
             "skin_trend": [],
+            "stool_texture_distribution": {},
+            "stool_amount_distribution": {},
         }})
 
     # 基础统计
@@ -327,6 +329,16 @@ def get_diaper_report(baby_id):
         if r["skin_condition"]:
             skin_trend.append({"date": r["change_time"][:10], "condition": r["skin_condition"]})
 
+    # 大便性状/量分布（纸质记录本新增列）：家长记性状是为了看趋势，
+    # 报表不汇总就白记了。只统计真填了值的记录。
+    texture_dist = {}
+    amount_dist = {}
+    for r in records:
+        if r["stool_texture"]:
+            texture_dist[r["stool_texture"]] = texture_dist.get(r["stool_texture"], 0) + 1
+        if r["stool_amount"]:
+            amount_dist[r["stool_amount"]] = amount_dist.get(r["stool_amount"], 0) + 1
+
     # 计算日均
     days_span = max((datetime.datetime.strptime(records[-1]["change_time"][:10], "%Y-%m-%d") -
                      datetime.datetime.strptime(records[0]["change_time"][:10], "%Y-%m-%d")).days, 1) + 1
@@ -342,6 +354,8 @@ def get_diaper_report(baby_id):
         "daily_stats": daily_list,
         "color_distribution": color_dist,
         "skin_trend": skin_trend,
+        "stool_texture_distribution": texture_dist,
+        "stool_amount_distribution": amount_dist,
     }})
 
 

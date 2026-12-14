@@ -19776,7 +19776,18 @@ function loadDiaperReport(startStr, endStr) {
         // 用错字段时 new Date(undefined) 是 NaN，排序不变、平均间隔算出 NaN 分钟。
         const wetCount = records.filter(r => r.diaper_type === 'wet' || r.diaper_type === 'both').length;
         const dirtyCount = records.filter(r => r.diaper_type === 'dirty' || r.diaper_type === 'both').length;
-        
+
+        // 大便性状分布（纸质记录本新增）：家长记稀水/糊状/软条/干硬就是为了看趋势，
+        // 报表里不汇总等于白记。只统计填了性状的（其余是没记或非大便）。
+        const textureCount = {};
+        records.forEach(r => {
+            if (r.stool_texture) textureCount[r.stool_texture] = (textureCount[r.stool_texture] || 0) + 1;
+        });
+        const textureText = Object.keys(textureCount).length
+            ? Object.entries(textureCount).sort((a, b) => b[1] - a[1])
+                .map(([k, v]) => `${k} ${v}次`).join(' · ')
+            : '未记录';
+
         renderSummaryCards([
             { value: records.length + '次', label: '更换次数' },
             { value: wetCount + '次', label: '小便' },
@@ -19799,12 +19810,14 @@ function loadDiaperReport(startStr, endStr) {
             renderStats([
                 { label: '平均间隔', value: avgInterval.toFixed(0) + ' 分钟' },
                 { label: '每天平均', value: (records.length / 30).toFixed(1) + ' 次' },
+                { label: '大便性状', value: textureText },
             ]);
         } else {
             // ⚠ 只有 0~1 条时 renderStats 压根不会被调，页面上留着上一个 tab 的数字
             renderStats([
                 { label: '平均间隔', value: '记录不足，无法计算' },
                 { label: '每天平均', value: (records.length / 30).toFixed(1) + ' 次' },
+                { label: '大便性状', value: textureText },
             ]);
         }
     }).catch(err => {
@@ -22234,6 +22247,51 @@ const AIW_TYPES = {
                     change_time: aiwToDbTime(v.change_time),
                     diaper_type: t,
                     color: (t === 'dirty' || t === 'both') ? (v.color || null) : null,
+                    note: v.note || '',
+                    author: readAuthor('aiwAuthor'),
+                })
+            });
+        },
+    },
+    care: {
+        label: '日常照护',
+        placeholder: '如：刚洗澡了 / 喂了 D3 / 做了翻身练习',
+        extract(input) {
+            // 专用端点：prompt 里只判断照护这一大类，比 extract-auto 混判更准
+            return api('/api/ai/write/extract-care', {
+                method: 'POST', body: JSON.stringify({ input })
+            });
+        },
+        fields: [
+            { key: 'event_type', label: '照护类型', type: 'select',
+              options: CARE_EVENT_TYPES.map(t => [t.value, t.label]), fallback: 'bath' },
+            { key: 'substance', label: '补剂种类', type: 'select',
+              options: [['', '不填'], ...CARE_SUBSTANCES.map(s => [s, s])] },
+            { key: 'amount', label: '剂量', type: 'number' },
+            { key: 'unit', label: '单位', type: 'select',
+              options: [['', '无'], ['ml', 'ml'], ['粒', '粒'], ['滴', '滴'], ['片', '片'], ['包', '包'], ['g', 'g'], ['IU', 'IU']] },
+            { key: 'duration_minutes', label: '时长 (分钟)', type: 'number' },
+            { key: 'note', label: '备注', type: 'text' },
+        ],
+        timeField: { key: 'start_time', label: '时间', defaultNow: true },
+        save(v) {
+            const type = v.event_type || 'bath';
+            const amount = aiwNum(v.amount);
+            let unit = v.unit || '';
+            // 后端要求「补剂填了剂量必须带单位」：模型常只给「1 粒」的 1 忘了单位，
+            // 这里按类型兜底，别让用户在确认卡上点了「记下来」才收到 400。
+            if (type === 'water') unit = 'ml';
+            else if (type === 'supplement' && !unit && amount != null) unit = '粒';
+            return api(`/api/babies/${App.currentBaby}/care-events`, {
+                method: 'POST',
+                body: JSON.stringify({
+                    event_type: type,
+                    start_time: aiwToDbTime(v.start_time),
+                    // 非补剂传了种类后端会归一化成空，这里就不用再判一遍
+                    substance: v.substance || '',
+                    amount: amount,
+                    unit: unit,
+                    duration_minutes: parseInt(v.duration_minutes, 10) || 0,
                     note: v.note || '',
                     author: readAuthor('aiwAuthor'),
                 })

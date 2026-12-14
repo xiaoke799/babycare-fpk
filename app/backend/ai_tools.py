@@ -41,6 +41,9 @@ from validators import (
     VALID_FEEDING_SIDES,
     MILK_FEEDING_TYPES,
     VALID_DIAPER_TYPES,
+    VALID_CARE_EVENT_TYPES,
+    VALID_DOSE_UNITS,
+    VALID_SUPPLEMENT_SUBSTANCES,
     DURATION_MAX,
     NOTE_MAX_LENGTH,
     NAME_MAX_LENGTH,
@@ -361,7 +364,7 @@ def get_tool_definitions(baby_id: Optional[int] = None,
                 "properties": {
                     "record_type": {
                         "type": "string",
-                        "enum": ["feeding", "sleep", "diaper", "growth", "health"],
+                        "enum": ["feeding", "sleep", "diaper", "growth", "health", "care"],
                         "description": "要修改的记录类型。",
                     },
                     "record_id": {
@@ -376,7 +379,8 @@ def get_tool_definitions(baby_id: Optional[int] = None,
                             "sleep: start_time/end_time/duration_minutes/quality/is_nap/note；"
                             "diaper: time/diaper_type/color/skin_condition/brand/note；"
                             "growth: date/weight_kg/height_cm/head_cm/note；"
-                            "health: record_date/health_type/title/hospital/doctor/temperature/symptom/medication/diagnosis/advice/note。"
+                            "health: record_date/health_type/title/hospital/doctor/temperature/symptom/medication/diagnosis/advice/note；"
+                            "care（日常照护/早教打卡）: start_time/event_type/duration_minutes/amount/unit/substance/note。"
                             "哺乳时长单位是分钟；改生长记录的身高体重后 BMI 会自动重算。"
                         ),
                         "properties": {
@@ -387,7 +391,10 @@ def get_tool_definitions(baby_id: Optional[int] = None,
                             "side": {"type": "string", "enum": FEEDING_SIDE_LIST, "description": "哺乳侧（feeding）。"},
                             "left_duration": {"type": "number", "description": "左侧哺乳时长，单位分钟（feeding）。"},
                             "right_duration": {"type": "number", "description": "右侧哺乳时长，单位分钟（feeding）。"},
-                            "duration_minutes": {"type": "number", "description": "睡眠时长分钟（sleep）。"},
+                            "duration_minutes": {"type": "number", "description": "睡眠/照护时长分钟（sleep/care）。"},
+                            "event_type": {"type": "string", "enum": sorted(VALID_CARE_EVENT_TYPES), "description": "照护类型（care）。"},
+                            "unit": {"type": "string", "description": "剂量单位 ml/粒/滴…（care）。"},
+                            "substance": {"type": "string", "description": "补剂种类 AD/D3/DHA/益生菌等（care，仅 supplement）。"},
                             "quality": {"type": "string", "enum": ["good", "normal", "poor"], "description": "睡眠质量（sleep）。"},
                             "is_nap": {"type": "boolean", "description": "是否白天小憩（sleep）。"},
                             "time": {"type": "string", "description": "如厕时间 YYYY-MM-DD HH:MM（diaper）。"},
@@ -424,7 +431,7 @@ def get_tool_definitions(baby_id: Optional[int] = None,
                 "properties": {
                     "record_type": {
                         "type": "string",
-                        "enum": ["feeding", "sleep", "diaper", "growth", "health"],
+                        "enum": ["feeding", "sleep", "diaper", "growth", "health", "care"],
                         "description": "要删除的记录类型。",
                     },
                     "record_id": {
@@ -1167,6 +1174,16 @@ _UPDATE_FIELDS: Dict[str, Dict[str, Tuple[str, str]]] = {
         "head_cm": ("head_circumference", "head"),
         "note": ("note", "note"),
     },
+    # 日常照护 / 早教打卡：能查就能改（否则 AI 只能说「我改不了，你去照护页改」）
+    "care": {
+        "start_time": ("start_time", "dt"),
+        "event_type": ("event_type", "care_type"),
+        "duration_minutes": ("duration_minutes", "duration"),
+        "amount": ("amount", "amount"),
+        "unit": ("unit", "dose_unit"),
+        "substance": ("substance", "substance"),
+        "note": ("note", "note"),
+    },
     "health": {
         "record_date": ("record_date", "date"),
         "health_type": ("record_type", "health_type"),
@@ -1214,6 +1231,19 @@ def _convert_update_value(kind: str, value: Any, field_name: str) -> Tuple[bool,
         return validate_enum(value, VALID_FEEDING_TYPES, field_name)
     if kind == "diaper_type":
         return validate_enum(value, VALID_DIAPER_TYPES, field_name)
+    if kind == "care_type":
+        return validate_enum(value, VALID_CARE_EVENT_TYPES, field_name)
+    if kind == "dose_unit":
+        return validate_enum(value, VALID_DOSE_UNITS, field_name)
+    if kind == "substance":
+        # 补剂种类白名单含大写缩写（AD/D3/DHA），不能用 validate_enum 的 lower，
+        # 否则 D3 会被判无效（与 care_events 写入端同一口径）。
+        s = str(value or "").strip()
+        if not s:
+            return True, "", None
+        if s not in VALID_SUPPLEMENT_SUBSTANCES:
+            return False, None, f"{field_name}无效，可选 {'/'.join(sorted(VALID_SUPPLEMENT_SUBSTANCES))}"
+        return True, s, None
     if kind == "side":
         return _validate_choice(value, VALID_FEEDING_SIDES, field_name)
     if kind == "color":
@@ -1284,7 +1314,8 @@ def _run_update_record(args: Dict[str, Any], db: sqlite3.Connection, baby_id: in
         return {"success": False, "error": "没有要修改的字段（fields 为空）"}
 
     table = {"feeding": "feeding_records", "sleep": "sleep_records", "diaper": "diaper_records",
-             "growth": "growth_records", "health": "health_records"}[record_type]
+             "growth": "growth_records", "health": "health_records",
+             "care": "care_events"}[record_type]
 
     row = db.execute(f"SELECT * FROM {table} WHERE id = ? AND baby_id = ?", (record_id, baby_id)).fetchone()
     if not row:
@@ -1371,6 +1402,7 @@ def _run_delete_record(args: Dict[str, Any], db: sqlite3.Connection, baby_id: in
         "diaper": "diaper_records",
         "growth": "growth_records",
         "health": "health_records",
+        "care": "care_events",
     }
     if record_type not in table_map:
         return {"success": False, "error": f"不支持的类型 {record_type}"}

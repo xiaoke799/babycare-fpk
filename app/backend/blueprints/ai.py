@@ -1332,6 +1332,22 @@ def ai_extract_diaper():
     return _ai_write_fail('无法识别，请手动填写')
 
 
+@bp.route('/api/ai/write/extract-care', methods=['POST'])
+def ai_extract_care():
+    """AI 提取日常照护 / 早教打卡记录（洗澡/抚触/喝水/补剂/早教练习…）"""
+    data = request.get_json()
+    if not data or not data.get('input'):
+        return jsonify({'success': False, 'message': '请输入描述'}), 400
+    if not _check_llm_available():
+        return jsonify({'success': False, 'message': '请先配置 AI 大模型'}), 400
+
+    from ai_writer import extract_care_record
+    ok, record = extract_care_record(data['input'])
+    if ok:
+        return jsonify({'success': True, 'record': record, 'message': '已提取照护记录，请确认后保存'})
+    return _ai_write_fail('无法识别，请手动填写')
+
+
 @bp.route('/api/ai/write/extract-growth', methods=['POST'])
 def ai_extract_growth():
     """AI 提取成长记录"""

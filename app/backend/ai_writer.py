@@ -437,6 +437,36 @@ def generate_yearly_summary(baby_context: Dict[str, Any], yearly_data: Dict[str,
 
 # ==================== 更多记录类型的 AI 提取 ====================
 
+CARE_EXTRACTION_PROMPT = """你是一位婴儿日常照护记录助手。根据用户描述，提取照护/早教打卡记录的结构化信息。
+
+照护类型必须用英文键（中文名仅供参考）：{care_types}
+
+要求：
+1. 从用户自然语言描述中提取：时间、照护类型、时长或剂量（按类型二选一）、备注
+2. 时长型（洗澡/按摩/早教练习等）填 duration_minutes；剂量型（喝水/补剂）填 amount+unit
+3. 喝水单位固定 ml；补剂种类仅 supplement 填，取值 AD|D3|DHA|益生菌|铁剂|乳糖酶|其他
+4. 用户没说的数值填 null，不要编造
+5. 以 JSON 格式返回
+
+用户描述：{user_input}
+当前时间：{current_time}
+
+返回格式：
+```json
+{{
+  "start_time": "YYYY-MM-DD HH:MM:SS",
+  "event_type": "上面括号里的英文键之一",
+  "substance": "补剂种类或空",
+  "amount": 数字或null,
+  "unit": "ml|粒|滴|片|包|g|IU 或空",
+  "duration_minutes": 数字或null,
+  "note": "补充说明"
+}}
+```
+
+请提取："""
+
+
 DIAPER_EXTRACTION_PROMPT = """你是一位婴儿护理记录助手。根据用户描述，提取换尿布记录的结构化信息。
 
 要求：
@@ -666,6 +696,8 @@ AUTO_RECORD_PROMPT = """你是一位育儿记录分类助手。用户在育儿�
 - milestone 发育里程碑（会翻身、会叫妈妈等）
 - teething 长牙
 - allergy 过敏原测试
+- care 日常照护 / 早教打卡（洗澡、洗脸、抚触、喝水、吃补剂、早教练习等）
+  照护类型必须用下面这些英文键（中文名仅供参考）：{care_types}
 
 判断规则：
 1. 只有"陈述已经发生的事实"才算记录；提问、求助、闲聊、计划一律 type=none
@@ -695,6 +727,9 @@ AUTO_RECORD_PROMPT = """你是一位育儿记录分类助手。用户在育儿�
 - milestone: {{"achieved_date":"YYYY-MM-DD","title":"名称","description":"描述","category":"motor|language|social|cognitive"}}
 - teething: {{"eruption_date":"YYYY-MM-DD","tooth_position":"upper_front|lower_front|upper_molar|lower_molar|upper_canine|lower_canine","tooth_name":"牙名","note":"备注"}}
 - allergy: {{"test_date":"YYYY-MM-DD","allergen":"过敏原","test_result":"positive|negative|uncertain","test_method":"方法","note":"备注"}}
+- care: {{"start_time":"YYYY-MM-DD HH:MM:SS","event_type":"上面括号里的英文键之一","substance":"AD|D3|DHA|益生菌|铁剂|乳糖酶|其他（仅 supplement 填，其余留空）","amount":数字或null,"unit":"ml|粒|滴|片|包|g|IU（喝水固定 ml，补剂按用户说的）","duration_minutes":数字或null,"note":"备注"}}
+  注意：洗澡/按摩/抚触/早教这类按时长记（duration_minutes），喝水/补剂按剂量记（amount+unit）；
+  用户没说时长或剂量就填 null，不要编造。
 
 请提取："""
 
@@ -737,6 +772,32 @@ def _parse_json_response(content: str) -> Optional[Dict[str, Any]]:
 
 
 # ==================== 各记录类型提取函数 ====================
+
+def extract_care_record(user_input: str) -> Tuple[bool, Optional[Dict[str, Any]]]:
+    """从自然语言提取日常照护 / 早教打卡记录（带类型推断）。"""
+    current_time = datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+    prompt = CARE_EXTRACTION_PROMPT.format(
+        user_input=user_input, current_time=current_time,
+        care_types=_care_type_hints(),
+    )
+    ok, content = _call_llm_for_generation(prompt, max_tokens=500)
+    if not ok or not content:
+        return False, None
+    data = _parse_json_response(content)
+    if not data:
+        return False, None
+    record = {
+        'start_time': data.get('start_time', ''),
+        'event_type': data.get('event_type', ''),
+        'substance': data.get('substance', ''),
+        'amount': data.get('amount'),
+        'unit': data.get('unit', ''),
+        'duration_minutes': data.get('duration_minutes'),
+        'note': data.get('note', ''),
+    }
+    # 模型可能给中文类型，统一收口成英文键（与 extract-auto 同一套归一）
+    return True, _normalize_care_event_type(record)
+
 
 def extract_diaper_record(user_input: str) -> Tuple[bool, Optional[Dict[str, Any]]]:
     """从自然语言提取换尿布记录"""
@@ -923,7 +984,24 @@ def extract_allergy_test_record(user_input: str) -> Tuple[bool, Optional[Dict[st
 AUTO_RECORD_TYPES = (
     'feeding', 'sleep', 'diaper', 'growth', 'temperature', 'medication',
     'vaccine', 'pumping', 'milestone', 'teething', 'allergy',
+    # 日常照护 / 早教打卡：纸质记录本落地后，家长会顺口说「刚洗澡了」「喂了 D3」
+    # 「今天做了翻身练习」——不认它就只能去照护页手点。
+    'care',
 )
+
+
+def _care_type_hints() -> str:
+    """照护类型「英文键=中文名」清单，喂给识别 prompt。
+
+    从 CARE_EVENT_TYPE_LABEL 现取，不在这里另抄一份——抄了就会和照护页/CSV 走岔。
+    延迟 import 避免 ai_writer 与 blueprints 的模块级循环依赖。
+    """
+    try:
+        from blueprints.care_events import CARE_EVENT_TYPE_LABEL
+        return "、".join(f"{k}={v}" for k, v in CARE_EVENT_TYPE_LABEL.items())
+    except Exception:  # noqa: BLE001
+        # 极端情况下拿不到标签表也不能让识别整体挂掉：给最小可用集合
+        return "bath=洗澡、water=喝水、supplement=补剂、massage=抚触按摩"
 
 
 def extract_auto_record(user_input: str) -> Tuple[bool, Optional[Dict[str, Any]]]:
@@ -942,7 +1020,10 @@ def extract_auto_record(user_input: str) -> Tuple[bool, Optional[Dict[str, Any]]
         前者可以让前端如实告知，后者就该安静放过。
     """
     current_time = datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-    prompt = AUTO_RECORD_PROMPT.format(user_input=user_input, current_time=current_time)
+    prompt = AUTO_RECORD_PROMPT.format(
+        user_input=user_input, current_time=current_time,
+        care_types=_care_type_hints(),
+    )
 
     ok, content = _call_llm_for_generation(prompt, max_tokens=600)
     if not ok or not content:
@@ -967,7 +1048,34 @@ def extract_auto_record(user_input: str) -> Tuple[bool, Optional[Dict[str, Any]]
         # 按识别失败处理，让前端走"无法识别"的提示。
         logger.warning("extract_auto_record: type=%s 但 record 为空", rtype)
         return False, None
+    if rtype == 'care':
+        record = _normalize_care_event_type(record)
     return True, {'type': rtype, 'record': record}
+
+
+def _normalize_care_event_type(record: Dict[str, Any]) -> Dict[str, Any]:
+    """把照护类型里的中文名 / 大小写 / 空格归一成英文键。
+
+    prompt 已要求输出英文键，但模型偶尔仍给「洗澡」「抚触」。不在这里收口的话，
+    用户在确认卡上看不出问题，点「记下来」才收到 400「照护类型无效」——太晚。
+    反查表从 CARE_EVENT_TYPE_LABEL 现取，不另抄一份。
+    """
+    et = str(record.get('event_type') or '').strip()
+    if not et:
+        return record
+    try:
+        from blueprints.care_events import CARE_EVENT_TYPE_LABEL
+    except Exception:  # noqa: BLE001
+        return record
+    if et in CARE_EVENT_TYPE_LABEL:            # 已经是英文键
+        record['event_type'] = et
+        return record
+    rev = {v: k for k, v in CARE_EVENT_TYPE_LABEL.items()}
+    if et in rev:                               # 中文名 → 英文键
+        record['event_type'] = rev[et]
+    elif et.lower() in CARE_EVENT_TYPE_LABEL:   # 大小写不规范的英文键
+        record['event_type'] = et.lower()
+    return record
 
 
 def generate_full_diary(baby_context: Dict[str, Any], user_input: str) -> Tuple[bool, Optional[Dict[str, str]]]:

@@ -255,6 +255,16 @@ text_c = r.data.decode('utf-8-sig')
 chk('补剂种类' in text_c and 'D3' in text_c and '洗脸' in text_c and '翻身练习' in text_c,
     '照护 CSV 有补剂种类/洗脸/早教中文标签', text_c.splitlines()[:2])
 
+# 尿布报表要汇总性状/量（记了性状却看不到趋势 = 白记）
+r = client.get(f'/api/babies/{baby_id}/diaper/report')
+drep = (r.get_json() or {}).get('data') or {}
+chk(r.status_code == 200 and (drep.get('stool_texture_distribution') or {}).get('软条') == 1,
+    '尿布报表汇总大便性状（软条 1 次）', drep.get('stool_texture_distribution'))
+chk((drep.get('stool_amount_distribution') or {}).get('多') == 1,
+    '尿布报表汇总大便量（多 1 次）', drep.get('stool_amount_distribution'))
+chk('stool_texture' in js and '大便性状' in js and 'textureText' in js,
+    '前端尿布报表展示大便性状分布')
+
 # 周报（家长最常看的「这周怎么样」）：早教/补剂必须进卡片，否则刚记的等于白记
 r = client.get(f'/api/babies/{baby_id}/periodic-report?period=week')
 per_cur = ((r.get_json() or {}).get('data') or {}).get('current') or {}
@@ -262,6 +272,63 @@ chk(r.status_code == 200 and per_cur.get('early_items') == 1,
     '周报 current.early_items = 1（本周完成 1 项早教，同项多次不重复计）', per_cur)
 chk(per_cur.get('supplement_count') == 1,
     '周报 current.supplement_count = 1（本周补剂 1 次）', per_cur)
+
+# AI 对话内记照护：用户说「刚洗澡了 / 喂了 D3」要能被识别成 care 并弹确认卡
+import ai_writer  # noqa: E402
+AW = read('app/backend/ai_writer.py')
+chk("'care'," in AW.split('AUTO_RECORD_TYPES = (', 1)[-1].split(')', 1)[0],
+    'AUTO_RECORD_TYPES 含 care（不在白名单会被当 none 静默丢掉）')
+chk('{care_types}' in AW and 'def _care_type_hints' in AW
+    and 'CARE_EVENT_TYPE_LABEL' in AW,
+    '识别 prompt 的照护类型对照从标签真值源生成（不另抄一份）')
+chk("care: {" in js and "label: '日常照护'" in js
+    and "care-events`, {" in js,
+    '前端 AIW_TYPES.care 存在且保存打到 care-events')
+
+# 打桩 LLM：验证 type=care 真的能透传（白名单生效），而不是被降成 none
+_orig_call = ai_writer._call_llm_for_generation
+try:
+    ai_writer._call_llm_for_generation = lambda prompt, max_tokens=0: (
+        True, '{"type":"care","record":{"start_time":"2026-12-14 20:00:00","event_type":"roll_over","duration_minutes":5}}')
+    ok_care, res_care = ai_writer.extract_auto_record('今天做了翻身练习')
+finally:
+    ai_writer._call_llm_for_generation = _orig_call
+chk(ok_care and (res_care or {}).get('type') == 'care'
+    and (res_care or {}).get('record', {}).get('event_type') == 'roll_over',
+    'extract_auto_record 能把 care 识别结果透传给确认卡', res_care)
+
+# 模型偶尔给中文类型「洗澡」：必须在识别层就翻成英文键，
+# 否则用户点「记下来」才收到 400（确认卡上看不出来）
+try:
+    ai_writer._call_llm_for_generation = lambda prompt, max_tokens=0: (
+        True, '{"type":"care","record":{"start_time":"2026-12-14 20:00:00","event_type":"洗澡"}}')
+    ok_cn, res_cn = ai_writer.extract_auto_record('刚洗澡了')
+finally:
+    ai_writer._call_llm_for_generation = _orig_call
+chk(ok_cn and (res_cn or {}).get('record', {}).get('event_type') == 'bath',
+    '中文照护类型被归一成英文键（否则点「记下来」才 400）', res_cn)
+
+# AI 能改/删照护：否则用户说「刚才那条洗澡改成 30 分钟」，小萌只能回「我改不了」
+with app.app_context():
+    db = get_db()
+    cur = db.execute(
+        "INSERT INTO care_events (baby_id, event_type, start_time, duration_minutes, note)"
+        " VALUES (?, 'bath', ?, 15, '')", (baby_id, now))
+    aid = cur.lastrowid
+    db.commit()
+    import ai_tools as _ai
+    up = _ai.execute_tool('update_record', {
+        'record_type': 'care', 'record_id': aid,
+        'fields': {'duration_minutes': 30, 'event_type': 'wash_face'}}, db, baby_id)
+    row_up = db.execute('SELECT event_type, duration_minutes FROM care_events WHERE id = ?',
+                        (aid,)).fetchone()
+    chk(up.get('success') and row_up['event_type'] == 'wash_face'
+        and row_up['duration_minutes'] == 30,
+        'AI update_record 能改照护类型与时长', (up, dict(row_up) if row_up else None))
+    dl = _ai.execute_tool('delete_record', {
+        'record_type': 'care', 'record_id': aid, 'confirm': True}, db, baby_id)
+    gone = db.execute('SELECT 1 FROM care_events WHERE id = ?', (aid,)).fetchone()
+    chk(dl.get('success') and not gone, 'AI delete_record 能删照护记录（需 confirm）', dl)
 
 # AI 统计：补剂按种类计数（用户明确要统计）
 import ai_tools  # noqa: E402
@@ -320,6 +387,10 @@ broken_ana = ana.replace('SELECT COUNT(DISTINCT event_type) FROM care_events',
                          'SELECT COUNT(*) FROM care_events')
 chk(broken_ana != ana and 'COUNT(DISTINCT event_type) FROM care_events' not in broken_ana,
     '对照：确实把周期报告早教统计退化成计次（静态判据会转红）')
+
+broken_auto = AW.replace("    'care',\n", '', 1)
+chk(broken_auto != AW and "'care'," not in broken_auto.split('AUTO_RECORD_TYPES = (', 1)[-1].split(')', 1)[0],
+    '对照：确实把 care 从 AUTO_RECORD_TYPES 抹掉（静态判据会转红）')
 
 print()
 if fails:
