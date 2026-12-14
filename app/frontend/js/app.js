@@ -875,7 +875,7 @@ function initMascot() {
 
     // ---- 点击查询：卡片全部由本地快照渲染，不经过 AI / LLM ----
     // 标签取值与后端 validators 保持一致：喂养 breast/bottle/solid/mixed、尿布 wet/dirty/both/dry
-    const FEEDING_LABELS = { breast: '母乳', bottle: '配方奶', solid: '辅食', mixed: '混合' };
+    const FEEDING_LABELS = { breast: '母乳', bottle: '配方奶', bottle_breast: '瓶喂母乳', solid: '辅食', mixed: '混合' };
     const DIAPER_LABELS = { wet: '小便', dirty: '大便', both: '小便+大便', dry: '干爽' };
 
     function cardRow(label, value, note) {
@@ -3685,11 +3685,15 @@ function initQuickActions() {
 // ==================== 喂奶表单（新增 / 编辑共用同一套） ====================
 
 // 后端 validators.VALID_FEEDING_TYPES 也是这四个，改这里记得同步
+// 🔴 喂养类型单一真值源：新增类型必须同步 validators.VALID_FEEDING_TYPES 与后端统计/CSV 映射。
+// bottle_breast（瓶喂母乳）= 挤出母乳用奶瓶喂，有 ml 奶量、计入奶量；无哺乳侧/亲喂时长。
+// 喂水/补剂/洗澡**不在这里**——它们会污染「今日奶量」(dashboard 用 SUM(amount))，走日记快捷模板。
 const FEEDING_TYPE_OPTIONS = [
-    { value: 'breast', label: '母乳' },
+    { value: 'breast', label: '母乳（亲喂）' },
     { value: 'bottle', label: '配方奶' },
+    { value: 'bottle_breast', label: '瓶喂母乳' },
     { value: 'mixed', label: '混合喂养' },
-    { value: 'solid', label: '辅食' },
+    { value: 'solid', label: '辅食（按克）' },
 ];
 
 // 当前正在编辑的喂奶记录 id，null 表示新增
@@ -4448,6 +4452,7 @@ function showFeedingCustomAmountModal() {
                 <label>类型</label>
                 <select id="quickCustomType">
                     <option value="bottle">配方奶</option>
+                    <option value="bottle_breast">瓶喂母乳</option>
                     <option value="mixed">混合喂养</option>
                     <option value="solid">辅食（按克）</option>
                 </select>
@@ -5172,7 +5177,7 @@ function quickAddDiaper(type) {
 }
 
 function renderFeedingItems(r) {
-    const typeMap = { breast: '母乳', bottle: '配方奶', solid: '辅食', mixed: '混合' };
+    const typeMap = { breast: '母乳', bottle: '配方奶', bottle_breast: '瓶喂母乳', solid: '辅食', mixed: '混合' };
     const sideMap = { left: '左侧', right: '右侧', both: '双侧' };
     const parts = [];
 
@@ -5666,6 +5671,29 @@ function initDiaryModal() {
     }
     document.getElementById('closeDiaryModal').addEventListener('click', () => hideModal('diaryModal'));
     document.getElementById('cancelDiaryForm').addEventListener('click', () => hideModal('diaryModal'));
+
+    // 日常照护快捷模板：只预填标题+内容骨架，不自动保存——
+    // 家长要补具体数字/情况后自己点保存，避免记错（喂水量、补剂剂量因人而异）。
+    document.querySelectorAll('[data-diary-tpl]').forEach(btn => {
+        btn.addEventListener('click', () => {
+            const now = new Date();
+            const hh = String(now.getHours()).padStart(2, '0');
+            const mm = String(now.getMinutes()).padStart(2, '0');
+            const tpl = {
+                water: { title: '喂水', body: `- 时间：${hh}:${mm}\n- 水量：__ ml\n- 备注：` },
+                supplement: { title: '营养补剂', body: `- 时间：${hh}:${mm}\n- 名称/剂量：__（如 维生素D / 1粒）\n- 备注：` },
+                bath: { title: '洗澡', body: `- 时间：${hh}:${mm}\n- 水温：__ ℃\n- 情况：` },
+            }[btn.dataset.diaryTpl];
+            if (!tpl) return;
+            const titleEl = document.getElementById('diaryTitle');
+            const bodyEl = document.getElementById('diaryContent');
+            const dateEl = document.getElementById('diaryDate');
+            if (titleEl) titleEl.value = tpl.title;
+            if (bodyEl) bodyEl.value = tpl.body;
+            if (dateEl && !dateEl.value) dateEl.value = getToday();
+            if (titleEl) titleEl.focus();
+        });
+    });
 
     // 日记页面顶部添加按钮事件
     const addDiaryBtn = document.getElementById('addDiaryBtn');
@@ -6612,7 +6640,7 @@ const TIMELINE_LIMIT = 2000;
 //    verify_timeline_expand.py 会核对「后端每一类在这里都有分支」。
 const TIMELINE_TYPE_MAP = {
     feeding: { icon: '喂', class: 'feeding', title: (e) => {
-        const types = { breast: '母乳', bottle: '配方奶', solid: '辅食' };
+        const types = { breast: '母乳', bottle: '配方奶', bottle_breast: '瓶喂母乳', mixed: '混合', solid: '辅食' };
         return types[e.subtype] || '喂奶';
     }},
     sleep: { icon: '睡', class: 'sleep', title: (e) => {
@@ -13675,7 +13703,9 @@ function renderBatchRows() {
                     <input type="datetime-local" value="${toLocalDatetime(record.start_time)}" data-field="start_time" title="开始时间">
                     <select data-field="feeding_type" title="类型">
                         <option value="breast" ${record.feeding_type === 'breast' ? 'selected' : ''}>母乳</option>
-                        <option value="bottle" ${record.feeding_type === 'bottle' ? 'selected' : ''}>奶瓶</option>
+                        <option value="bottle" ${record.feeding_type === 'bottle' ? 'selected' : ''}>配方奶</option>
+                        <option value="bottle_breast" ${record.feeding_type === 'bottle_breast' ? 'selected' : ''}>瓶喂母乳</option>
+                        <option value="mixed" ${record.feeding_type === 'mixed' ? 'selected' : ''}>混合</option>
                         <option value="solid" ${record.feeding_type === 'solid' ? 'selected' : ''}>辅食</option>
                     </select>
                     <input type="number" placeholder="ml" value="${record.amount}" data-field="amount" title="奶量">

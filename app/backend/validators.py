@@ -37,7 +37,14 @@ DURATION_MAX = 1440
 
 # ==================== 枚举值定义 ====================
 
-VALID_FEEDING_TYPES = {"breast", "bottle", "solid", "mixed"}
+# bottle_breast = 瓶喂母乳（挤出母乳用奶瓶喂）：有 ml 奶量、无哺乳侧/亲喂时长，
+# 与 bottle 一样计入奶量统计。喂水/补剂/洗澡不走这里——它们是水量/剂量/事件，
+# 若混进 feeding_records.amount 会污染「今日奶量」（dashboard 用 SUM(amount)）。
+VALID_FEEDING_TYPES = {"breast", "bottle", "bottle_breast", "solid", "mixed"}
+# 🔴 「奶量(ml)」口径单一真值源：只有这些类型按毫升记录。
+#    solid 是克，任何标 ml 的统计/文案都不得把它加进来（会虚高）。
+#    SQL 侧（analytics.MILK_TYPES_SQL）与 Python 侧求和都从这里派生。
+MILK_FEEDING_TYPES = {"breast", "bottle", "bottle_breast", "mixed"}
 VALID_DIAPER_TYPES = {"wet", "dirty", "both", "dry"}
 VALID_SLEEP_QUALITY = {"good", "normal", "poor"}
 # babies API 允许 other（未指定/不愿透露），枚举与写入接口保持一致

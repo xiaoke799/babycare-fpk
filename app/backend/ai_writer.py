@@ -67,7 +67,7 @@ FEEDING_SUMMARY_PROMPT = """你是一位婴儿喂养记录助手。根据用户�
 返回格式：
 ```json
 {{
-  "feeding_type": "breast|bottle|solid",
+  "feeding_type": "breast|bottle|bottle_breast|mixed|solid",
   "amount": 数字（毫升或克，未知为 null）,
   "duration_minutes": 数字（分钟，未知为 null）,
   "note": "补充说明"
@@ -684,7 +684,7 @@ AUTO_RECORD_PROMPT = """你是一位育儿记录分类助手。用户在育儿�
 ```
 
 各类型字段（只返回该类型的字段）：
-- feeding: {{"start_time":"YYYY-MM-DD HH:MM:SS","feeding_type":"breast|bottle|solid","amount":数字,"duration_minutes":数字,"note":"备注"}}
+- feeding: {{"start_time":"YYYY-MM-DD HH:MM:SS","feeding_type":"breast|bottle|bottle_breast|mixed|solid","amount":数字,"duration_minutes":数字,"note":"备注"}}
 - sleep: {{"start_time":"YYYY-MM-DD HH:MM:SS","end_time":"YYYY-MM-DD HH:MM:SS或空","duration_minutes":数字,"sleep_quality":"good|normal|poor","is_nap":true或false,"note":"备注"}}
 - diaper: {{"change_time":"YYYY-MM-DD HH:MM:SS","diaper_type":"wet|dirty|both|dry","color":"black|brown|green|yellow|other或空","note":"备注"}}
 - growth: {{"record_date":"YYYY-MM-DD","height":数字,"weight":数字,"head_circumference":数字,"note":"备注"}}

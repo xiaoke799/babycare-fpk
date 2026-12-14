@@ -12,6 +12,7 @@ from flask import Blueprint, request, jsonify
 
 from utils import get_db, row_to_dict, rows_to_list, _get_int_arg
 from logger import get_logger
+from validators import MILK_FEEDING_TYPES
 import growth_utils
 import vaccine_utils
 # 睡眠达标判定复用 ai_engine 的一套口径（SLEEP_GUIDELINES + ±2 小时容差），
@@ -295,7 +296,14 @@ GENDER_LABEL = {
     "男": "男宝",
     "女": "女宝",
 }
-FEEDING_TYPE_LABEL = {"breast": "母乳", "bottle": "奶瓶", "solid": "辅食"}
+FEEDING_TYPE_LABEL = {
+    "breast": "母乳", "bottle": "奶瓶", "bottle_breast": "瓶喂母乳",
+    "mixed": "混合", "solid": "辅食",
+}
+# 🔴 「奶量」只统计按毫升记录的类型。solid 是克，混进 SUM(amount) 会把奶量算虚高
+#    （曾让首页「今日奶量目标」进度虚高）。白名单从 validators.MILK_FEEDING_TYPES 派生，
+#    别在这里另抄一份 —— 两处清单走岔就是下一步静默出错。
+MILK_TYPES_SQL = "(" + ",".join("'%s'" % t for t in sorted(MILK_FEEDING_TYPES)) + ")"
 DIAPER_TYPE_LABEL = {"wet": "尿湿", "dirty": "大便", "both": "大小便", "dry": "干爽"}
 DIAPER_COLOR_LABEL = {"black": "黑色", "brown": "棕色", "green": "绿色", "yellow": "黄色", "other": "其他"}
 SIDE_LABEL = {"left": "左侧", "right": "右侧", "both": "双侧"}
@@ -531,7 +539,8 @@ def today_summary(baby_id):
                 "SELECT COUNT(*) FROM feeding_records WHERE baby_id=? AND substr(start_time,1,10)=?",
                 (baby_id, today)),
             "feeding_ml": _one(
-                "SELECT COALESCE(SUM(amount),0) FROM feeding_records WHERE baby_id=? AND substr(start_time,1,10)=?",
+                f"SELECT COALESCE(SUM(amount),0) FROM feeding_records"
+                f" WHERE baby_id=? AND substr(start_time,1,10)=? AND feeding_type IN {MILK_TYPES_SQL}",
                 (baby_id, today)),
             "diaper_count": _one(
                 "SELECT COUNT(*) FROM diaper_records WHERE baby_id=? AND substr(change_time,1,10)=?",
@@ -556,8 +565,9 @@ def get_dashboard(baby_id):
         ).fetchone()
 
         feeding = db.execute(
-            """SELECT COUNT(*) as count, COALESCE(SUM(amount), 0) as total
-               FROM feeding_records WHERE baby_id = ? AND date(start_time) = ?""",
+            f"""SELECT COUNT(*) as count, COALESCE(SUM(amount), 0) as total
+               FROM feeding_records WHERE baby_id = ? AND date(start_time) = ?
+                 AND feeding_type IN {MILK_TYPES_SQL}""",
             (baby_id, today),
         ).fetchone()
 
@@ -584,8 +594,9 @@ def get_dashboard(baby_id):
 
         week_ago = (datetime.date.today() - datetime.timedelta(days=6)).strftime("%Y-%m-%d")
         feeding_trend = db.execute(
-            """SELECT date(start_time) as date, COUNT(*) as count, COALESCE(SUM(amount), 0) as total
+            f"""SELECT date(start_time) as date, COUNT(*) as count, COALESCE(SUM(amount), 0) as total
                FROM feeding_records WHERE baby_id = ? AND date(start_time) >= ?
+                 AND feeding_type IN {MILK_TYPES_SQL}
                GROUP BY date(start_time) ORDER BY date""",
             (baby_id, week_ago),
         ).fetchall()
@@ -688,8 +699,9 @@ def get_feeding_interval(baby_id):
 
     # 获取每日统计
     daily_counts = db.execute(
-        """SELECT date(start_time) as date, COUNT(*) as count, COALESCE(SUM(amount), 0) as total
+        f"""SELECT date(start_time) as date, COUNT(*) as count, COALESCE(SUM(amount), 0) as total
            FROM feeding_records WHERE baby_id = ? AND date(start_time) >= ?
+             AND feeding_type IN {MILK_TYPES_SQL}
            GROUP BY date(start_time) ORDER BY date""",
         (baby_id, week_ago),
     ).fetchall()
@@ -1469,8 +1481,9 @@ def get_periodic_report(baby_id):
                 " AND date(start_time) >= ? AND date(start_time) < ?",
                 (baby_id, s, e)) or 0),
             "feeding_ml": round(float(_scalar(
-                "SELECT SUM(amount) FROM feeding_records WHERE baby_id = ?"
-                " AND date(start_time) >= ? AND date(start_time) < ?",
+                f"SELECT SUM(amount) FROM feeding_records WHERE baby_id = ?"
+                f" AND date(start_time) >= ? AND date(start_time) < ?"
+                f" AND feeding_type IN {MILK_TYPES_SQL}",
                 (baby_id, s, e)) or 0)),
             "sleep_minutes": int(float(_scalar(
                 "SELECT SUM(duration_minutes) FROM sleep_records WHERE baby_id = ?"
@@ -1496,8 +1509,9 @@ def get_periodic_report(baby_id):
         feed_by_day = {
             (r[0] or ''): float(r[1] or 0)
             for r in db.execute(
-                "SELECT date(start_time) d, SUM(amount) v FROM feeding_records"
-                " WHERE baby_id = ? AND date(start_time) >= ? AND date(start_time) < ?"
+                f"SELECT date(start_time) d, SUM(amount) v FROM feeding_records"
+                f" WHERE baby_id = ? AND date(start_time) >= ? AND date(start_time) < ?"
+                f" AND feeding_type IN {MILK_TYPES_SQL}"
                 " GROUP BY d", (baby_id, s_cur, e_cur)).fetchall()
         }
         sleep_by_day = {

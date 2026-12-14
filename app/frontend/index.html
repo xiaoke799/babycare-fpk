@@ -3049,6 +3049,17 @@
             </div>
             <div class="modal-body">
                 <form id="diaryForm">
+                    <!-- 日常照护快捷模板：喂水/补剂/洗澡这类没有量纲统一标准的事件，
+                         记日记比塞进 feeding_records 更安全（不会污染今日奶量 SUM(amount)）。
+                         点一下填好标题与内容骨架，家长补个数字就能存。 -->
+                    <div class="form-group">
+                        <label>快捷模板</label>
+                        <div class="diary-quick-templates">
+                            <button type="button" class="btn btn-sm btn-outline" data-diary-tpl="water">💧 喂水</button>
+                            <button type="button" class="btn btn-sm btn-outline" data-diary-tpl="supplement">💊 营养补剂</button>
+                            <button type="button" class="btn btn-sm btn-outline" data-diary-tpl="bath">🛁 洗澡</button>
+                        </div>
+                    </div>
                     <div class="form-group">
                         <label for="diaryTitle">标题</label>
                         <input type="text" id="diaryTitle" placeholder="给今天起个标题吧" required>

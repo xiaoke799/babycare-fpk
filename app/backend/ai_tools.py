@@ -39,6 +39,7 @@ from validators import (
     validate_weight,
     VALID_FEEDING_TYPES,
     VALID_FEEDING_SIDES,
+    MILK_FEEDING_TYPES,
     VALID_DIAPER_TYPES,
     DURATION_MAX,
     NOTE_MAX_LENGTH,
@@ -1400,7 +1401,9 @@ def _run_analyze_baby_data(args: Dict[str, Any], db: sqlite3.Connection, baby_id
     ).fetchall()
     feeding_list = [dict(r) for r in feeding_rows]
     feeding_count = len(feeding_list)
-    feeding_total_ml = sum((r.get("amount") or 0) for r in feeding_list if r.get("amount"))
+    # 🔴 feeding_total_ml 会在 AI 上下文里当「奶量 ml」用；solid 的 amount 是克，必须排除
+    feeding_total_ml = sum((r.get("amount") or 0) for r in feeding_list
+                           if r.get("amount") and (r.get("feeding_type") or "") in MILK_FEEDING_TYPES)
     feeding_types: Dict[str, int] = {}
     for r in feeding_list:
         t = r.get("feeding_type") or "其他"

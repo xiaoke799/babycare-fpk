@@ -1324,8 +1324,12 @@ def feeding_summary_generate(baby_id):
         month_end = month_end_date.strftime('%Y-%m-%d')
 
         # 统计当月喂养
+        # 🔴 total 会写进 feeding_summary.avg_daily_ml（单位 ml），只能算按毫升记录的类型；
+        #    solid 是克，混进来会让月汇总「日均奶量」虚高。count 仍统计所有喂养记录（频次）。
         feeding_stats = db.execute(
-            """SELECT COUNT(*) as count, COALESCE(SUM(amount), 0) as total
+            """SELECT COUNT(*) as count,
+                      COALESCE(SUM(CASE WHEN feeding_type IN ('breast','bottle','bottle_breast','mixed')
+                                        THEN amount ELSE 0 END), 0) as total
                FROM feeding_records
                WHERE baby_id = ? AND date(start_time) >= ? AND date(start_time) <= ?""",
             (baby_id, month_start, month_end)

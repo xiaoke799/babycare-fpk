@@ -2669,6 +2669,12 @@ body {
     gap: 6px;
     margin-bottom: 8px;
 }
+/* 日记「喂水/补剂/洗澡」快捷模板按钮行：复用 .btn-sm，只补排列与换行 */
+.diary-quick-templates {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+}
 .dt-btn {
     min-width: 36px;
     height: 32px;

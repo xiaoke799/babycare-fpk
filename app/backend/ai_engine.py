@@ -19,6 +19,7 @@ from functools import lru_cache
 
 import growth_utils
 import utils as _utils
+from validators import MILK_FEEDING_TYPES
 import vaccine_utils
 
 logger = logging.getLogger(__name__)
@@ -1133,7 +1134,10 @@ def _answer_query_feeding(db, baby_id, baby_context=None):
 
         today = datetime.datetime.now().strftime('%Y-%m-%d')
         today_records = [r for r in records if str(r.get('start_time', ''))[:10] == today]
-        amounts = [r.get('amount') or 0 for r in records]
+        # 🔴 文案写的是「总奶量 ml」，只能算按毫升记录的类型；
+        #    solid 的 amount 是克，算进来会让 AI 拿着虚高的奶量下结论。
+        amounts = [r.get('amount') or 0 for r in records
+                   if (r.get('feeding_type') or '') in MILK_FEEDING_TYPES]
         total = sum(amounts)
         avg = total / len(amounts) if amounts else 0
 
@@ -2401,7 +2405,9 @@ def _generate_period_report(db, baby_id, days, period_name):
     if feeding_list:
         total_feedings = len(feeding_list)
         daily_avg = round(total_feedings / days, 1)
-        amounts = [r.get('amount', 0) or 0 for r in feeding_list]
+        # 🔴 同上：total_amount/avg_amount 在文案里带 ml，排除 solid 的克数
+        amounts = [r.get('amount', 0) or 0 for r in feeding_list
+                   if (r.get('feeding_type') or '') in MILK_FEEDING_TYPES]
         avg_amount = round(sum(amounts) / len(amounts), 0) if amounts else 0
         total_amount = sum(amounts)
 

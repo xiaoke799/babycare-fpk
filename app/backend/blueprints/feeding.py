@@ -252,9 +252,11 @@ def get_feeding_stats(baby_id):
             r["feeding_type"]: {"count": r["count"], "amount": r["amount"], "seconds": r["seconds"]}
             for r in rows
         }
-        # bottle_ml 只统计「能按毫升理解」的瓶喂/混合，别把辅食克数混进 ml
+        # bottle_ml 只统计「能按毫升理解」的瓶喂/混合/瓶喂母乳，别把辅食克数混进 ml。
+        # bottle_breast（瓶喂母乳）也是真奶量，必须计入。
         bottle_ml = (
             by_type.get("bottle", {}).get("amount", 0)
+            + by_type.get("bottle_breast", {}).get("amount", 0)
             + by_type.get("mixed", {}).get("amount", 0)
         )
         solid_g = by_type.get("solid", {}).get("amount", 0)

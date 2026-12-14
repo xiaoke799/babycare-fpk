@@ -297,7 +297,12 @@ TABLE_EXPORTS = {
         ('left_duration', '左侧时长(秒)'), ('right_duration', '右侧时长(秒)'),
         ('note', '备注'), ('author', '记录人'),
     ], 'start_time', {
-        'feeding_type': {'breast': '母乳', 'formula': '配方奶', 'solid': '辅食', 'bottle': '奶瓶'},
+        # 真实取值来自 validators.VALID_FEEDING_TYPES：breast/bottle/bottle_breast/solid/mixed。
+        # 旧版这里写了个不存在的 'formula'（真实是 bottle），那个键永远命中不了。
+        'feeding_type': {
+            'breast': '母乳', 'bottle': '配方奶', 'bottle_breast': '瓶喂母乳',
+            'mixed': '混合喂养', 'solid': '辅食',
+        },
         'side': {'left': '左侧', 'right': '右侧', 'both': '双侧'},
     }),
     'sleep': ('睡眠', [

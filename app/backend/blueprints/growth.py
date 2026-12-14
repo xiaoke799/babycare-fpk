@@ -263,10 +263,14 @@ def get_record_growth_correlation(baby_id):
     month_ago = (today - datetime.timedelta(days=30)).strftime("%Y-%m-%d")
 
     # 近30天喂养统计
+    # 🔴 total_amount/avg_amount 展示单位是 ml，必须只算按毫升记录的类型；
+    #    solid 是克，混进来会把奶量算虚高。count/active_days 仍统计所有喂养记录。
     feeding_stats = db.execute(
         """SELECT COUNT(*) as total_count,
-                  COALESCE(SUM(amount), 0) as total_amount,
-                  COALESCE(AVG(amount), 0) as avg_amount,
+                  COALESCE(SUM(CASE WHEN feeding_type IN ('breast','bottle','bottle_breast','mixed')
+                                    THEN amount ELSE 0 END), 0) as total_amount,
+                  COALESCE(AVG(CASE WHEN feeding_type IN ('breast','bottle','bottle_breast','mixed')
+                                    THEN amount END), 0) as avg_amount,
                   COUNT(DISTINCT date(start_time)) as active_days
            FROM feeding_records
            WHERE baby_id = ? AND date(start_time) >= ?""",
