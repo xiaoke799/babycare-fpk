@@ -12,7 +12,8 @@
   B. 未超阈值 / 无记录 / 未来时间 → 不发
   C. 去重：连跑两次只发一条
   D. 配置链路静态：后端白名单/范围/默认值 + 前端设置项读写齐全
-  E. 负向对照：去掉调度器分支后行为判据失效（证明判据非恒真）
+  E. 负向对照：把 _check_sleep_reminder 替换成空实现（模拟代码被删），
+     A 段「发一条」必须变成 0 条；同数据真方法仍发一条（证明差异来自方法本身）
 """
 from __future__ import annotations
 
@@ -67,7 +68,7 @@ def make_db(rows):
     return con
 
 
-def run(rows, hours=4, runs=1, enabled=True):
+def run(rows, hours=4, runs=1, enabled=True, break_method=False):
     db = make_db(rows)
     notifier = Sent()
     sch = ReminderScheduler(notifier, lambda: db, {
@@ -75,6 +76,10 @@ def run(rows, hours=4, runs=1, enabled=True):
         'sleep_reminder_enabled': enabled,
         'sleep_reminder_interval': hours,
     })
+    if break_method:
+        # 负向对照：模拟「_check_sleep_reminder 被删/废掉」，仍启用开关。
+        # 若 A 段判据是真的，此时本该发的那条必然不再发。
+        sch._check_sleep_reminder = lambda now: None
     for _ in range(runs):
         sch._check_all()
     return notifier
@@ -126,9 +131,16 @@ chk("setCheck('notifySleepEnabled'" in js and "setVal('notifySleepInterval'" in 
     '前端回填睡眠配置')
 
 print()
-print('=== E. 负向对照（关掉调度器分支后须不发）===')
-n = run([(1, ts(now - timedelta(hours=6)))], hours=4, enabled=False)
-chk(len(n.sent) == 0, '负向对照：开关关闭时行为判据由真转假')
+print('=== E. 负向对照（废掉方法后 A 段判据须转假）===')
+# 🔴 真负向对照：不是重跑 B 段的「开关关闭不发」，而是把方法替换成空实现，
+#    模拟代码被删。A 段「超阈值发一条」若依赖真实方法，此时必须变成 0 条。
+n_broken = run([(1, ts(now - timedelta(hours=6)))], hours=4, break_method=True)
+chk(len(n_broken.sent) == 0,
+    '负向对照：方法被废后不再发（证明 A 段判据依赖真实实现）', len(n_broken.sent))
+# 双保险：同一输入用真方法必须发，证明差异来自方法本身而非数据没达标
+n_good = run([(1, ts(now - timedelta(hours=6)))], hours=4)
+chk(len(n_good.sent) == 1,
+    '对照基线：同数据真方法发一条（与方法被废形成对照）', len(n_good.sent))
 
 print()
 if fails:
