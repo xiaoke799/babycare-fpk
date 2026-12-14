@@ -306,6 +306,9 @@ TABLE_EXPORTS = {
         ('is_nap', '是否小睡'), ('note', '备注'), ('author', '记录人'),
     ], 'start_time', {
         'sleep_quality': {'good': '好', 'normal': '一般', 'poor': '差'},
+        # 🔴 is_nap 存的是 0/1 整数（写入端 1 if ... else 0），不是 bool——
+        #    isinstance(1, bool) 为 False，不映射就会导出成裸「1/0」。
+        'is_nap': {'0': '否', '1': '是'},
     }),
     'diaper': ('尿布', [
         ('change_time', '更换时间'), ('diaper_type', '类型'), ('color', '颜色'),
@@ -319,7 +322,11 @@ TABLE_EXPORTS = {
         ('measure_method', '测量方式'), ('is_fever', '是否发烧'), ('note', '备注'),
         ('author', '记录人'),
     ], 'measure_time', {
-        'measure_method': {'oral': '口腔', 'axillary': '腋下', 'rectal': '直肠', 'ear': '耳温'},
+        # 真实取值以写入端为准：health.py 默认 'ear'，webhook 默认 'armpit'，
+        # 前端下拉是 ear/armpit/oral/rectal（别写 axillary——那不是项目用的值）
+        'measure_method': {'ear': '耳温', 'armpit': '腋下', 'oral': '口腔', 'rectal': '肛温'},
+        # 同 is_nap：is_fever 是 0/1 整数，导出要显示「是/否」
+        'is_fever': {'0': '否', '1': '是'},
     }),
     'medication': ('用药', [
         ('measure_time', '用药时间'), ('medication_name', '药品'),
@@ -392,6 +399,11 @@ def export_table(baby_id):
                 v = value_maps[col][str(v)]
             elif isinstance(v, bool):
                 v = '是' if v else '否'
+            # 🔴 CSV 公式注入：备注等用户可控字段若以 = + - @ 开头，
+            #    Excel 打开会把单元格当公式执行（带给医生的文件里执行公式是真实风险）。
+            #    前置单引号强制按文本处理，=str 这类仍能原样读出。
+            if isinstance(v, str) and v[:1] in ('=', '+', '-', '@'):
+                v = "'" + v
             line.append(v)
         writer.writerow(line)
     content = output.getvalue()

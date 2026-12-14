@@ -16,6 +16,7 @@
 """
 from __future__ import annotations
 
+import io
 import os
 import sys
 import tempfile
@@ -94,6 +95,12 @@ with app.app_context():
                (baby_id, '2025-02-01', 55.5, 4.2, '妈妈'))
     db.execute("INSERT INTO feeding_records (baby_id, start_time, feeding_type, amount, author) VALUES (?,?,?,?,?)",
                (baby_id, '2025-02-01 08:30:00', 'breast', 120, '爸爸'))
+    # 睡眠 is_nap=1 / 体温 is_fever=1 都是整数，验证导出翻译成「是」而不是裸 1
+    db.execute("INSERT INTO sleep_records (baby_id, start_time, duration_minutes, is_nap, author) VALUES (?,?,?,?,?)",
+               (baby_id, '2025-02-01 12:00:00', 90, 1, '妈妈'))
+    db.execute("INSERT INTO temperature_records (baby_id, measure_time, temperature, measure_method, is_fever, note, author)"
+               " VALUES (?,?,?,?,?,?,?)",
+               (baby_id, '2025-02-01 09:00:00', 38.5, 'armpit', 1, '=1+1 危险公式', '妈妈'))
     db.commit()
 
 resp = client.get(f'/api/babies/{baby_id}/export-tables')
@@ -123,6 +130,43 @@ for key, header, title in [
 # 枚举翻译：feeding_type=breast 应显示「母乳」
 r = client.get(f'/api/babies/{baby_id}/export-table?table=feeding')
 chk('母乳' in r.data.decode('utf-8-sig'), '枚举值翻译生效（breast→母乳）')
+
+# 🔴 全 7 表 schema 比对：配置列必须在真实表存在，否则导出 500（原门禁只测 3 表）
+from blueprints.babies import TABLE_EXPORTS, _TABLE_KEY_TO_NAME  # noqa: E402
+with app.app_context():
+    ddb = get_db()
+    for key, (_, cols, order, _) in TABLE_EXPORTS.items():
+        tbl = _TABLE_KEY_TO_NAME[key]
+        actual = {row[1] for row in ddb.execute(f'PRAGMA table_info({tbl})').fetchall()}
+        need = {c[0] for c in cols} | {order}
+        chk(bool(actual) and not (need - actual),
+            f'{key}({tbl}) 配置列全部存在', f'缺列 {need - actual}')
+        # 顺带验证每表都能真导出 200
+        rr = client.get(f'/api/babies/{baby_id}/export-table?table={key}')
+        chk(rr.status_code == 200, f'{key} 真导出 200', rr.status_code)
+
+# 布尔整数列 0/1 → 是/否（不是裸 1）。
+# 🔴 精确解析 CSV 单元格再判，不能用 `'是' in csv` —— 表头「是否发烧」等
+#    别的字段含「是」字会让那种断言恒真（负向对照删映射后仍绿才暴露）。
+import csv as _csv
+def cell_value(csv_text, header, row_idx=1):
+    rows = list(_csv.reader(io.StringIO(csv_text)))
+    hdr = rows[0].index(header)
+    return rows[row_idx][hdr]
+
+sleep_csv = client.get(f'/api/babies/{baby_id}/export-table?table=sleep').data.decode('utf-8-sig')
+chk(cell_value(sleep_csv, '是否小睡') == '是',
+    '睡眠 is_nap=1 单元格恰好是「是」', cell_value(sleep_csv, '是否小睡'))
+temp_csv = client.get(f'/api/babies/{baby_id}/export-table?table=temperature').data.decode('utf-8-sig')
+chk(cell_value(temp_csv, '测量方式') == '腋下',
+    '体温 measure_method=armpit 单元格恰好是「腋下」', cell_value(temp_csv, '测量方式'))
+chk(cell_value(temp_csv, '是否发烧') == '是',
+    '体温 is_fever=1 单元格恰好是「是」', cell_value(temp_csv, '是否发烧'))
+
+# CSV 公式注入：备注 '=1+1' 必须被转义成 "'=1+1"
+note_cell = cell_value(temp_csv, '备注')
+chk(note_cell.startswith("'=1+1"),
+    'CSV 公式注入被转义（= 开头前置单引号）', note_cell)
 
 print()
 print('=== ③ 动态负向：注入/非法 table 被拒 ===')
