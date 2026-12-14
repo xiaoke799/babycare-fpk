@@ -260,7 +260,9 @@ EXPECT_KEYS = {
     "feeding": {"id", "type", "time", "subtype", "amount", "side", "note"},
     "sleep": {"id", "type", "time", "end_time", "duration_minutes", "is_nap",
               "sleep_quality", "note"},
-    "diaper": {"id", "type", "time", "diaper_type", "color", "note"},
+    # 2026-12-14 纸质记录本落地：大便性状/量进时间线，故这两个字段是新增的
+    # 合法键（不是字段名漂移）。删掉它们会让前端 detail 拿不到值。
+    "diaper": {"id", "type", "time", "diaper_type", "color", "stool_texture", "stool_amount", "note"},
     "growth": {"id", "type", "time", "height", "weight", "head_circumference", "bmi", "note"},
     "milestone": {"id", "type", "time", "title", "description", "category"},
 }

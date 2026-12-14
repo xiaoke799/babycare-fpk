@@ -3963,6 +3963,28 @@ function showRecordModal(type) {
                         <option value="other">其他</option>
                     </select>
                 </div>
+                <div class="form-row" id="diaperStoolGroup" style="display:none">
+                    <div class="form-group">
+                        <label>大便性状</label>
+                        <select id="diaperTexture">
+                            <option value="">选择性状</option>
+                            <option value="稀水">稀水</option>
+                            <option value="糊状">糊状</option>
+                            <option value="软条">软条</option>
+                            <option value="干硬">干硬</option>
+                            <option value="其他">其他</option>
+                        </select>
+                    </div>
+                    <div class="form-group">
+                        <label>大便量</label>
+                        <select id="diaperAmount">
+                            <option value="">选择量</option>
+                            <option value="少">少</option>
+                            <option value="中">中</option>
+                            <option value="多">多</option>
+                        </select>
+                    </div>
+                </div>
                 <div class="form-group">
                     <label>皮肤状况</label>
                     <select id="diaperSkin">
@@ -4035,12 +4057,11 @@ function bindRecordFormEvents(type) {
     } else if (type === 'diaper') {
         // 根据换尿布类型显示/隐藏颜色选择
         document.getElementById('diaperType')?.addEventListener('change', function() {
+            const show = (this.value === 'dirty' || this.value === 'both');
             const colorGroup = document.getElementById('diaperColorGroup');
-            if (this.value === 'dirty' || this.value === 'both') {
-                colorGroup.style.display = 'block';
-            } else {
-                colorGroup.style.display = 'none';
-            }
+            const stoolGroup = document.getElementById('diaperStoolGroup');
+            if (colorGroup) colorGroup.style.display = show ? 'block' : 'none';
+            if (stoolGroup) stoolGroup.style.display = show ? 'flex' : 'none';
         });
 
         document.getElementById('diaperForm')?.addEventListener('submit', function(e) {
@@ -4052,6 +4073,8 @@ function bindRecordFormEvents(type) {
                 change_time: document.getElementById('diaperTime')?.value || '',
                 diaper_type: diaperType,
                 color: (diaperType === 'dirty' || diaperType === 'both') ? document.getElementById('diaperColor')?.value || null : null,
+                stool_texture: (diaperType === 'dirty' || diaperType === 'both') ? document.getElementById('diaperTexture')?.value || null : null,
+                stool_amount: (diaperType === 'dirty' || diaperType === 'both') ? document.getElementById('diaperAmount')?.value || null : null,
                 skin_condition: skinCondition || null,
                 note: document.getElementById('diaperNote')?.value || '',
                 author: readAuthor('diaperAuthor')
@@ -5482,6 +5505,8 @@ function renderDiaperItems(r) {
             </div>
             <div class="care-detail">
                 ${r.color ? '<span class="care-color">' + (colorMap[r.color] || r.color) + ' </span>' : ''}
+                ${r.stool_texture ? '<span class="care-stool">' + escapeHtml(r.stool_texture) + ' </span>' : ''}
+                ${r.stool_amount ? '<span class="care-stool">' + escapeHtml(r.stool_amount) + ' </span>' : ''}
                 ${r.skin_condition && r.skin_condition !== 'normal' ? '<span class="care-skin ' + (skinClass[r.skin_condition] || '') + '">' + (skinMap[r.skin_condition] || r.skin_condition) + ' </span>' : ''}
                 ${r.note ? escapeHtml(r.note) : ''}
             </div>
@@ -5527,6 +5552,22 @@ function editDiaper(id) {
                         <option value="other" ${r.color === 'other' ? 'selected' : ''}>其他</option>
                     </select>
                 </div>
+                <div class="form-row" id="editDiaperStoolGroup" style="display:${colorShown === 'block' ? 'flex' : 'none'}">
+                    <div class="form-group">
+                        <label>大便性状</label>
+                        <select id="editDiaperTexture">
+                            <option value="">选择性状</option>
+                            ${['稀水', '糊状', '软条', '干硬', '其他'].map(x => `<option value="${x}" ${r.stool_texture === x ? 'selected' : ''}>${x}</option>`).join('')}
+                        </select>
+                    </div>
+                    <div class="form-group">
+                        <label>大便量</label>
+                        <select id="editDiaperAmount">
+                            <option value="">选择量</option>
+                            ${['少', '中', '多'].map(x => `<option value="${x}" ${r.stool_amount === x ? 'selected' : ''}>${x}</option>`).join('')}
+                        </select>
+                    </div>
+                </div>
                 <div class="form-group">
                     <label>皮肤状况</label>
                     <select id="editDiaperSkin">
@@ -5549,8 +5590,11 @@ function editDiaper(id) {
         `;
         // 类型切换时显示/隐藏颜色选择（与添加表单一致）
         document.getElementById('editDiaperType')?.addEventListener('change', function() {
+            const show = (this.value === 'dirty' || this.value === 'both');
             const g = document.getElementById('editDiaperColorGroup');
-            if (g) g.style.display = (this.value === 'dirty' || this.value === 'both') ? 'block' : 'none';
+            const s = document.getElementById('editDiaperStoolGroup');
+            if (g) g.style.display = show ? 'block' : 'none';
+            if (s) s.style.display = show ? 'flex' : 'none';
         });
         document.getElementById('diaperEditForm')?.addEventListener('submit', function(e) {
             e.preventDefault();
@@ -5568,6 +5612,8 @@ function saveDiaperEdit(id) {
         change_time: document.getElementById('editDiaperTime')?.value || '',
         diaper_type: diaperType,
         color: (diaperType === 'dirty' || diaperType === 'both') ? document.getElementById('editDiaperColor')?.value || null : null,
+        stool_texture: (diaperType === 'dirty' || diaperType === 'both') ? document.getElementById('editDiaperTexture')?.value || null : null,
+        stool_amount: (diaperType === 'dirty' || diaperType === 'both') ? document.getElementById('editDiaperAmount')?.value || null : null,
         skin_condition: skinCondition || null,
         note: document.getElementById('editDiaperNote')?.value || ''
     };
@@ -6626,8 +6672,10 @@ function deleteCurrentWiki() {
 const TIMELINE_LIMIT = 2000;
 
 // 类型 -> 显示信息（图标字符 + 配色 class + 标题生成）。
-// ==================== 日常照护（洗澡/按摩/玩耍/游泳/户外/喝水/补剂/其他） ====================
-// 与后端 care_events.CARE_EVENT_TYPE_LABEL、validators.VALID_CARE_EVENT_TYPES 对齐。
+// ==================== 日常照护（洗澡/按摩/…/洗脸/16 项早教打卡） ====================
+// 与后端 care_events.CARE_EVENT_TYPE_LABEL、validators.VALID_CARE_EVENT_TYPES 对齐
+// （verify_care_events.py 守三处 value+label 完全一致）。
+// 锻炼早教照纸质记录本 5 组 16 项：打卡=记一条 care_event，天然写进时间线。
 const CARE_EVENT_TYPES = [
     { value: 'bath', label: '洗澡', emoji: '🛁' },
     { value: 'massage', label: '抚触按摩', emoji: '🤲' },
@@ -6636,12 +6684,33 @@ const CARE_EVENT_TYPES = [
     { value: 'outdoor', label: '户外活动', emoji: '🌳' },
     { value: 'water', label: '喝水', emoji: '💧', dose: true },
     { value: 'supplement', label: '营养补剂', emoji: '💊', dose: true },
+    { value: 'wash_face', label: '洗脸', emoji: '🧼' },
     { value: 'other', label: '其他事件', emoji: '📌' },
+    // ---- 锻炼早教 16 项（group 只用于下拉分组展示，不入库） ----
+    { value: 'touch', label: '抚触', emoji: '🤲', group: '感官刺激' },
+    { value: 'feel_ball', label: '触感球', emoji: '🔴', group: '感官刺激' },
+    { value: 'passive_exercise', label: '被动操', emoji: '🦵', group: '感官刺激' },
+    { value: 'gas_exercise', label: '排气操', emoji: '🌀', group: '感官刺激' },
+    { value: 'roll_over', label: '翻身练习', emoji: '🔄', group: '大动作' },
+    { value: 'pull_sit', label: '拉坐练习', emoji: '🪑', group: '大动作' },
+    { value: 'vestibular', label: '前庭训练', emoji: '🎢', group: '大动作' },
+    { value: 'track_card', label: '追视卡', emoji: '👀', group: '精细与认知' },
+    { value: 'grasp', label: '抓握练习', emoji: '✋', group: '精细与认知' },
+    { value: 'foot_piano', label: '脚踏琴', emoji: '🎹', group: '精细与认知' },
+    { value: 'language_eye', label: '语言对视', emoji: '🗣️', group: '语言' },
+    { value: 'reading', label: '亲子阅读', emoji: '📖', group: '语言' },
+    { value: 'music_bell', label: '音乐铃', emoji: '🔔', group: '语言' },
+    { value: 'peekaboo', label: '躲猫猫', emoji: '🙈', group: '互动游戏' },
+    { value: 'mirror', label: '照镜子', emoji: '🪞', group: '互动游戏' },
+    { value: 'head_butt', label: '顶头', emoji: '💆', group: '互动游戏' },
 ];
 const CARE_EVENT_LABEL = {};
 CARE_EVENT_TYPES.forEach(t => { CARE_EVENT_LABEL[t.value] = t.label; });
 const CARE_DOSE_TYPES = new Set(CARE_EVENT_TYPES.filter(t => t.dose).map(t => t.value));
 const CARE_DOSE_UNITS = ['ml', '粒', '滴', '片', '包', 'g', 'IU'];
+// 补剂种类真值源：与 validators.VALID_SUPPLEMENT_SUBSTANCES 对齐。
+// 大写缩写（AD/D3/DHA）是语义的一部分，展示就按原值，不做 lower。
+const CARE_SUBSTANCES = ['AD', 'D3', 'DHA', '益生菌', '铁剂', '乳糖酶', '其他'];
 
 let editingCareId = null;   // 正在编辑的记录 id；null = 新增
 let careCache = {};         // id -> 记录（编辑回填）
@@ -6658,12 +6727,21 @@ function careToLocal(v) {
 function careFormHtml(rec, presetType) {
     const r = rec || {};
     const type = r.event_type || presetType || 'bath';
-    const typeOptions = CARE_EVENT_TYPES
-        .map(t => `<option value="${t.value}"${t.value === type ? ' selected' : ''}>${t.emoji} ${t.label}</option>`)
-        .join('');
+    // 类型下拉分组：日常 + 5 组早教（纸质记录本），避免 25 项平铺难找
+    const opt = t => `<option value="${t.value}"${t.value === type ? ' selected' : ''}>${t.emoji} ${t.label}</option>`;
+    const dailyOpts = CARE_EVENT_TYPES.filter(t => !t.group).map(opt).join('');
+    const groupNames = [];
+    CARE_EVENT_TYPES.forEach(t => { if (t.group && !groupNames.includes(t.group)) groupNames.push(t.group); });
+    const groupOpts = groupNames.map(g =>
+        `<optgroup label="${escapeHtml(g)}">${CARE_EVENT_TYPES.filter(t => t.group === g).map(opt).join('')}</optgroup>`
+    ).join('');
+    const typeOptions = `<optgroup label="日常照护">${dailyOpts}</optgroup>${groupOpts}`;
     const unitDefault = r.unit || (type === 'supplement' ? '粒' : 'ml');
     const unitOptions = CARE_DOSE_UNITS
         .map(u => `<option value="${u}"${u === unitDefault ? ' selected' : ''}>${u}</option>`)
+        .join('');
+    const substanceOptions = ['', ...CARE_SUBSTANCES]
+        .map(s => `<option value="${s}"${s === (r.substance || '') ? ' selected' : ''}>${s || '请选择种类'}</option>`)
         .join('');
     const amountVal = (r.amount === null || r.amount === undefined) ? '' : r.amount;
     return `
@@ -6690,6 +6768,10 @@ function careFormHtml(rec, presetType) {
                     <select id="careUnit">${unitOptions}</select>
                 </div>
             </div>
+            <div class="form-group" id="careSubstanceGroup">
+                <label>补剂种类</label>
+                <select id="careSubstance">${substanceOptions}</select>
+            </div>
             <div class="form-group">
                 <label>备注</label>
                 <input type="text" id="careNote" value="${escapeHtml(r.note || '')}" placeholder="水温、宝宝反应…">
@@ -6702,15 +6784,18 @@ function careFormHtml(rec, presetType) {
     `;
 }
 
-/** 按时长型/剂量型切换字段：洗澡按摩看时长，喝水补剂看剂量+单位 */
+/** 按时长型/剂量型切换字段：洗澡按摩看时长，喝水补剂看剂量+单位；补剂另看种类 */
 function applyCareTypeVisibility(type) {
     const isDose = CARE_DOSE_TYPES.has(type);
     const dur = document.getElementById('careDurationGroup');
     const amt = document.getElementById('careAmountGroup');
     const unit = document.getElementById('careUnitGroup');
+    const substance = document.getElementById('careSubstanceGroup');
     if (dur) dur.style.display = isDose ? 'none' : 'block';
     if (amt) amt.style.display = isDose ? 'block' : 'none';
     if (unit) unit.style.display = isDose ? 'block' : 'none';
+    // 补剂种类只有 supplement 有意义；换类型时藏起来，但不清空（编辑回填保留）
+    if (substance) substance.style.display = (type === 'supplement') ? 'block' : 'none';
     const unitSel = document.getElementById('careUnit');
     if (unitSel && type === 'water') unitSel.value = 'ml';   // 喝水只有毫升
 }
@@ -6747,6 +6832,9 @@ function collectCareForm() {
         if (raw !== '' && raw !== undefined && raw !== null) {
             body.amount = parseFloat(raw);
             body.unit = document.getElementById('careUnit')?.value || '';
+        }
+        if (type === 'supplement') {
+            body.substance = document.getElementById('careSubstance')?.value || '';
         }
     } else {
         const raw = document.getElementById('careDuration')?.value;
@@ -6791,6 +6879,7 @@ function careRowHtml(r) {
     const parts = [];
     if (r.duration_minutes) parts.push(`${r.duration_minutes}分钟`);
     if (r.amount !== null && r.amount !== undefined) parts.push(`${r.amount}${r.unit || ''}`);
+    if (r.substance) parts.push(r.substance);   // 补剂种类（AD/D3/益生菌…），记了就要看得见
     if (r.note) parts.push(r.note);
     return `
         <div class="care-item">
@@ -6809,7 +6898,9 @@ function loadCarePage() {
     const container = document.getElementById('careList');
     if (!container || !App.currentBaby) return;
     const params = new URLSearchParams();
-    if (carePageType) params.set('type', carePageType);
+    // 「早教」是前端分组（16 项），后端只认单一 event_type，不能把 early 传过去
+    const isEarlyTab = carePageType === 'early';
+    if (carePageType && !isEarlyTab) params.set('type', carePageType);
     params.set('limit', '500');
     api(`/api/babies/${App.currentBaby}/care-events?${params.toString()}`).then(res => {
         if (!res.success) {
@@ -6817,7 +6908,11 @@ function loadCarePage() {
             container.innerHTML = `<p class="empty-tip">照护记录读取失败：${escapeHtml(res.message || '请刷新重试')}</p>`;
             return;
         }
-        const rows = res.data || [];
+        let rows = res.data || [];
+        if (isEarlyTab) {
+            const earlySet = new Set(CARE_EVENT_TYPES.filter(t => t.group).map(t => t.value));
+            rows = rows.filter(r => earlySet.has(r.event_type));
+        }
         careCache = {};
         rows.forEach(r => { careCache[r.id] = r; });
         container.innerHTML = rows.length
@@ -6868,8 +6963,73 @@ function deleteCareEvent(id) {
     });
 }
 
+/** 早教打卡弹窗：照纸质记录本 5 组 16 项，点一下=记一条 care_event（进时间线） */
+function showEarlyLearnModal() {
+    if (!App.currentBaby) { showToast.warning('请先添加宝宝'); return; }
+    document.getElementById('recordModalTitle').textContent = '早教打卡';
+    const body = document.getElementById('recordModalBody');
+    if (!body) return;
+    const groups = [];
+    CARE_EVENT_TYPES.filter(t => t.group).forEach(t => {
+        let g = groups.find(x => x.name === t.group);
+        if (!g) { g = { name: t.group, items: [] }; groups.push(g); }
+        g.items.push(t);
+    });
+    const groupsHtml = groups.map(g => `
+        <div class="early-group">
+            <div class="early-group-title">${escapeHtml(g.name)}</div>
+            <div class="early-group-items">
+                ${g.items.map(t => `<button type="button" class="quick-btn early-checkin-btn" data-early="${t.value}">${t.emoji} ${t.label}</button>`).join('')}
+            </div>
+        </div>`).join('');
+    body.innerHTML = `
+        <div class="form-group">
+            <label>打卡时间</label>
+            <input type="datetime-local" id="earlyCheckinTime" value="${careToLocal(null)}">
+        </div>
+        <p class="early-checkin-tip">点一下即记一条，自动进入时间线；同一项一天可打卡多次。</p>
+        <div class="early-groups">${groupsHtml}</div>
+    `;
+    // 动态插入的按钮：插入后立刻在此函数内绑定（不靠外部初始化）
+    body.querySelectorAll('.early-checkin-btn').forEach(btn => {
+        btn.addEventListener('click', () => earlyCheckin(btn));
+    });
+    showModal('recordModal');
+}
+
+/** 单次打卡：用弹窗里选的时间写一条照护事件 */
+async function earlyCheckin(btn) {
+    const type = btn.dataset.early;
+    if (!type || globalThis.__earlyCheckinBusy) return;
+    const picked = document.getElementById('earlyCheckinTime')?.value;
+    const start = (picked || careToLocal(null)).replace('T', ' ') + ':00';
+    globalThis.__earlyCheckinBusy = true;
+    const original = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = '保存中…';
+    try {
+        const res = await api(`/api/babies/${App.currentBaby}/care-events`, {
+            method: 'POST',
+            body: JSON.stringify({ event_type: type, start_time: start, note: '' }),
+        });
+        if (!res.success) { showToast.error(res.message || '打卡失败'); return; }
+        btn.textContent = '✓ ' + original;
+        setTimeout(() => { btn.textContent = original; }, 1200);
+        showToast.success('已打卡');
+        loadCarePage();
+        loadDashboard();
+    } catch (err) {
+        console.error('早教打卡失败:', err);
+        showToast.error('打卡失败，请重试');
+    } finally {
+        btn.disabled = false;
+        globalThis.__earlyCheckinBusy = false;
+    }
+}
+
 function initCarePage() {
     document.getElementById('addCareBtnPage')?.addEventListener('click', () => showCareModal('bath'));
+    document.getElementById('earlyLearnBtn')?.addEventListener('click', showEarlyLearnModal);
     document.querySelectorAll('#careQuickActions [data-care]').forEach(btn => {
         btn.addEventListener('click', () => showCareModal(btn.dataset.care));
     });
@@ -7111,6 +7271,9 @@ function getTimelineDetail(event) {
                 const colorMap = {black: '黑色', brown: '棕色', green: '绿色', yellow: '黄色', other: '其他'};
                 parts.push(colorMap[event.color] || event.color);
             }
+            // 大便性状/量是中文原值（稀水/糊状…、少/中/多），直接显示
+            if (event.stool_texture) parts.push(event.stool_texture);
+            if (event.stool_amount) parts.push(event.stool_amount);
             if (event.note) parts.push(event.note);
             return parts.filter(Boolean).join(' ');
         }
@@ -7154,13 +7317,15 @@ function getTimelineDetail(event) {
             return parts.filter(Boolean).join(' ');
         }
         case 'care': {
-            // 照护事件：时长型（洗澡/按摩/玩耍/游泳/户外）看 duration，
+            // 照护事件：时长型（洗澡/按摩/早教打卡…）看 duration，
             // 剂量型（喝水/补剂）看 amount+unit —— 两类字段不混着显示
             const parts = [];
             if (event.duration_minutes) parts.push(`${event.duration_minutes}分钟`);
             if (event.amount != null && event.amount !== '') {
                 parts.push(`${event.amount}${event.unit || ''}`);
             }
+            // 补剂种类是中文/大写缩写（AD/D3/益生菌），原值即可读，直接显示
+            if (event.substance) parts.push(event.substance);
             if (event.note) parts.push(event.note);
             return parts.filter(Boolean).join(' ');
         }

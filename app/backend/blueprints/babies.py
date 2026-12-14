@@ -327,6 +327,7 @@ TABLE_EXPORTS = {
     }),
     'diaper': ('尿布', [
         ('change_time', '更换时间'), ('diaper_type', '类型'), ('color', '颜色'),
+        ('stool_texture', '大便性状'), ('stool_amount', '大便量'),
         ('skin_condition', '皮肤状况'), ('brand', '品牌'), ('note', '备注'),
         ('author', '记录人'),
     ], 'change_time', {
@@ -364,6 +365,7 @@ TABLE_EXPORTS = {
     'care': ('日常照护', [
         ('start_time', '时间'), ('event_type', '照护类型'),
         ('duration_minutes', '时长(分钟)'), ('amount', '剂量'), ('unit', '单位'),
+        ('substance', '补剂种类'),
         ('note', '备注'), ('author', '记录人'),
     ], 'start_time', {
         # 标签真值源在 care_events.CARE_EVENT_TYPE_LABEL（蓝图里已导入），这里不另抄

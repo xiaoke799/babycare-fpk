@@ -19,7 +19,8 @@ from flask import Blueprint, request, jsonify
 from utils import get_db, json_body, normalize_author
 from validators import (validate_enum, validate_text_length, validate_datetime,
                         validate_duration, validate_amount,
-                        VALID_CARE_EVENT_TYPES, VALID_DOSE_UNITS, NOTE_MAX_LENGTH)
+                        VALID_CARE_EVENT_TYPES, VALID_DOSE_UNITS, NOTE_MAX_LENGTH,
+                        VALID_SUPPLEMENT_SUBSTANCES)
 
 bp = Blueprint("care_events", __name__)
 
@@ -34,6 +35,14 @@ CARE_EVENT_TYPE_LABEL = {
     "water": "喝水",
     "supplement": "营养补剂",
     "other": "其他事件",
+    # 卫生：洗脸（洗澡/游泳已在上面）
+    "wash_face": "洗脸",
+    # 锻炼早教：照纸质记录本 5 组 16 项（打卡=记一条 care_event，写进时间线）
+    "touch": "抚触", "feel_ball": "触感球", "passive_exercise": "被动操", "gas_exercise": "排气操",
+    "roll_over": "翻身练习", "pull_sit": "拉坐练习", "vestibular": "前庭训练",
+    "track_card": "追视卡", "grasp": "抓握练习", "foot_piano": "脚踏琴",
+    "language_eye": "语言对视", "reading": "亲子阅读", "music_bell": "音乐铃",
+    "peekaboo": "躲猫猫", "mirror": "照镜子", "head_butt": "顶头",
 }
 
 # 需要填「剂量 + 单位」的类型；其余类型填时长
@@ -93,6 +102,20 @@ def _validate_care_payload(data, require_type=True):
     # 补剂填了剂量却没选单位（1 粒？1 滴？1ml？）—— 这种记录以后没法汇总，直接问清楚
     if eff_type == "supplement" and values.get("amount") and not values.get("unit"):
         return None, (jsonify({"success": False, "message": "请选择剂量单位"}), 400)
+
+    # 补剂种类：只对 supplement 有意义。别类型传了归一化成空
+    # （与 amount/unit 同款：改类型时残留的旧值不该把用户卡在 400）。
+    # 🔴 这里不能用 validate_enum：它会 str(value).lower()，把 AD/D3/DHA 变成
+    # ad/d3/dha，与大写白名单对不上，合法值反被 400；而缩写大小写是语义的一部分
+    # （导给医生看的 CSV 显示 d3 很怪）。故对白名单做精确匹配，保留原值入库。
+    if "substance" in data:
+        raw_substance = str(data.get("substance") or "").strip()
+        if raw_substance and raw_substance not in VALID_SUPPLEMENT_SUBSTANCES:
+            return None, (jsonify({
+                "success": False,
+                "message": "补剂种类无效，有效值：%s" % ", ".join(sorted(VALID_SUPPLEMENT_SUBSTANCES)),
+            }), 400)
+        values["substance"] = raw_substance if eff_type == "supplement" else ''
 
     if "note" in data:
         ok, note, err = validate_text_length(data.get("note"), NOTE_MAX_LENGTH, "备注")

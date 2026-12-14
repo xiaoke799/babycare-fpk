@@ -12,7 +12,8 @@ from flask import Blueprint, request, jsonify
 from utils import get_db, json_body, normalize_author
 from blueprints.analytics import _parse_datetime
 from validators import (validate_enum, validate_text_length, validate_datetime,
-                        VALID_DIAPER_TYPES, NOTE_MAX_LENGTH)
+                        VALID_DIAPER_TYPES, NOTE_MAX_LENGTH,
+                        VALID_STOOL_TEXTURES, VALID_STOOL_AMOUNTS)
 
 bp = Blueprint("diaper", __name__)
 
@@ -49,11 +50,28 @@ def _validate_diaper_payload(data):
     if not ok:
         return None, (jsonify({"success": False, "message": err}), 400)
 
+    # 大便性状/量：只对 dirty/both 有意义（只有大便才有性状），别类型归一化清空
+    texture = data.get("stool_texture")
+    if texture and diaper_type in ("dirty", "both"):
+        ok, texture, err = validate_enum(texture, VALID_STOOL_TEXTURES, "大便性状")
+        if not ok:
+            return None, (jsonify({"success": False, "message": err}), 400)
+    else:
+        texture = None
+    amount = data.get("stool_amount")
+    if amount and diaper_type in ("dirty", "both"):
+        ok, amount, err = validate_enum(amount, VALID_STOOL_AMOUNTS, "大便量")
+        if not ok:
+            return None, (jsonify({"success": False, "message": err}), 400)
+    else:
+        amount = None
+
     ok, note, err = validate_text_length(data.get("note"), NOTE_MAX_LENGTH, "备注")
     if not ok:
         return None, (jsonify({"success": False, "message": err}), 400)
 
-    return (change_time, diaper_type, color, skin_condition, data.get("brand"), note), None
+    return (change_time, diaper_type, color, skin_condition, texture, amount,
+            data.get("brand"), note), None
 
 
 @bp.route("/api/babies/<int:baby_id>/diaper", methods=["POST"])
@@ -70,8 +88,9 @@ def add_diaper_record(baby_id):
     db = get_db()
     db.execute(
         """INSERT INTO diaper_records
-           (baby_id, change_time, diaper_type, color, skin_condition, brand, note, author)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+           (baby_id, change_time, diaper_type, color, skin_condition,
+            stool_texture, stool_amount, brand, note, author)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
         (baby_id,) + tuple(values) + (normalize_author(data),),
     )
     db.commit()
@@ -164,7 +183,8 @@ def update_diaper_record(baby_id, record_id):
     db = get_db()
     cur = db.execute(
         """UPDATE diaper_records
-           SET change_time = ?, diaper_type = ?, color = ?, skin_condition = ?, brand = ?, note = ?
+           SET change_time = ?, diaper_type = ?, color = ?, skin_condition = ?,
+               stool_texture = ?, stool_amount = ?, brand = ?, note = ?
            WHERE id = ? AND baby_id = ?""",
         tuple(values) + (record_id, baby_id),
     )
@@ -364,6 +384,8 @@ def batch_add_diaper_records(baby_id):
                 "change_time": rec.get("change_time") or now,
                 "color": rec.get("color"),
                 "skin_condition": rec.get("skin_condition"),
+                "stool_texture": rec.get("stool_texture"),
+                "stool_amount": rec.get("stool_amount"),
                 "brand": rec.get("brand"),
                 "note": rec.get("note", ""),
             })
@@ -371,8 +393,9 @@ def batch_add_diaper_records(baby_id):
                 raise ValueError(err_resp[0].get_json().get("message", "参数无效"))
             db.execute(
                 """INSERT INTO diaper_records
-                   (baby_id, change_time, diaper_type, color, skin_condition, brand, note, author)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+                   (baby_id, change_time, diaper_type, color, skin_condition,
+                    stool_texture, stool_amount, brand, note, author)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (baby_id,) + tuple(values) + (normalize_author(rec),),
             )
             inserted += 1

@@ -675,6 +675,27 @@ body {
     color: var(--text-secondary);
     background: transparent;
 }
+/* 早教打卡弹窗：5 组 16 项，按组排列、自动折行（不写死列数，加项不会孤行） */
+.early-checkin-tip {
+    font-size: 12px;
+    color: var(--text-secondary);
+    margin: 4px 0 12px;
+}
+.early-groups { display: flex; flex-direction: column; gap: 14px; }
+.early-group-title {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--primary-color);
+    margin-bottom: 8px;
+}
+.early-group-items {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+}
+.early-checkin-btn { padding: 8px 12px; }
+.early-checkin-btn:disabled { opacity: 0.6; cursor: default; }
+
 .quick-btn-special:hover {
     background: var(--primary-color);
     color: white;

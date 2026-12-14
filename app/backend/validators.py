@@ -54,7 +54,21 @@ VALID_FEEDING_SIDES = {"left", "right", "both"}
 # 喝水/补剂是「剂量型」（amount + unit），other 兜底 —— 前端表单按类型切换字段。
 VALID_CARE_EVENT_TYPES = {
     "bath", "massage", "play", "swim", "outdoor", "water", "supplement", "other",
+    "wash_face",   # 卫生：洗脸（洗澡/游泳已有 bath/swim）
+    # 锻炼早教：照纸质记录本 5 组 16 项。打卡=记一条带时间的 care_event，
+    # 与洗澡等共用一张表（不另建打卡表，避免同一件事两条录入路径）。
+    "touch", "feel_ball", "passive_exercise", "gas_exercise",          # 抚触/触感球/被动操/排气操
+    "roll_over", "pull_sit", "vestibular",                              # 大动作
+    "track_card", "grasp", "foot_piano",                                # 精细动作认知
+    "language_eye", "reading", "music_bell",                            # 语言
+    "peekaboo", "mirror", "head_butt",                                  # 游戏
 }
+# 补剂种类（care_events.substance）：照纸质记录本，喝水已有独立 water 类型，
+# 这里只列真正需要「种类」维度的营养补充剂，便于统计「本月 D3 补了几次」。
+VALID_SUPPLEMENT_SUBSTANCES = {"AD", "D3", "DHA", "益生菌", "铁剂", "乳糖酶", "其他"}
+# 大便性状/量（diaper_records）：纸质记录本有这两列，带去医院医生会问。
+VALID_STOOL_TEXTURES = {"稀水", "糊状", "软条", "干硬", "其他"}
+VALID_STOOL_AMOUNTS = {"少", "中", "多"}
 # 剂量单位白名单：补剂剂量单位五花八门（1 粒维D / 0.5ml 铁剂 / 400IU），
 # 不收到白名单里会出现「粒」「粒装」「1粒」各写一遍，统计没法汇总。
 VALID_DOSE_UNITS = {"ml", "粒", "滴", "片", "包", "g", "IU"}

@@ -441,7 +441,7 @@ def get_tool_definitions(baby_id: Optional[int] = None,
         },
         {
             "name": "analyze_baby_data",
-            "description": "综合分析宝宝最近一段时间的数据，生成包含生长、喂养、睡眠、日常照护（洗澡/喝水/抚触等）的周报或月报。",
+            "description": "综合分析宝宝最近一段时间的数据，生成包含生长、喂养、睡眠、日常照护（洗澡/喝水/抚触/早教打卡等，含补剂按种类统计）的周报或月报。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -1436,11 +1436,18 @@ def _run_analyze_baby_data(args: Dict[str, Any], db: sqlite3.Connection, baby_id
     ).fetchall()
     care_list = [dict(r) for r in care_rows]
     care_by_type: Dict[str, int] = {}
+    care_supplement_by_substance: Dict[str, int] = {}  # 补剂按种类统计（纸质本「 supplement 」列）
     care_water_ml = 0.0
     care_last = {}
     for r in care_list:
         t = r.get("event_type") or "other"
         care_by_type[t] = care_by_type.get(t, 0) + 1
+        if t == "supplement":
+            # 补剂种类（validators.VALID_SUPPLEMENT_SUBSTANCES）：AD/D3/DHA/益生菌…
+            # 老记录没有 substance 列/值，归到「未分类」而不是丢掉——
+            # 「这个月补了几次」要把所有补剂都算上。
+            sub = r.get("substance") or "未分类"
+            care_supplement_by_substance[sub] = care_supplement_by_substance.get(sub, 0) + 1
         if t == "water":
             # 容错：写入端有 validate_amount 收口，但老库迁移/手工改库可能混入
             # 非数字。这里单条脏值按 0 计，不能让它拖垮整个 analyze 工具
@@ -1456,6 +1463,7 @@ def _run_analyze_baby_data(args: Dict[str, Any], db: sqlite3.Connection, baby_id
         "by_type": care_by_type,
         "water_ml": round(care_water_ml),
         "last_time_by_type": care_last,
+        "supplement_by_substance": care_supplement_by_substance,
     }
 
     period_name = "周报" if days <= 7 else ("月报" if days <= 30 else f"{days}天报")

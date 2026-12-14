@@ -539,8 +539,9 @@ def add_batch_records(baby_id):
                     raise ValueError(err_resp[0].get_json().get('message', '参数无效'))
                 db.execute(
                     '''INSERT INTO diaper_records
-                       (baby_id, change_time, diaper_type, color, skin_condition, brand, note, author)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?)''',
+                       (baby_id, change_time, diaper_type, color, skin_condition,
+                        stool_texture, stool_amount, brand, note, author)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)''',
                     (baby_id,) + tuple(values) + (normalize_author(record),)
                 )
             elif record_type == 'growth':

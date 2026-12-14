@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""门禁：日常照护记录（洗澡/按摩/玩耍/游泳/户外/喝水/营养补剂/其他）。
+"""门禁：日常照护记录（洗澡/按摩/…/洗脸 + 16 项早教打卡）。
 
 背景（2026-12-14 用户反馈）：
     竞品底栏有洗澡/按摩/玩耍/游泳/喝水/补剂等入口，本产品此前只有日记能凑合记。
@@ -9,7 +9,7 @@
 
 判据：
   ① 静态接线：建表/蓝图注册/导出清单（EXPORT_TABLES+BABY_SCOPED_TABLES）/CSV 表配置/
-     时间线数据源/校验白名单/前端 8 类型清单/筛选 tab/快捷按钮/首页入口/时间线分支；
+     时间线数据源/校验白名单/前端类型清单/筛选 tab/快捷按钮/首页入口/时间线分支；
   ② 双语一致：前端 CARE_EVENT_TYPES 的 value+label 与后端 CARE_EVENT_TYPE_LABEL 完全一致
      （两处各写一份，走岔了就会出现「后端存 bath、前端显示成其他事件」）；
   ③ 动态正向：新增洗澡/喝水/补剂 → 列表/按类型筛/时间线/CSV 导出/改/删 全部正确；
@@ -115,7 +115,8 @@ from validators import VALID_CARE_EVENT_TYPES  # noqa: E402
 chk(set(CARE_EVENT_TYPE_LABEL) == set(VALID_CARE_EVENT_TYPES),
     '后端标签表与校验白名单一一对应',
     (set(CARE_EVENT_TYPE_LABEL) ^ set(VALID_CARE_EVENT_TYPES)))
-chk(len(VALID_CARE_EVENT_TYPES) == 8, '类型数量为 8（洗澡/按摩/玩耍/游泳/户外/喝水/补剂/其他）',
+chk(len(VALID_CARE_EVENT_TYPES) == 25,
+    '类型数量为 25（洗澡/按摩/玩耍/游泳/户外/喝水/补剂/洗脸/其他 + 16 项早教）',
     len(VALID_CARE_EVENT_TYPES))
 
 care_block = js.split('const CARE_EVENT_TYPES = [', 1)[-1].split('];', 1)[0]
@@ -127,9 +128,19 @@ chk(not only_fe and not only_be, '前后端类型集合一致', (only_fe, only_b
 label_diff = {k: (fe_pairs.get(k), CARE_EVENT_TYPE_LABEL.get(k))
               for k in fe_pairs if CARE_EVENT_TYPE_LABEL.get(k) != fe_pairs.get(k)}
 chk(not label_diff, '前后端中文标签一致（同一类型不能两处叫法不同）', label_diff)
-missing_btns = [t for t in VALID_CARE_EVENT_TYPES if f'data-care="{t}"' not in idx]
-chk(not missing_btns, '照护页快捷按钮覆盖全部类型', missing_btns)
-chk(idx.count('data-care="') >= 8, '照护页快捷按钮数量 ≥ 8', idx.count('data-care="'))
+# 9 个日常类型（含 wash_face）走快捷按钮；16 项早教走「早教打卡」弹窗，
+# 不在快捷区平铺（16 个按钮会把常用入口挤没）。两类入口分别守住。
+daily_types = {t for t, v in CARE_EVENT_TYPE_LABEL.items() if t in
+               {'bath', 'massage', 'play', 'swim', 'outdoor', 'water', 'supplement', 'wash_face', 'other'}}
+missing_btns = [t for t in daily_types if f'data-care="{t}"' not in idx]
+chk(not missing_btns, '照护页快捷按钮覆盖全部日常类型', missing_btns)
+chk('id="earlyLearnBtn"' in idx, '早教打卡入口存在（16 项早教不挤占快捷区）')
+early_block = care_block
+fe_early = {k for k in fe_pairs if k not in daily_types}
+chk(len(fe_early) == 16, '前端早教打卡类型为 16 项', fe_early)
+chk('function showEarlyLearnModal' in js and "t.group" in js and ".early-checkin-btn" in js,
+    '早教打卡弹窗按 group 渲染并绑定按钮（动态控件在插入函数内绑定）')
+chk('data-care-tab="early"' in idx, '照护页有「早教」筛选 tab')
 
 print()
 print('=== ③ 动态正向 ===')

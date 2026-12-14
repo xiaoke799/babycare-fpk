@@ -438,6 +438,8 @@ def init_db():
             color TEXT DEFAULT NULL,    -- black, brown, green, yellow, other
             skin_condition TEXT DEFAULT NULL,  -- normal, slight_red, rash, severe_rash
             brand TEXT DEFAULT NULL,    -- 尿布品牌
+            stool_texture TEXT DEFAULT NULL,  -- 大便性状（稀水/糊状/软条/干硬）
+            stool_amount TEXT DEFAULT NULL,   -- 大便量（少/中/多）
             note TEXT DEFAULT '',
             created_at TEXT DEFAULT (datetime('now', 'localtime')),
             FOREIGN KEY (baby_id) REFERENCES babies(id) ON DELETE CASCADE
@@ -1103,6 +1105,7 @@ def init_db():
             duration_minutes INTEGER DEFAULT 0,
             amount REAL DEFAULT NULL,        -- 喝水量(ml) / 补剂剂量（单位见 unit）
             unit TEXT DEFAULT '',            -- ml / 粒 / 滴 / 片 / IU / g / 包
+            substance TEXT DEFAULT '',       -- 补剂种类（AD/D3/DHA/益生菌/铁剂/乳糖酶），仅 supplement 有效
             note TEXT DEFAULT '',
             author TEXT DEFAULT '',
             created_at TEXT DEFAULT (datetime('now', 'localtime')),
@@ -1390,6 +1393,11 @@ def _run_migrations():
     _ensure_column('baby_activities', 'indoor INTEGER DEFAULT 1')
     _ensure_column('diaper_records', 'skin_condition TEXT DEFAULT NULL')
     _ensure_column('diaper_records', 'brand TEXT DEFAULT NULL')
+    # 纸质记录本补字段：补剂种类 + 大便性状/量。老库缺列时 INSERT 会报
+    # "no such column"，必须兜底补列。
+    _ensure_column('care_events', "substance TEXT DEFAULT ''")
+    _ensure_column('diaper_records', 'stool_texture TEXT DEFAULT NULL')
+    _ensure_column('diaper_records', 'stool_amount TEXT DEFAULT NULL')
     # 吸奶记录补左右侧计时列（由计时器按秒记录，支持双侧同时吸奶）
     _ensure_column('pumping_records', 'left_duration INTEGER DEFAULT NULL')
     _ensure_column('pumping_records', 'right_duration INTEGER DEFAULT NULL')

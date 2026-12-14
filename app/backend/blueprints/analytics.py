@@ -741,7 +741,8 @@ _TIMELINE_SOURCES = [
      [("end_time", "end_time"), ("duration_minutes", "duration_minutes"),
       ("is_nap", "is_nap"), ("sleep_quality", "sleep_quality"), ("note", "note")], ""),
     ("diaper", "diaper_records", "change_time",
-     [("diaper_type", "diaper_type"), ("color", "color"), ("note", "note")], ""),
+     [("diaper_type", "diaper_type"), ("color", "color"),
+      ("stool_texture", "stool_texture"), ("stool_amount", "stool_amount"), ("note", "note")], ""),
     ("growth", "growth_records", "record_date",
      [("height", "height"), ("weight", "weight"),
       ("head_circumference", "head_circumference"), ("bmi", "bmi"), ("note", "note")], ""),
@@ -759,7 +760,7 @@ _TIMELINE_SOURCES = [
     # 日常照护（洗澡/按摩/玩耍/游泳/户外/喝水/补剂/其他）：一张表按 event_type 区分
     ("care", "care_events", "start_time",
      [("event_type", "event_type"), ("duration_minutes", "duration_minutes"),
-      ("amount", "amount"), ("unit", "unit"), ("note", "note")], ""),
+      ("amount", "amount"), ("unit", "unit"), ("substance", "substance"), ("note", "note")], ""),
     ("teething", "teething_records", "erupt_date",
      [("tooth_code", "tooth_code"),
       ("tooth_name", "tooth_name"), ("position", "position"), ("side", "side"), ("note", "note")], ""),

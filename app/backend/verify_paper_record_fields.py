@@ -1,0 +1,273 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""门禁：纸质育儿记录本新增字段完整落地（补剂种类 / 大便性状量 / 洗脸 / 16 项早教）。
+
+背景（2026-12-14 用户上传两张纸质记录表，要求功能都要有）：
+    纸质本上的「补充(AD/D3/DHA/…)、大便性状/量、洗脸、锻炼早教 16 项」，
+    此前应用里要么没字段、要么没入口。本轮把它们落到既有表里：
+      - care_events.substance        补剂种类（用户选「要统计」）
+      - diaper_records.stool_texture / stool_amount  大便性状/量
+      - care_events.event_type 扩展 wash_face + 16 项早教（打卡=记一条 care_event，进时间线）
+
+判据（静态 + 动态 + 真负向对照）：
+  ① 静态接线：白名单 / DDL / _ensure_column 迁移 / 写入端校验 / 时间线列映射 /
+     CSV 列 / AI 补剂统计 / 前端下拉与提交 / 打卡弹窗入口；
+  ② 动态正向：
+     - 补剂 POST 带 substance=D3 → 200 且原样入库（大写缩写不能被 lower）；
+     - 早教 roll_over / 洗脸 wash_face POST → 200 且进时间线；
+     - 大便 POST 带性状/量 → 200、PUT 改性状/量 → 生效、时间线带新字段；
+     - CSV 导出含「补剂种类 / 大便性状 / 大便量」中文表头与中文值；
+     - AI analyze 的 care.sumplement_by_substance 统计正确（用户要统计）；
+  ③ 动态负向：非法补剂种类 / 非法性状 / 非法量 → 400；
+     非大便类型传性状 → 归一化成空（不脏写）；
+  ④ 真负向对照（证明判据非恒真）：
+     - 把 diaper 时间线列映射里的 stool_texture 抹掉 → 静态判据转红；
+     - 把 CSV 里的 stool_texture 列抹掉 → 静态判据转红；
+     - 把 AI 的 supplement_by_substance 统计抹掉 → 静态判据转红。
+
+跑法（必须 venv）：
+  C:\\Users\\X\\.workbuddy\\binaries\\python\\envs\\babycare\\Scripts\\python.exe \\
+      app/backend/verify_paper_record_fields.py
+"""
+from __future__ import annotations
+
+import os
+import sys
+import tempfile
+import types
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+ROOT = os.path.abspath(os.path.join(HERE, '..', '..'))
+
+if "fcntl" not in sys.modules:
+    m = types.ModuleType("fcntl")
+    m.LOCK_EX, m.LOCK_NB, m.LOCK_UN = 2, 4, 8
+    m.flock = lambda *a, **k: None
+    sys.modules["fcntl"] = m
+
+TMP = tempfile.mkdtemp(prefix="babycare_paper_")
+os.environ["BABYCARE_DATA_DIR"] = TMP
+os.environ["BABYCARE_DB_PATH"] = os.path.join(TMP, "babycare.db")
+os.environ["BABYCARE_CONFIG_DIR"] = TMP
+os.environ["BABYCARE_LOG_DIR"] = os.path.join(TMP, "logs")
+
+import server  # noqa: E402
+
+app = server.app
+app.config["TESTING"] = True
+server.init_db()
+server._run_migrations()
+
+fails: list[str] = []
+
+
+def chk(ok, label, extra=''):
+    print('  [%s] %s%s' % ('ok' if ok else 'FAIL', label, ('' if ok else ' <-- ' + str(extra))))
+    if not ok:
+        fails.append(label)
+    return ok
+
+
+def read(rel):
+    with open(os.path.join(ROOT, rel), encoding='utf-8') as f:
+        return f.read()
+
+
+print('=== ① 静态接线 ===')
+val = read('app/backend/validators.py')
+for name in ('VALID_SUPPLEMENT_SUBSTANCES', 'VALID_STOOL_TEXTURES', 'VALID_STOOL_AMOUNTS'):
+    chk(f'{name} =' in val, f'白名单 {name} 存在')
+from validators import (VALID_SUPPLEMENT_SUBSTANCES, VALID_STOOL_TEXTURES,
+                        VALID_STOOL_AMOUNTS, VALID_CARE_EVENT_TYPES)  # noqa: E402
+chk({'AD', 'D3', 'DHA'} <= VALID_SUPPLEMENT_SUBSTANCES, '补剂白名单含大写缩写 AD/D3/DHA',
+    VALID_SUPPLEMENT_SUBSTANCES)
+chk({'稀水', '糊状', '软条', '干硬'} <= VALID_STOOL_TEXTURES, '性状白名单含纸质本取值')
+chk({'少', '中', '多'} <= VALID_STOOL_AMOUNTS, '大便量白名单含纸质本取值')
+chk('wash_face' in VALID_CARE_EVENT_TYPES and 'roll_over' in VALID_CARE_EVENT_TYPES,
+    '照护白名单含洗脸与早教打卡类型')
+
+srv = read('app/backend/server.py')
+chk('substance TEXT DEFAULT' in srv, 'care_events DDL 有 substance 列')
+chk('stool_texture TEXT DEFAULT' in srv and 'stool_amount TEXT DEFAULT' in srv,
+    'diaper_records DDL 有性状/量列')
+chk("_ensure_column('care_events', \"substance" in srv, '迁移兜底补 substance 列（老库不崩）')
+chk("_ensure_column('diaper_records', 'stool_texture" in srv
+    and "_ensure_column('diaper_records', 'stool_amount" in srv,
+    '迁移兜底补性状/量列（老库不崩）')
+
+ce = read('app/backend/blueprints/care_events.py')
+# 补剂种类不能走 validate_enum：它 lower() 会把 D3 变 d3，合法值被 400
+sub_block = ce.split('# 补剂种类：只对 supplement 有意义', 1)[-1].split('if "note" in data:', 1)[0]
+# 判「函数调用」而不是关键词：注释里明确写了「不能用 validate_enum」，
+# 搜裸词会被注释撞上（记忆里的子串误判坑）。必须带括号才是真调用。
+chk('validate_enum(' not in sub_block and 'VALID_SUPPLEMENT_SUBSTANCES' in sub_block,
+    '补剂种类用精确匹配白名单（不经过 validate_enum 的 lower，保住大写缩写）', sub_block[:120])
+dia = read('app/backend/blueprints/diaper.py')
+chk('stool_texture' in dia and 'stool_amount' in dia
+    and dia.count('stool_texture, stool_amount') >= 2,
+    '尿布写入端三处 INSERT/UPDATE 列清单都带性状/量（POST/PUT/批量）',
+    dia.count('stool_texture, stool_amount'))
+
+ana = read('app/backend/blueprints/analytics.py')
+# 切片到「下一条数据源」为止，不能用 '),' —— 元组内部就有 '),'，会把切片截在第一列。
+diaper_src = ana.split('("diaper", "diaper_records"', 1)[-1].split('("growth", "growth_records"', 1)[0]
+care_src = ana.split('("care", "care_events"', 1)[-1].split('("teething", "teething_records"', 1)[0]
+chk('stool_texture' in diaper_src and 'stool_amount' in diaper_src,
+    '时间线 diaper 数据源带性状/量列（不加前端拿不到字段）', diaper_src)
+chk('substance' in care_src, '时间线 care 数据源带 substance 列', care_src)
+
+baby = read('app/backend/blueprints/babies.py')
+chk("'stool_texture', '大便性状'" in baby and "'stool_amount', '大便量'" in baby,
+    'CSV 尿布表加中文表头「大便性状/大便量」')
+chk("('substance', '补剂种类')" in baby, 'CSV 照护表加中文表头「补剂种类」')
+
+ai = read('app/backend/ai_tools.py')
+chk('supplement_by_substance' in ai, 'AI analyze 输出补剂种类统计（用户选「要统计」）')
+
+js = read('app/frontend/js/app.js')
+idx = read('app/frontend/index.html')
+chk('CARE_SUBSTANCES' in js and "id=\"careSubstance\"" in js, '前端补剂种类下拉存在')
+chk('body.substance = document.getElementById(\'careSubstance\')' in js,
+    '前端提交时收集 substance（只写表单不提交 = 白填）')
+chk('id="diaperTexture"' in js and 'id="diaperAmount"' in js, '尿布新增表单有性状/量下拉')
+chk('id="editDiaperTexture"' in js and 'id="editDiaperAmount"' in js, '尿布编辑表单有性状/量下拉')
+chk(js.count('stool_texture:') >= 2 and js.count('stool_amount:') >= 2,
+    '尿布新增+编辑提交都收集性状/量', (js.count('stool_texture:'), js.count('stool_amount:')))
+chk('id="earlyLearnBtn"' in idx and 'function showEarlyLearnModal' in js
+    and "body.querySelectorAll('.early-checkin-btn')" in js,
+    '早教打卡入口 + 动态按钮在插入函数内绑定（铁律：别只写弹窗没有入口）')
+
+print()
+print('=== ② 动态正向 ===')
+client = app.test_client()
+with client.session_transaction() as sess:
+    sess['authenticated'] = True
+    sess['is_admin'] = True
+    sess['user_id'] = 1
+
+from utils import get_db  # noqa: E402
+from datetime import datetime  # noqa: E402
+
+today = datetime.now().strftime('%Y-%m-%d')
+now = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
+with app.app_context():
+    db = get_db()
+    cur = db.execute("INSERT INTO babies (name, birthday, gender) VALUES (?, ?, ?)",
+                     ('纸质宝', '2023-01-01', 'other'))
+    baby_id = cur.lastrowid
+    db.commit()   # 不 commit 路由里 SELECT 看不到宝宝 → 全部 404
+
+# 补剂种类：大写原样入库
+r = client.post(f'/api/babies/{baby_id}/care-events', json={
+    'event_type': 'supplement', 'start_time': now, 'substance': 'D3',
+    'amount': 1, 'unit': '粒'})
+sup = (r.get_json() or {}).get('data') or {}
+chk(r.status_code == 200 and sup.get('substance') == 'D3',
+    '补剂 POST 带 D3 → 200 且原样入库（小写化会在这里转红）', (r.status_code, sup.get('substance')))
+# 洗脸 + 早教打卡
+for t, label in [('wash_face', '洗脸'), ('roll_over', '翻身练习')]:
+    r = client.post(f'/api/babies/{baby_id}/care-events', json={
+        'event_type': t, 'start_time': now, 'duration_minutes': 5})
+    chk(r.status_code == 200 and (r.get_json() or {}).get('data', {}).get('event_type') == t,
+        f'{label} POST → 200', r.status_code)
+
+# 大便性状/量：POST + PUT
+r = client.post(f'/api/babies/{baby_id}/diaper', json={
+    'change_time': now, 'diaper_type': 'dirty', 'stool_texture': '糊状', 'stool_amount': '中'})
+chk(r.status_code == 200, '大便 POST 带性状/量 → 200', r.status_code)
+with app.app_context():
+    db = get_db()
+    drow = db.execute("SELECT * FROM diaper_records WHERE baby_id = ? ORDER BY id DESC LIMIT 1",
+                      (baby_id,)).fetchone()
+did = drow['id']
+chk(drow['stool_texture'] == '糊状' and drow['stool_amount'] == '中',
+    '性状/量真正写进 diaper_records', (drow['stool_texture'], drow['stool_amount']))
+r = client.put(f'/api/babies/{baby_id}/diaper/{did}', json={
+    'change_time': now, 'diaper_type': 'dirty', 'stool_texture': '软条', 'stool_amount': '多'})
+chk(r.status_code == 200, '大便 PUT 改性状/量 → 200', r.status_code)
+with app.app_context():
+    db = get_db()
+    drow = db.execute("SELECT stool_texture, stool_amount FROM diaper_records WHERE id = ?",
+                      (did,)).fetchone()
+chk(drow['stool_texture'] == '软条' and drow['stool_amount'] == '多',
+    'PUT 后性状/量真的改了', (drow['stool_texture'], drow['stool_amount']))
+
+# 时间线：四类的新字段都要能读到（后端列映射断了这里就空）
+r = client.get(f'/api/babies/{baby_id}/timeline?type=care&from={today}&to={today}')
+tl_care = (r.get_json() or {}).get('data') or []
+sub_ev = [e for e in tl_care if e.get('event_type') == 'supplement']
+chk(bool(sub_ev) and sub_ev[0].get('substance') == 'D3',
+    '时间线 care 条目带 substance=D3', sub_ev[:1])
+r = client.get(f'/api/babies/{baby_id}/timeline?type=diaper&from={today}&to={today}')
+tl_dia = (r.get_json() or {}).get('data') or []
+chk(bool(tl_dia) and tl_dia[0].get('stool_texture') == '软条'
+    and tl_dia[0].get('stool_amount') == '多',
+    '时间线 diaper 条目带性状/量', tl_dia[:1])
+
+# CSV：中文表头 + 中文值，不露英文键
+r = client.get(f'/api/babies/{baby_id}/export-table?table=diaper')
+text = r.data.decode('utf-8-sig')
+chk(r.status_code == 200 and '大便性状' in text and '软条' in text and '多' in text,
+    '尿布 CSV 有中文表头与性状/量中文值', text.splitlines()[:2])
+r = client.get(f'/api/babies/{baby_id}/export-table?table=care')
+text_c = r.data.decode('utf-8-sig')
+chk('补剂种类' in text_c and 'D3' in text_c and '洗脸' in text_c and '翻身练习' in text_c,
+    '照护 CSV 有补剂种类/洗脸/早教中文标签', text_c.splitlines()[:2])
+
+# AI 统计：补剂按种类计数（用户明确要统计）
+import ai_tools  # noqa: E402
+with app.app_context():
+    report = ai_tools.execute_tool('analyze_baby_data', {'days': 7}, get_db(), baby_id)
+sub_stats = (report.get('care') or {}).get('supplement_by_substance') or {}
+chk(report.get('success') and sub_stats.get('D3') == 1,
+    'AI 补剂种类统计：D3 计 1 次', (report.get('success'), sub_stats))
+
+print()
+print('=== ③ 动态负向 ===')
+r = client.post(f'/api/babies/{baby_id}/care-events', json={
+    'event_type': 'supplement', 'start_time': now, 'substance': '维生素K',
+    'amount': 1, 'unit': '粒'})
+chk(r.status_code == 400, '非法补剂种类被拒 400', r.status_code)
+r = client.post(f'/api/babies/{baby_id}/diaper', json={
+    'change_time': now, 'diaper_type': 'dirty', 'stool_texture': '液态'})
+chk(r.status_code == 400, '非法大便性状被拒 400', r.status_code)
+r = client.post(f'/api/babies/{baby_id}/diaper', json={
+    'change_time': now, 'diaper_type': 'dirty', 'stool_amount': '巨多'})
+chk(r.status_code == 400, '非法大便量被拒 400', r.status_code)
+r = client.post(f'/api/babies/{baby_id}/diaper', json={
+    'change_time': now, 'diaper_type': 'wet', 'stool_texture': '糊状'})
+chk(r.status_code == 200, '非大便类型传性状不报错', r.status_code)
+with app.app_context():
+    db = get_db()
+    wrow = db.execute("SELECT stool_texture FROM diaper_records WHERE baby_id = ? "
+                      "AND diaper_type = 'wet' ORDER BY id DESC LIMIT 1", (baby_id,)).fetchone()
+chk(wrow and not wrow['stool_texture'], '非大便类型性状归一化成空（不脏写）',
+    dict(wrow) if wrow else None)
+
+print()
+print('=== ④ 真负向对照：抹掉字段接线后判据必须转红 ===')
+# 对照位置必须是判据真正读的那个切片，否则「对照绿」不能证明判据有效。
+broken_diaper_src = diaper_src.replace('("stool_texture", "stool_texture"), ', '')
+chk(broken_diaper_src != diaper_src, '对照：确实从时间线 diaper 切片抹掉了 stool_texture')
+chk('stool_texture' not in broken_diaper_src,
+    '抹掉后静态判据「时间线 diaper 带性状」转红（非恒真）')
+
+broken_baby = baby.replace("('stool_texture', '大便性状'), ('stool_amount', '大便量'),\n", '')
+chk(broken_baby != baby, '对照：确实从 CSV 配置抹掉了性状/量表头')
+chk("'stool_texture', '大便性状'" not in broken_baby,
+    '抹掉后静态判据「CSV 大便性状表头」转红（非恒真）')
+
+broken_ai = ai.replace('"supplement_by_substance": care_supplement_by_substance,', '')
+chk(broken_ai != ai, '对照：确实从 AI 返回体抹掉了补剂种类统计')
+chk('"supplement_by_substance"' not in broken_ai,
+    '抹掉后静态判据「AI 补剂统计」转红（非恒真）')
+
+print()
+if fails:
+    print(f'FAIL: {len(fails)} 项')
+    for f in fails:
+        print('  -', f)
+    sys.exit(1)
+print('全部通过')
+sys.exit(0)
