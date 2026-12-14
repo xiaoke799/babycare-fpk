@@ -227,6 +227,18 @@ chk("params.set('offset', String(offset))" in _care_page and 'careRows.concat(ro
 chk("loadCarePage(true)" in js and "showToast.info('已显示最近 500 条" not in js,
     '按钮真的去翻页，假提示已删除（假按钮比没有按钮更糟）')
 
+# 翻页的两种事故：连点两次发同 offset（同一批 append 两遍）、翻页失败把整列表换成一行报错
+_care_fail = _care_page.split('if (!res.success) {', 1)[-1].split('return;', 1)[0]
+chk('if (append)' in _care_fail and 'showToast.error' in _care_fail,
+    '翻页失败只提示不清空列表（清空等于把刚翻出来的 100 条全抹掉）', _care_fail[:160])
+chk('if (append && careLoading) return;' in _care_page,
+    '连点「加载更多」被拦住（同一 offset 发两次会让同一批记录重复堆叠）')
+chk('.catch(' in _care_page and 'careLoading = false' in _care_page,
+    '网络层异常也会解锁（否则 careLoading 卡住，按钮再也点不动）')
+_early_empty = js.split('function careEmptyTip', 1)[-1].split('\nfunction ', 1)[0]
+chk("carePageType === 'early'" in _early_empty and 'careEmptyTip()' in _care_page,
+    '空态文案按当前 tab 说话（早教 tab 说「暂无照护记录、点上面的按钮」会让人找错按钮）')
+
 
 def _js_array(name):
     m = _re.search(r'const %s = \[[^\]]*?\];' % name, js, _re.S)
@@ -600,6 +612,21 @@ _dup_probe["bath"] = _dup_probe["touch"]          # 洗澡 与 抚触 同名
 _probe_dups = [k for k, n in Counter(_dup_probe.values()).items() if n > 1]
 chk(_dup_probe != CARE_EVENT_TYPE_LABEL and _probe_dups,
     '对照：造一个重名标签后判据能抓到（非恒真）', _probe_dups)
+
+# 翻页健壮性判据的对照：把实现改坏，对应判据必须转红
+_broken_fail = _care_page.replace(_care_fail, _care_fail.replace('showToast.error', 'console.log'))
+_broken_fail_slice = _broken_fail.split('if (!res.success) {', 1)[-1].split('return;', 1)[0]
+chk(_broken_fail != _care_page and 'showToast.error' not in _broken_fail_slice,
+    '对照：翻页失败改成静默/清空后判据转红（非恒真）')
+_broken_guard = _care_page.replace('if (append && careLoading) return;', '')
+chk(_broken_guard != _care_page and 'if (append && careLoading) return;' not in _broken_guard,
+    '对照：去掉连点拦截后判据转红（非恒真）')
+_broken_catch = _care_page.replace('.catch(', '.then(')
+chk(_broken_catch != _care_page and '.catch(' not in _broken_catch,
+    '对照：去掉 catch 后解锁判据转红（非恒真）')
+_broken_tip = js.replace('careEmptyTip()', '""')
+chk(_broken_tip != js and 'careEmptyTip()' not in _broken_tip,
+    '对照：空态改回写死文案后判据转红（非恒真）')
 
 print()
 if fails:

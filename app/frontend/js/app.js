@@ -4921,6 +4921,7 @@ function quickAddSleep(duration, isNap) {
 let diaperRange = 1;                 // 1=今日 3=近3天 7=近7天 0=全部
 const DIAPER_PAGE_SIZE = 100;
 let diaperLoaded = 0;                // 已加载条数（翻页用）
+let diaperLoading = false;           // 翻页请求进行中（防连点重复 append）
 
 /**
  * 「上次换尿布」要的是**全局**最近一条，不能跟着列表的日期筛选走：
@@ -4950,6 +4951,8 @@ function loadDiaperPage(append) {
     if (!App.currentBaby) return;
     const container = document.getElementById('diaperList');
     if (!container) return;
+    // 连点「加载更多」会拿同一个 offset 发两次，同一批记录被 append 两遍
+    if (append && diaperLoading) return;
 
     const offset = append ? diaperLoaded : 0;
     const params = new URLSearchParams();
@@ -4961,8 +4964,27 @@ function loadDiaperPage(append) {
     params.set('limit', String(DIAPER_PAGE_SIZE));
     params.set('offset', String(offset));
 
+    const moreBtn = document.getElementById('diaperLoadMoreBtn');
+    diaperLoading = true;
+    if (append && moreBtn) { moreBtn.disabled = true; moreBtn.textContent = '加载中…'; }
+    const doneLoading = () => {
+        diaperLoading = false;
+        if (append && moreBtn) moreBtn.disabled = false;
+    };
+
     api(`/api/babies/${App.currentBaby}/diaper?${params.toString()}`).then(res => {
-        if (!res.success) return;
+        // 🔴 原先是 `if (!res.success) return;`：首屏失败留着上一批（或「加载中…」），
+        // 翻页失败则点了毫无反应——用户以为「就这么几条」。失败必须看得见，
+        // 且翻页失败不能把已经看得到的列表整片清掉。
+        if (!res.success) {
+            if (append) {
+                showToast.error(res.message || '加载更多失败，请重试');
+            } else {
+                container.innerHTML = `<p class="empty-tip">换尿布记录加载失败：${escapeHtml(res.message || '请刷新重试')}</p>`;
+            }
+            doneLoading();
+            return;
+        }
         const rows = res.data || [];
         const merged = append ? (App.diaperRecords || []).concat(rows) : rows;
         App.diaperRecords = merged;
@@ -4993,6 +5015,13 @@ function loadDiaperPage(append) {
             const more = res.has_more != null ? res.has_more : (diaperLoaded < total);
             wrap.style.display = more ? 'flex' : 'none';
         }
+        doneLoading();
+    }).catch(err => {
+        // 网络层挂掉时 .then 不会跑，diaperLoading 会永远卡 true（按钮再也点不动）
+        console.error('加载换尿布列表失败:', err);
+        if (append) showToast.error('加载更多失败，请检查网络');
+        else container.innerHTML = '<p class="empty-tip">换尿布记录加载失败，请重试</p>';
+        doneLoading();
     });
 
     loadDiaperLatest();
@@ -5019,10 +5048,10 @@ function loadDiaperPage(append) {
     }
 
     // 绑定「加载更多」
-    const moreBtn = document.getElementById('diaperLoadMoreBtn');
-    if (moreBtn && !moreBtn._bound) {
-        moreBtn._bound = true;
-        moreBtn.addEventListener('click', () => loadDiaperPage(true));
+    const moreBtnBind = document.getElementById('diaperLoadMoreBtn');
+    if (moreBtnBind && !moreBtnBind._bound) {
+        moreBtnBind._bound = true;
+        moreBtnBind.addEventListener('click', () => loadDiaperPage(true));
     }
 
     // 绑定快捷操作按钮
@@ -6897,6 +6926,19 @@ function careRowHtml(r) {
 const CARE_PAGE_SIZE = 100;
 let careRows = [];          // 当前筛选下已加载的记录（分页合并，保序）
 let careLoaded = 0;         // 已加载条数 = 下一页的 offset
+let careLoading = false;    // 翻页请求进行中（防连点重复 append）
+
+/** 按当前筛选给空态一句对得上的话：早教 tab 的「暂无照护记录」会让人去找洗澡按钮 */
+function careEmptyTip() {
+    if (carePageType === 'early') {
+        return '还没有早教打卡记录<br><small>点上面的「早教打卡」选几项记一下</small>';
+    }
+    if (carePageType) {
+        const label = CARE_EVENT_LABEL[carePageType] || '该类型';
+        return `还没有「${escapeHtml(label)}」记录<br><small>点上面的按钮记一条</small>`;
+    }
+    return '暂无照护记录<br><small>点上面的按钮记一条</small>';
+}
 
 /**
  * 照护列表。append=true 是「加载更多」，翻下一页拼在后面。
@@ -6908,6 +6950,8 @@ let careLoaded = 0;         // 已加载条数 = 下一页的 offset
 function loadCarePage(append) {
     const container = document.getElementById('careList');
     if (!container || !App.currentBaby) return;
+    // 连点两次「加载更多」会拿同一个 offset 发两次请求，同一批记录被 append 两遍
+    if (append && careLoading) return;
     const params = new URLSearchParams();
     // 「早教」是前端分组（16 项）。后端支持 types= 多类型筛选，必须交给后端筛：
     // 先拉一批再前端过滤的话，家长记的洗澡/喝水一多，早教会被挤出窗口，
@@ -6919,10 +6963,26 @@ function loadCarePage(append) {
     params.set('limit', String(CARE_PAGE_SIZE));
     const offset = append ? careLoaded : 0;
     if (offset) params.set('offset', String(offset));
+
+    const moreBtn = document.getElementById('careLoadMoreBtn');
+    careLoading = true;
+    if (append && moreBtn) { moreBtn.disabled = true; moreBtn.textContent = '加载中…'; }
+    const done = () => {
+        careLoading = false;
+        if (append && moreBtn) moreBtn.disabled = false;
+    };
+
     api(`/api/babies/${App.currentBaby}/care-events?${params.toString()}`).then(res => {
         if (!res.success) {
-            // 读取失败要如实说，不能留着「暂无记录」让人以为没记过
-            container.innerHTML = `<p class="empty-tip">照护记录读取失败：${escapeHtml(res.message || '请刷新重试')}</p>`;
+            // ⚠ 翻页失败绝不能清空列表：用户正在看那 100 条，一失败就整片换成
+            // 一行报错，等于把他刚翻出来的东西全抹了。只在首屏失败时替换内容。
+            if (append) {
+                showToast.error(res.message || '加载更多失败，请重试');
+            } else {
+                // 首屏读取失败要如实说，不能留着「暂无记录」让人以为没记过
+                container.innerHTML = `<p class="empty-tip">照护记录读取失败：${escapeHtml(res.message || '请刷新重试')}</p>`;
+            }
+            done();
             return;
         }
         const rows = res.data || [];
@@ -6935,15 +6995,21 @@ function loadCarePage(append) {
         merged.forEach(r => { careCache[r.id] = r; });
         container.innerHTML = merged.length
             ? merged.map(careRowHtml).join('')
-            : '<p class="empty-tip">暂无照护记录<br><small>点上面的按钮记一条</small></p>';
+            : `<p class="empty-tip">${careEmptyTip()}</p>`;
         const more = document.getElementById('careLoadMoreWrap');
         if (more) more.style.display = res.has_more ? 'flex' : 'none';
-        const moreBtn = document.getElementById('careLoadMoreBtn');
         if (moreBtn) {
             const left = Math.max(0, total - merged.length);
             moreBtn.textContent = left ? `加载更多（还有 ${left} 条）` : '加载更多';
         }
+        done();
         renderCareTodayStats();
+    }).catch(err => {
+        // 网络层直接挂掉时 .then 不会跑，careLoading 会永远卡在 true（按钮再也点不动）
+        console.error('加载照护列表失败:', err);
+        if (append) showToast.error('加载更多失败，请检查网络');
+        else container.innerHTML = '<p class="empty-tip">照护记录读取失败，请重试</p>';
+        done();
     });
 }
 
