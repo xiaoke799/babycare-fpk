@@ -8145,6 +8145,8 @@ function loadNotificationConfig() {
         if (cfg.feeding_reminder_interval) {
             localStorage.setItem('feedingReminderHours', String(cfg.feeding_reminder_interval));
         }
+        setCheck('notifySleepEnabled', cfg.sleep_reminder_enabled);
+        setVal('notifySleepInterval', cfg.sleep_reminder_interval);
         setCheck('notifyDiaperEnabled', cfg.diaper_reminder_enabled);
         setVal('notifyDiaperInterval', cfg.diaper_reminder_interval);
         setCheck('notifyMedEnabled', cfg.medication_reminder_enabled);
@@ -8172,6 +8174,8 @@ function saveNotificationConfig() {
         dnd_end_time: document.getElementById('notifyDndEnd')?.value || '07:00',
         feeding_reminder_enabled: document.getElementById('notifyFeedingEnabled')?.checked || false,
         feeding_reminder_interval: parseFloat(document.getElementById('notifyFeedingInterval')?.value) || 3,
+        sleep_reminder_enabled: document.getElementById('notifySleepEnabled')?.checked || false,
+        sleep_reminder_interval: parseFloat(document.getElementById('notifySleepInterval')?.value) || 4,
         diaper_reminder_enabled: document.getElementById('notifyDiaperEnabled')?.checked || false,
         diaper_reminder_interval: parseFloat(document.getElementById('notifyDiaperInterval')?.value) || 2,
         medication_reminder_enabled: document.getElementById('notifyMedEnabled')?.checked || false,
@@ -11692,6 +11696,33 @@ function drawSleepChart(dailyData) {
 
 // ==================== 数据导入导出 ====================
 
+/** 加载「导出表格」下拉：可导出的记录类型清单以后端为单一真值源。 */
+function loadExportTableOptions() {
+    const sel = document.getElementById('exportTableSelect');
+    if (!sel || !App.currentBaby) return;
+    api(`/api/babies/${App.currentBaby}/export-tables`).then(res => {
+        const list = (res && res.tables) || [];
+        sel.innerHTML = list.map(t =>
+            `<option value="${escapeHtml(t.key)}">${escapeHtml(t.title)}</option>`
+        ).join('');
+        if (!list.length) sel.innerHTML = '<option value="">暂无可导出类型</option>';
+    }).catch(() => {
+        sel.innerHTML = '<option value="">加载失败，请重试</option>';
+    });
+}
+
+/** 下载所选记录类型的 CSV（后端直接回附件，浏览器另存）。 */
+function exportTableCsv() {
+    const sel = document.getElementById('exportTableSelect');
+    const key = sel && sel.value;
+    if (!key || !App.currentBaby) {
+        showToast.error('请先选择要导出的记录类型');
+        return;
+    }
+    window.location.href =
+        `${App.apiBase}/api/babies/${App.currentBaby}/export-table?table=${encodeURIComponent(key)}`;
+}
+
 function exportAllData() {
     // 不用 window.open：那样既读不到 HTTP 头、也读不到 JSON 里的 warnings，
     // 后端发现「某张表导出失败」时用户完全无感（2026-12-12 修的静默丢表
@@ -14152,6 +14183,7 @@ function initDataManagement() {
 
     // 设置页「数据管理」：导出 / 导入 / 备份 / 自动备份
     document.getElementById('exportAllBtn')?.addEventListener('click', exportAllData);
+    document.getElementById('exportTableBtn')?.addEventListener('click', exportTableCsv);
     document.getElementById('importDataBtn')?.addEventListener('click', () => {
         document.getElementById('importFileInput')?.click();
     });
@@ -14176,6 +14208,7 @@ function initDataManagement() {
     loadBackupList();
     if (typeof loadStorageOverview === 'function') loadStorageOverview(false);
     if (typeof loadAutoBackupConfig === 'function') loadAutoBackupConfig();
+    if (typeof loadExportTableOptions === 'function') loadExportTableOptions();
     // 诊断板块（应用信息/日志/异常记录）不在这里拉：留给进入设置页时刷，
     // 免得每次启动都白跑三个请求。
 }
@@ -21111,6 +21144,73 @@ async function loadPeriodicReport(period) {
         cards.push(periodicCardHtml('最近体重', g.weight, 'kg', null, false));
     }
     box.innerHTML = cards.join('');
+    renderPeriodicTrend(d.daily || []);
+}
+
+/** 周期报告里的每日趋势迷你柱状图（奶量 ml + 睡眠小时双序列）。
+ *  🔴 恒返定长数组要判全零：daily 每天一项、无记录时全是 0，
+ *     不判就画出一张空载图，让人以为「有数据但都很低」（铁律：无数据别编结论）。 */
+function renderPeriodicTrend(daily) {
+    const wrap = document.getElementById('periodicTrend');
+    const canvas = document.getElementById('periodicTrendCanvas');
+    if (!wrap || !canvas) return;
+    const rows = Array.isArray(daily) ? daily : [];
+    const hasData = rows.some(r => (r.feeding_ml || 0) > 0 || (r.sleep_minutes || 0) > 0);
+    if (!hasData) { wrap.style.display = 'none'; return; }
+    wrap.style.display = '';
+    const fitted = fitCanvas(canvas, 180);
+    if (!fitted) return;
+    const { ctx, W, H } = fitted;
+    ctx.clearRect(0, 0, W, H);
+
+    const isDark = document.documentElement.getAttribute('data-theme') === 'dark';
+    const textColor = isDark ? '#B5A8A0' : '#888';
+    const gridColor = isDark ? '#4A3A37' : '#eee';
+    const milkColor = isDark ? '#e0a458' : '#e67e22';
+    const sleepColor = isDark ? '#7aa5d8' : '#3498db';
+
+    const maxMilk = Math.max(1, ...rows.map(r => r.feeding_ml || 0));
+    const maxSleep = Math.max(1, ...rows.map(r => r.sleep_minutes || 0));
+    const padL = 34, padR = 8, padT = 10, padB = 26;
+    const plotW = Math.max(1, W - padL - padR);
+    const plotH = Math.max(1, H - padT - padB);
+
+    // 三条横向参考线
+    ctx.strokeStyle = gridColor;
+    ctx.fillStyle = textColor;
+    ctx.font = '10px sans-serif';
+    ctx.textAlign = 'right';
+    for (let i = 0; i <= 2; i++) {
+        const y = padT + plotH * i / 2;
+        ctx.beginPath();
+        ctx.moveTo(padL, y); ctx.lineTo(W - padR, y); ctx.stroke();
+    }
+
+    const n = rows.length;
+    const slot = plotW / n;
+    const barW = Math.max(2, Math.min(14, slot / 3));
+    rows.forEach((r, i) => {
+        const x0 = padL + slot * i + slot / 2;
+        // 奶量柱
+        const mh = Math.max(0, (r.feeding_ml || 0) / maxMilk) * plotH;
+        ctx.fillStyle = milkColor;
+        ctx.fillRect(x0 - barW - 1, padT + plotH - mh, barW, mh);
+        // 睡眠柱（分钟转小时比例，和奶量各按自己的最大值归一，便于同图比较趋势）
+        const sh = Math.max(0, (r.sleep_minutes || 0) / maxSleep) * plotH;
+        ctx.fillStyle = sleepColor;
+        ctx.fillRect(x0 + 1, padT + plotH - sh, barW, sh);
+        // 日期（周报每天、月报按周留白，避免挤成一团）
+        if (n <= 10 || i % Math.ceil(n / 8) === 0) {
+            ctx.fillStyle = textColor;
+            ctx.textAlign = 'center';
+            ctx.fillText(String(r.date || '').slice(5), x0, H - 8);
+        }
+    });
+
+    // 图例
+    ctx.textAlign = 'left';
+    ctx.fillStyle = milkColor; ctx.fillText('奶量', padL, 9);
+    ctx.fillStyle = sleepColor; ctx.fillText('睡眠', padL + 36, 9);
 }
 
 function initPeriodicReport() {

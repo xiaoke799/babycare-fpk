@@ -1488,6 +1488,36 @@ def get_periodic_report(baby_id):
 
     cur, prev = _bucket(s_cur, e_cur), _bucket(s_prev, e_prev)
 
+    # 逐日趋势（给报表页画迷你柱状图）：一次 GROUP BY 拿全周期，避免按天循环查库。
+    # ⚠ 恒返定长数组（每天一项）= 全 0 时前端必须判「无数据」而不是画一张全空的图
+    #    ——— 这条在 verify_dashboard_trend.py 里有负向对照。
+    daily = []
+    try:
+        feed_by_day = {
+            (r[0] or ''): float(r[1] or 0)
+            for r in db.execute(
+                "SELECT date(start_time) d, SUM(amount) v FROM feeding_records"
+                " WHERE baby_id = ? AND date(start_time) >= ? AND date(start_time) < ?"
+                " GROUP BY d", (baby_id, s_cur, e_cur)).fetchall()
+        }
+        sleep_by_day = {
+            (r[0] or ''): float(r[1] or 0)
+            for r in db.execute(
+                "SELECT date(start_time) d, SUM(duration_minutes) v FROM sleep_records"
+                " WHERE baby_id = ? AND date(start_time) >= ? AND date(start_time) < ?"
+                " GROUP BY d", (baby_id, s_cur, e_cur)).fetchall()
+        }
+        for i in range((end - start).days):
+            day = (start + datetime.timedelta(days=i)).isoformat()
+            daily.append({
+                'date': day,
+                'feeding_ml': round(feed_by_day.get(day, 0)),
+                'sleep_minutes': round(sleep_by_day.get(day, 0)),
+            })
+    except Exception as e:  # noqa: BLE001
+        logger.warning("周期报告逐日趋势查询失败：%s", e)
+        daily = []
+
     def _growth_at(s, e):
         """周期内最后一次量到的身高体重（没有就返回 None，别拿 0 冒充）。"""
         try:
@@ -1522,6 +1552,7 @@ def get_periodic_report(baby_id):
             "baby": {"name": baby["name"], "birthday": baby["birthday"]},
             "current": cur,
             "previous": prev,
+            "daily": daily,
             "delta": {k: _delta(k) for k in
                       ("feeding_count", "feeding_ml", "sleep_minutes",
                        "diaper_count", "fever_count")},

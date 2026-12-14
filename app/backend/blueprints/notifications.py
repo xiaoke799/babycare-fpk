@@ -33,6 +33,7 @@ CONFIG_KEYS = (
     "bark_url", "pushplus_token", "pushplus_topic", "title_prefix",
     "dnd_enabled", "dnd_start_time", "dnd_end_time",
     "reminder_enabled", "feeding_reminder_enabled", "feeding_reminder_interval",
+    "sleep_reminder_enabled", "sleep_reminder_interval",
     "diaper_reminder_enabled", "diaper_reminder_interval",
     "medication_reminder_enabled", "vaccine_reminder_enabled",
     "vaccine_reminder_days", "reminder_check_interval", "notify_timeout",
@@ -45,6 +46,7 @@ CONFIG_KEYS = (
 # 传 0 或负数会让提醒逻辑算出错误间隔，传超大值相当于关掉提醒。
 _INT_RANGES = {
     "feeding_reminder_interval": (1, 24),
+    "sleep_reminder_interval": (1, 24),
     "diaper_reminder_interval": (1, 24),
     "vaccine_reminder_days": (1, 60),
     "health_reminder_days": (1, 60),
@@ -63,6 +65,7 @@ _DEFAULTS = {
     "dnd_enabled": False, "dnd_start_time": "22:00", "dnd_end_time": "07:00",
     "reminder_enabled": True,
     "feeding_reminder_enabled": False, "feeding_reminder_interval": 3,
+    "sleep_reminder_enabled": False, "sleep_reminder_interval": 4,
     "diaper_reminder_enabled": False, "diaper_reminder_interval": 2,
     "medication_reminder_enabled": False,
     "vaccine_reminder_enabled": False, "vaccine_reminder_days": 3,

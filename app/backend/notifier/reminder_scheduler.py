@@ -182,6 +182,10 @@ class ReminderScheduler:
         if self.config.get("feeding_reminder_enabled", False):
             self._check_feeding_reminder(now)
 
+        # 睡眠提醒（距上次睡觉开始时间超过阈值）
+        if self.config.get("sleep_reminder_enabled", False):
+            self._check_sleep_reminder(now)
+
         # 换尿布提醒
         if self.config.get("diaper_reminder_enabled", False):
             self._check_diaper_reminder(now)
@@ -275,6 +279,47 @@ class ReminderScheduler:
             except Exception as e:
                 logger.error("[Scheduler] 宝宝 %s 喂奶提醒检查失败: %s", baby["id"], e)
 
+    def _check_sleep_reminder(self, now: datetime):
+        """检查睡眠提醒：距上次「开始睡觉」超过阈值就提示。
+
+        与喂奶/尿布提醒对称。表是 sleep_records，时间列是 start_time
+        （不是 created_at——补录的旧记录 created_at 是「现在」，会永远不提醒）。
+        """
+        interval_hours = self.config.get("sleep_reminder_interval", 4)
+        interval_minutes = int(float(interval_hours) * 60)
+
+        try:
+            db = self.db_getter()
+            babies = db.execute("SELECT id, name FROM babies").fetchall()
+        except Exception as e:
+            logger.error("[Scheduler] 检查睡眠提醒失败: %s", e)
+            return
+
+        # 逐宝宝 try：一个宝宝出错不能连累后面的（同喂奶/尿布）
+        for baby in babies:
+            try:
+                last_sleep = db.execute(
+                    "SELECT MAX(replace(start_time, 'T', ' ')) as last_time "
+                    "FROM sleep_records WHERE baby_id = ?",
+                    (baby["id"],),
+                ).fetchone()
+                if not (last_sleep and last_sleep["last_time"]):
+                    continue
+                last_time = _parse_dt(last_sleep["last_time"])
+                if last_time is None:
+                    continue
+                elapsed = (now - last_time).total_seconds() / 60
+                if elapsed < 0:  # 未来时间（填错）不参与判定
+                    continue
+                if elapsed >= interval_minutes:
+                    self._remind(
+                        f"sleep_{baby['id']}", interval_minutes,
+                        "睡眠提醒",
+                        f"[!️] {baby['name']} 已经 {elapsed/60:.1f} 小时没有记录睡觉了，检查一下是否该哄睡！",
+                    )
+            except Exception as e:
+                logger.error("[Scheduler] 宝宝 %s 睡眠提醒检查失败: %s", baby["id"], e)
+
     def _check_diaper_reminder(self, now: datetime):
         """检查换尿布提醒"""
         interval_hours = self.config.get("diaper_reminder_interval", 2)
@@ -357,6 +402,14 @@ class ReminderScheduler:
     def _check_vaccine_reminder(self, now: datetime):
         """检查疫苗提醒（从 vaccine_details 表读取）"""
         days_ahead = self.config.get("vaccine_reminder_days", 3)
+        # 🔴 与 health_reminder_days 一致地转成整数（2026-12-14）：
+        #    配置可能从 settings 通用 kv / 老数据里读成字符串 '3'，
+        #    直接拿去 timedelta(days='3') 会 TypeError，被外层 except 吞掉 ⇒
+        #    **整条疫苗提醒静默失效**（只留一行日志，家长永远等不到提醒）。
+        try:
+            days_ahead = int(float(days_ahead))
+        except (TypeError, ValueError):
+            days_ahead = 3
 
         try:
             db = self.db_getter()
@@ -381,10 +434,21 @@ class ReminderScheduler:
             try:
                 scheduled = vac["scheduled_date"]
                 dose = _row_get(vac, "dose_number", "")
+                # 说清「还有几天」：家长看到「3 天后要打疫苗」比只看到日期更好判断
+                # 该不该现在就预约。日期脏数据时退回原样显示，不让一条脏记录打断提醒。
+                try:
+                    days_left = (datetime.strptime(scheduled, "%Y-%m-%d").date()
+                                 - now.date()).days
+                    if days_left <= 0:
+                        when_text = f"{scheduled}（今天该接种）"
+                    else:
+                        when_text = f"{scheduled}（还有 {days_left} 天）"
+                except (TypeError, ValueError):
+                    when_text = str(scheduled)
                 self._remind(
                     f"vaccine_{vac['id']}", 1440,  # 每天只提醒一次
                     "疫苗提醒",
-                    f"[!] {vac['baby_name']} 该接种疫苗了!\n疫苗：{vac['vaccine_name']} 第{dose}剂\n预约日期：{scheduled}",
+                    f"[!] {vac['baby_name']} 该接种疫苗了!\n疫苗：{vac['vaccine_name']} 第{dose}剂\n预约日期：{when_text}",
                 )
             except Exception as e:
                 logger.error("[Scheduler] 疫苗提醒 %s 检查失败: %s", _row_get(vac, "id", "?"), e)

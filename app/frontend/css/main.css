@@ -14512,6 +14512,23 @@ input:checked + .toggle-slider:before {
     grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
     gap: 10px;
 }
+.periodic-trend {
+    margin-top: 12px;
+    padding: 12px 14px;
+    background: var(--card-bg);
+    border: 1px solid var(--border-color);
+    border-radius: var(--radius-sm);
+}
+.periodic-trend-title {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text-primary);
+    margin-bottom: 8px;
+}
+.periodic-trend canvas {
+    display: block;
+    width: 100%;
+}
 .periodic-card {
     background: var(--card-bg);
     border: 1px solid var(--border-color);

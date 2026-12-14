@@ -7,8 +7,11 @@
 """
 
 import datetime
+import csv
+import io
 
-from flask import Blueprint, request, jsonify
+from flask import Blueprint, request, jsonify, Response
+from urllib.parse import quote
 from utils import get_db, get_baby_age, get_baby_age_months, row_to_dict, rows_to_list, json_body
 from user_context import require_admin, require_not_integration
 from constants import BABY_SCOPED_TABLES
@@ -273,3 +276,132 @@ def export_baby_data(baby_id):
             pass
 
     return jsonify({'success': True, 'data': baby_data})
+
+
+# ==================== 表格导出（给家长带给医生 / 自己存档分析）====================
+# 为什么单做一张「导出成表格」：全量 JSON 是给程序看的、疫苗 CSV 只覆盖疫苗，
+# 家长带去医院、用 Excel 拉趋势、做时间轴对比，都需要把某一类记录导成规整的表格。
+#
+# 🔴 列清单写死在这里（白名单），绝不拿前端传来的列名拼 SQL——
+#    表名也只从 TABLE_EXPORTS 的 key 取，杜绝任意表/任意列注入。
+# 每项: (中文标题, [(列名, 中文表头), ...], 排序列, {列: {值: 中文}})
+TABLE_EXPORTS = {
+    'growth': ('身高体重', [
+        ('record_date', '记录日期'), ('height', '身高(cm)'), ('weight', '体重(kg)'),
+        ('head_circumference', '头围(cm)'), ('bmi', 'BMI'), ('note', '备注'),
+        ('author', '记录人'),
+    ], 'record_date', {}),
+    'feeding': ('喂养', [
+        ('start_time', '开始时间'), ('end_time', '结束时间'),
+        ('feeding_type', '喂养类型'), ('amount', '奶量(ml/g)'), ('side', '哺乳侧'),
+        ('left_duration', '左侧时长(秒)'), ('right_duration', '右侧时长(秒)'),
+        ('note', '备注'), ('author', '记录人'),
+    ], 'start_time', {
+        'feeding_type': {'breast': '母乳', 'formula': '配方奶', 'solid': '辅食', 'bottle': '奶瓶'},
+        'side': {'left': '左侧', 'right': '右侧', 'both': '双侧'},
+    }),
+    'sleep': ('睡眠', [
+        ('start_time', '开始时间'), ('end_time', '结束时间'),
+        ('duration_minutes', '时长(分钟)'), ('sleep_quality', '质量'),
+        ('is_nap', '是否小睡'), ('note', '备注'), ('author', '记录人'),
+    ], 'start_time', {
+        'sleep_quality': {'good': '好', 'normal': '一般', 'poor': '差'},
+    }),
+    'diaper': ('尿布', [
+        ('change_time', '更换时间'), ('diaper_type', '类型'), ('color', '颜色'),
+        ('skin_condition', '皮肤状况'), ('brand', '品牌'), ('note', '备注'),
+        ('author', '记录人'),
+    ], 'change_time', {
+        'diaper_type': {'wet': '小便', 'dirty': '大便', 'mixed': '混合'},
+    }),
+    'temperature': ('体温', [
+        ('measure_time', '测量时间'), ('temperature', '体温(°C)'),
+        ('measure_method', '测量方式'), ('is_fever', '是否发烧'), ('note', '备注'),
+        ('author', '记录人'),
+    ], 'measure_time', {
+        'measure_method': {'oral': '口腔', 'axillary': '腋下', 'rectal': '直肠', 'ear': '耳温'},
+    }),
+    'medication': ('用药', [
+        ('measure_time', '用药时间'), ('medication_name', '药品'),
+        ('dosage', '剂量'), ('dosage_unit', '单位'),
+        ('next_dose_time', '下次用药'), ('note', '备注'),
+    ], 'measure_time', {}),
+    'vaccine': ('疫苗', [
+        ('vaccine_name', '疫苗名称'), ('vaccine_type', '类型'), ('dose_number', '剂次'),
+        ('scheduled_date', '计划日期'), ('actual_date', '实际接种'),
+        ('status', '状态'), ('manufacturer', '厂家'), ('batch_number', '批号'),
+        ('hospital', '接种单位'), ('note', '备注'),
+    ], 'scheduled_date', {
+        'vaccine_type': {'free': '一类(免费)', 'paid': '二类(自费)'},
+        'status': {'pending': '待接种', 'completed': '已完成', 'delayed': '延期', 'skipped': '跳过'},
+    }),
+}
+# key -> 真实表名（只允许这里出现，杜绝拼任意表）
+_TABLE_KEY_TO_NAME = {
+    'growth': 'growth_records', 'feeding': 'feeding_records', 'sleep': 'sleep_records',
+    'diaper': 'diaper_records', 'temperature': 'temperature_records',
+    'medication': 'medication_records', 'vaccine': 'vaccine_details',
+}
+
+
+@bp.route('/<int:baby_id>/export-tables', methods=['GET'])
+@require_admin
+def list_export_tables(baby_id):
+    """列出该宝宝可导出成表格的记录类型（供前端下拉，单一真值源在后端）。"""
+    db = get_db()
+    baby = db.execute('SELECT id FROM babies WHERE id = ?', (baby_id,)).fetchone()
+    if not baby:
+        return jsonify({'success': False, 'message': '宝宝不存在'}), 404
+    items = [{'key': k, 'title': v[0]} for k, v in TABLE_EXPORTS.items()]
+    return jsonify({'success': True, 'tables': items})
+
+
+@bp.route('/<int:baby_id>/export-table', methods=['GET'])
+@require_admin
+def export_table(baby_id):
+    """把某一类记录导出成 CSV（Excel 可直接打开，中文不乱码）。"""
+    key = request.args.get('table', '')
+    if key not in TABLE_EXPORTS or key not in _TABLE_KEY_TO_NAME:
+        return jsonify({'success': False, 'message': '不支持的导出类型'}), 400
+    db = get_db()
+    baby = db.execute('SELECT name FROM babies WHERE id = ?', (baby_id,)).fetchone()
+    if not baby:
+        return jsonify({'success': False, 'message': '宝宝不存在'}), 404
+
+    title, columns, order_col, value_maps = TABLE_EXPORTS[key]
+    table = _TABLE_KEY_TO_NAME[key]
+    # 列名全部来自白名单配置；order_col 也在配置里，不接收前端输入
+    col_names = [c[0] for c in columns]
+    select_sql = ', '.join(col_names)
+    rows = db.execute(
+        f'SELECT {select_sql} FROM {table} WHERE baby_id = ? ORDER BY {order_col}',
+        (baby_id,)
+    ).fetchall()
+
+    output = io.StringIO()
+    writer = csv.writer(output)
+    writer.writerow([c[1] for c in columns])
+    for r in rows:
+        d = dict(r)
+        line = []
+        for col, _ in columns:
+            v = d.get(col)
+            if v is None:
+                v = ''
+            elif col in value_maps and str(v) in value_maps[col]:
+                v = value_maps[col][str(v)]
+            elif isinstance(v, bool):
+                v = '是' if v else '否'
+            line.append(v)
+        writer.writerow(line)
+    content = output.getvalue()
+    output.close()
+
+    baby_name = (baby['name'] or '宝宝').replace('/', '_').replace('\\', '_')
+    filename = f'{baby_name}_{title}记录_{datetime.date.today().isoformat()}.csv'
+    encoded = quote(filename)
+    return Response(
+        content.encode('utf-8-sig'),  # BOM: Excel 直接打开中文不乱码
+        mimetype='text/csv; charset=utf-8',
+        headers={'Content-Disposition': f"attachment; filename*=UTF-8''{encoded}"},
+    )
