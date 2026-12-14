@@ -87,9 +87,11 @@ chk('value="bottle_breast"' in js, '快捷记录/批量下拉含 bottle_breast')
 chk('data-diary-tpl' not in idx and 'data-diary-tpl' not in js,
     '日记不再有照护快捷模板（统一走「日常照护」页，避免两条录入路径）')
 chk('id="page-care"' in idx, '照护页 page-care 存在（模板的替代入口）')
-# 不污染奶量的设计意图必须有注释说明
-chk('SUM(amount)' in open(os.path.join(HERE, 'blueprints', 'analytics.py'), encoding='utf-8').read(),
-    '确认 dashboard 用 SUM(amount)（所以喂水没进 feeding）')
+# 喂水/补剂不进 feeding 的静态保证：白名单里没有 water/supplement。
+# 旧判据是「analytics 含 SUM(amount)」——恒真且与喂水无关（删掉喂水保护照样绿），
+# 换成直接断言白名单不含这两类，才有验证力（动态侧另有「喂水被拒」判据）。
+chk('water' not in VALID_FEEDING_TYPES and 'supplement' not in VALID_FEEDING_TYPES,
+    '喂水/补剂不在 feeding 白名单（不污染奶量）', VALID_FEEDING_TYPES)
 
 print()
 print('=== ③ 动态：瓶喂母乳入库 + 统计 + 喂水类型被拒 ===')
