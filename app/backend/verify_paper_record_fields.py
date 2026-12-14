@@ -35,6 +35,7 @@ import os
 import sys
 import tempfile
 import types
+from collections import Counter
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -218,6 +219,13 @@ chk('earlySet.has(r.event_type)' not in _care_page,
     '早教 tab 不再前端过滤（前端过滤会漏记录、分页也算错）')
 chk("request.args.get(\"types\")" in read('app/backend/blueprints/care_events.py'),
     '后端 list_care_events 认 types= 参数')
+# 真分页：多少条都得翻得完，不能像原来那样「写死 500 + 按钮只弹一句话」
+chk('CARE_PAGE_SIZE' in js and "params.set('limit', String(CARE_PAGE_SIZE))" in _care_page,
+    '照护列表用页长常量，不再写死 500')
+chk("params.set('offset', String(offset))" in _care_page and 'careRows.concat(rows)' in _care_page,
+    '「加载更多」按 offset 翻页并把新一页拼在后面（不是重新拉一遍前 100 条）')
+chk("loadCarePage(true)" in js and "showToast.info('已显示最近 500 条" not in js,
+    '按钮真的去翻页，假提示已删除（假按钮比没有按钮更糟）')
 
 
 def _js_array(name):
@@ -309,6 +317,22 @@ chk(any(x['event_type'] == 'bath' for x in _all) and any(x['event_type'] in _ear
     '不带 types 时仍是全类型列表（加筛选不能改默认行为）',
     sorted({x['event_type'] for x in _all}))
 
+# 分页：照护页的「加载更多」原先只弹一句「已显示最近 500 条」，是个假按钮
+_p0 = client.get(f'/api/babies/{baby_id}/care-events?limit=2').get_json() or {}
+_p1 = client.get(f'/api/babies/{baby_id}/care-events?limit=2&offset=2').get_json() or {}
+_ids0 = [x['id'] for x in (_p0.get('data') or [])]
+_ids1 = [x['id'] for x in (_p1.get('data') or [])]
+chk(len(_ids0) == 2 and _p0.get('has_more') is True,
+    'limit=2 首页回两条且 has_more=true（加载更多的显示条件）',
+    (len(_ids0), _p0.get('has_more')))
+chk(bool(_ids1) and not (set(_ids0) & set(_ids1)),
+    'offset=2 拿到的是下一批，与首页不重叠（否则「加载更多」重复堆同几条）', (_ids0, _ids1))
+chk(_p0.get('total', 0) >= 4, 'total 回总数（按钮上「还有 N 条」用它算）', _p0.get('total'))
+_over = client.get(f'/api/babies/{baby_id}/care-events?limit=2&offset=9999').get_json() or {}
+chk((_over.get('data') or []) == [] and _over.get('has_more') is False,
+    'offset 越过总数回空且 has_more=false（按钮该消失）',
+    (_over.get('data'), _over.get('has_more')))
+
 # 大便性状/量：POST + PUT
 r = client.post(f'/api/babies/{baby_id}/diaper', json={
     'change_time': now, 'diaper_type': 'dirty', 'stool_texture': '糊状', 'stool_amount': '中'})
@@ -394,6 +418,14 @@ chk("'care'," in AW.split('AUTO_RECORD_TYPES = (', 1)[-1].split(')', 1)[0],
 chk('{care_types}' in AW and 'def _care_type_hints' in AW
     and 'CARE_EVENT_TYPE_LABEL' in AW,
     '识别 prompt 的照护类型对照从标签真值源生成（不另抄一份）')
+
+# AI 的中文统计（by_type_label / early.by_item）以中文标签为字典键：
+# 两个类型一旦重名，两类计数会被静默并成一条（比如「抚触」既是 massage 又是 touch）。
+from blueprints.care_events import CARE_EVENT_TYPE_LABEL  # noqa: E402
+_dups = [k for k, n in Counter(CARE_EVENT_TYPE_LABEL.values()).items() if n > 1]
+chk(not _dups, '照护中文标签互不重复（重名会让 AI 的中文统计并条）', _dups)
+chk('CARE_EVENT_TYPE_LABEL.get(t, t)' in ai,
+    'AI 统计用标签真值源翻中文（另抄一份迟早走岔）')
 chk("care: {" in js and "label: '日常照护'" in js
     and "care-events`, {" in js,
     '前端 AIW_TYPES.care 存在且保存打到 care-events')
@@ -450,6 +482,22 @@ with app.app_context():
 sub_stats = (report.get('care') or {}).get('supplement_by_substance') or {}
 chk(report.get('success') and sub_stats.get('D3') == 1,
     'AI 补剂种类统计：D3 计 1 次', (report.get('success'), sub_stats))
+
+# 模型只会照着键名念。给英文键它答「bath 1 次」「track_card 1 次」，
+# 家长看到的是天书；给中文标签它才答得出「洗澡 1 次」「翻身练习」。
+label_stats = (report.get('care') or {}).get('by_type_label') or {}
+chk(label_stats.get('洗澡') == 1 and label_stats.get('营养补剂') == 1,
+    'AI 照护统计给中文标签（不是 bath/supplement 英文键）', label_stats)
+chk(not any(k in label_stats for k in ('bath', 'supplement', 'roll_over')),
+    'AI 照护统计里不残留英文键', sorted(label_stats))
+
+# 早教要能回答「做了几项」（去重）与「做了几次」（总次数），只给一个会误读
+early_stats = (report.get('care') or {}).get('early') or {}
+chk(early_stats.get('items') == 1 and early_stats.get('times') == 1
+    and early_stats.get('total_items') == 16,
+    'AI 早教统计：项数/次数/总项数分开给（本门禁只打进过 1 项翻身练习）', early_stats)
+chk((early_stats.get('by_item') or {}).get('翻身练习') == 1,
+    'AI 早教明细按中文项目名统计', early_stats.get('by_item'))
 
 print()
 print('=== ③ 动态负向 ===')
@@ -528,6 +576,30 @@ chk(broken_page != _care_page
     and "params.set('types', earlyKeys.join(','))" not in broken_page
     and 'earlySet.has(r.event_type)' in broken_page,
     '对照：确实退回前端过滤早教（两条静态判据都会转红）')
+
+# 退回假分页（无 offset、按钮只弹提示）——判据必须转红
+broken_paging = _care_page.replace("    if (offset) params.set('offset', String(offset));\n", '')
+chk(broken_paging != _care_page and "params.set('offset', String(offset))" not in broken_paging,
+    '对照：确实抹掉了 offset（分页判据会转红）')
+broken_btn = js.replace("loadCarePage(true);", "showToast.info('已显示最近 500 条');")
+chk(broken_btn != js and 'loadCarePage(true)' not in broken_btn
+    and "showToast.info('已显示最近 500 条" in broken_btn,
+    '对照：确实把按钮退回只弹提示（假按钮判据会转红）')
+
+# AI 中文标签 / 早教统计：抹掉实现后对应判据必须转红
+broken_label = ai.replace('"by_type_label": {', '"by_type_label_removed": {')
+chk(broken_label != ai and '"by_type_label": {' not in broken_label,
+    '对照：确实抹掉了 by_type_label（中文标签判据会转红）')
+broken_early = ai.replace('"early": {', '"early_removed": {')
+chk(broken_early != ai and '"early": {' not in broken_early,
+    '对照：确实抹掉了 early 统计（早教项数/次数判据会转红）')
+
+# 标签重名判据：造一个重名，判据必须就能抓出来
+_dup_probe = dict(CARE_EVENT_TYPE_LABEL)
+_dup_probe["bath"] = _dup_probe["touch"]          # 洗澡 与 抚触 同名
+_probe_dups = [k for k, n in Counter(_dup_probe.values()).items() if n > 1]
+chk(_dup_probe != CARE_EVENT_TYPE_LABEL and _probe_dups,
+    '对照：造一个重名标签后判据能抓到（非恒真）', _probe_dups)
 
 print()
 if fails:

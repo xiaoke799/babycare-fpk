@@ -6894,18 +6894,31 @@ function careRowHtml(r) {
     `;
 }
 
-function loadCarePage() {
+const CARE_PAGE_SIZE = 100;
+let careRows = [];          // 当前筛选下已加载的记录（分页合并，保序）
+let careLoaded = 0;         // 已加载条数 = 下一页的 offset
+
+/**
+ * 照护列表。append=true 是「加载更多」，翻下一页拼在后面。
+ *
+ * ⚠ 这里原先是写死 limit=500、按钮只弹一句「已显示最近 500 条」——一个看起来
+ * 能翻页、实际什么都不做的假按钮。照护记录攒几个月就超 500 条，更早的再也
+ * 调不出来。尿布页早就做过真分页（limit/offset/has_more），照护页跟上。
+ */
+function loadCarePage(append) {
     const container = document.getElementById('careList');
     if (!container || !App.currentBaby) return;
     const params = new URLSearchParams();
     // 「早教」是前端分组（16 项）。后端支持 types= 多类型筛选，必须交给后端筛：
-    // 先拉 500 条再前端过滤的话，家长记的洗澡/喝水一多，早教会被挤出窗口，
+    // 先拉一批再前端过滤的话，家长记的洗澡/喝水一多，早教会被挤出窗口，
     // tab 显示「暂无记录」但记录其实在库里；has_more / total 也会算错。
     const isEarlyTab = carePageType === 'early';
     const earlyKeys = CARE_EVENT_TYPES.filter(t => t.group).map(t => t.value);
     if (isEarlyTab) params.set('types', earlyKeys.join(','));
     else if (carePageType) params.set('type', carePageType);
-    params.set('limit', '500');
+    params.set('limit', String(CARE_PAGE_SIZE));
+    const offset = append ? careLoaded : 0;
+    if (offset) params.set('offset', String(offset));
     api(`/api/babies/${App.currentBaby}/care-events?${params.toString()}`).then(res => {
         if (!res.success) {
             // 读取失败要如实说，不能留着「暂无记录」让人以为没记过
@@ -6913,13 +6926,23 @@ function loadCarePage() {
             return;
         }
         const rows = res.data || [];
+        const merged = append ? careRows.concat(rows) : rows;
+        careRows = merged;
+        careLoaded = merged.length;
+        const total = res.total != null ? res.total : merged.length;
+
         careCache = {};
-        rows.forEach(r => { careCache[r.id] = r; });
-        container.innerHTML = rows.length
-            ? rows.map(careRowHtml).join('')
+        merged.forEach(r => { careCache[r.id] = r; });
+        container.innerHTML = merged.length
+            ? merged.map(careRowHtml).join('')
             : '<p class="empty-tip">暂无照护记录<br><small>点上面的按钮记一条</small></p>';
         const more = document.getElementById('careLoadMoreWrap');
-        if (more) more.style.display = res.has_more ? '' : 'none';
+        if (more) more.style.display = res.has_more ? 'flex' : 'none';
+        const moreBtn = document.getElementById('careLoadMoreBtn');
+        if (moreBtn) {
+            const left = Math.max(0, total - merged.length);
+            moreBtn.textContent = left ? `加载更多（还有 ${left} 条）` : '加载更多';
+        }
         renderCareTodayStats();
     });
 }
@@ -7143,7 +7166,7 @@ function initCarePage() {
         });
     });
     document.getElementById('careLoadMoreBtn')?.addEventListener('click', () => {
-        showToast.info('已显示最近 500 条，更早的记录可在时间线按日期查看');
+        loadCarePage(true);
     });
 }
 

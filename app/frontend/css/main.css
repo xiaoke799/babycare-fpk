@@ -10881,6 +10881,11 @@ body {
     .report-summary-cards {
         grid-template-columns: repeat(2, 1fr);
     }
+    /* 报表卡片都是 3 张（睡眠/喂养/排泄/照护/成长），两列排下来第 3 张独占
+       半行、右边空一格，看着像漏了一张。奇数张时让最后一张占满一行。 */
+    .report-summary-card:last-child:nth-child(odd) {
+        grid-column: span 2;
+    }
 }
 
 /* ==================== 趴睡训练 ==================== */

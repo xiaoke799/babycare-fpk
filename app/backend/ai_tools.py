@@ -42,12 +42,17 @@ from validators import (
     MILK_FEEDING_TYPES,
     VALID_DIAPER_TYPES,
     VALID_CARE_EVENT_TYPES,
+    VALID_EARLY_LEARN_TYPES,
     VALID_DOSE_UNITS,
     VALID_SUPPLEMENT_SUBSTANCES,
     DURATION_MAX,
     NOTE_MAX_LENGTH,
     NAME_MAX_LENGTH,
 )
+# 照护类型的中文标签真值源（与 CSV/时间线/前端同一份）。
+# 模型拿到 {"bath": 3, "track_card": 2} 只会照着念英文键，或者把 track_card
+# 当成"轨道卡"瞎猜；给中文标签它才答得出「追视卡做了 2 次」。
+from blueprints.care_events import CARE_EVENT_TYPE_LABEL
 
 logger = logging.getLogger(__name__)
 
@@ -448,7 +453,7 @@ def get_tool_definitions(baby_id: Optional[int] = None,
         },
         {
             "name": "analyze_baby_data",
-            "description": "综合分析宝宝最近一段时间的数据，生成包含生长、喂养、睡眠、日常照护（洗澡/喝水/抚触/早教打卡等，含补剂按种类统计）的周报或月报。",
+            "description": "综合分析宝宝最近一段时间的数据，生成包含生长、喂养、睡眠、日常照护（洗澡/喝水/抚触/早教打卡等，含补剂按种类统计、早教按项目与总次数统计）的周报或月报。",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -1493,9 +1498,26 @@ def _run_analyze_baby_data(args: Dict[str, Any], db: sqlite3.Connection, baby_id
     care_summary = {
         "count": len(care_list),
         "by_type": care_by_type,
+        # 中文标签版：模型照着答「洗澡 3 次」而不是「bath 3 次」。
+        # 不认识的老类型退回原键，不丢数据。
+        "by_type_label": {
+            CARE_EVENT_TYPE_LABEL.get(t, t): n for t, n in care_by_type.items()
+        },
         "water_ml": round(care_water_ml),
         "last_time_by_type": care_last,
         "supplement_by_substance": care_supplement_by_substance,
+        # 早教单独拎出来：家长问的是「做了几项 / 哪几项没做」，不是「照护 40 次」。
+        # items 是去重项数（16 项里碰过几项），times 是打卡总次数，
+        # 两个数回答的是不同问题，都给，别让模型自己去猜。
+        "early": {
+            "items": len({t for t in care_by_type if t in VALID_EARLY_LEARN_TYPES}),
+            "total_items": len(VALID_EARLY_LEARN_TYPES),
+            "times": sum(n for t, n in care_by_type.items() if t in VALID_EARLY_LEARN_TYPES),
+            "by_item": {
+                CARE_EVENT_TYPE_LABEL.get(t, t): n
+                for t, n in care_by_type.items() if t in VALID_EARLY_LEARN_TYPES
+            },
+        },
     }
 
     period_name = "周报" if days <= 7 else ("月报" if days <= 30 else f"{days}天报")
