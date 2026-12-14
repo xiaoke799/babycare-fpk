@@ -98,6 +98,7 @@ TIMELINE_FIXTURE = [
     _ev("leap", ts(D_TODAY, "18:00"), leap_number=5, end_date=D_TODAY, is_completed=1, note=""),
     _ev("allergy", ts(D_TODAY, "19:00"), food_name="鸡蛋", day_number=2, has_reaction=1,
         reaction_detail="轻微皮疹", status="failed", note=""),
+    _ev("care", ts(D_TODAY, "19:30"), event_type="bath", duration_minutes=15, note="水温38"),
     _ev("feeding", ts(D_YEST, "10:00"), subtype="bottle", amount=150, side="", note=""),
     _ev("sleep", ts(D_YEST, "13:00"), end_time=ts(D_YEST, "15:00"),
         duration_minutes=120, is_nap=1, sleep_quality="good", note=""),
@@ -118,6 +119,7 @@ ALL_TYPES = sorted({e["type"] for e in TIMELINE_FIXTURE})
 # 时间线类目的单字图标（与 app.js TIMELINE_TYPE_MAP 对齐）
 ICON_BY_TYPE = {
     "feeding": "喂", "sleep": "睡", "diaper": "布", "pumping": "吸", "teething": "牙",
+    "care": "护",
     "temperature": "温", "medication": "药", "vaccine": "苗", "checkup": "检", "diary": "记",
     "photo": "图", "growth": "长", "milestone": "★", "solidfood": "辅", "tummy": "趴",
     "fontanelle": "囟", "leap": "跃", "allergy": "敏",
@@ -503,7 +505,8 @@ window.__oldDay2 = %s;
         check("时间线渲染出了条目（不是空壳）",
               d("items").isdigit() and int(d("items")) > 0, {"items": d("items")})
         check("JS 无运行时报错", d("jsErrors") == "0", d("jsErrors"))
-        check("类型下拉有 19 个选项（全部 + 18 类）", d("typeOptions") == "19", d("typeOptions"))
+        check("类型下拉选项数 = 全部 + %d 类" % len(ALL_TYPES),
+              d("typeOptions") == str(len(ALL_TYPES) + 1), d("typeOptions"))
         check("默认近7天档条数正确（%d 条）" % n_week, d("items") == str(n_week), {"items": d("items")})
         check("近7天档按日期分成 %d 组" % n_groups_week,
               d("dateGroups") == str(n_groups_week), {"dateGroups": d("dateGroups")})

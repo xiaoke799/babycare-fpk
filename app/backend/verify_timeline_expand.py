@@ -137,6 +137,9 @@ conn.execute("""INSERT INTO solid_food_records
 conn.execute("""INSERT INTO tummy_time_records
     (baby_id, start_time, end_time, duration_minutes, milestone, note)
     VALUES (1, ?, ?, 10, '抬头稳', '验证趴睡')""", (D_MAIN + " 15:00:00", D_MAIN + " 15:10:00"))
+conn.execute("""INSERT INTO care_events
+    (baby_id, event_type, start_time, duration_minutes, note)
+    VALUES (1, 'bath', ?, 15, '验证照护')""", (D_MAIN + " 19:00:00",))
 conn.execute("""INSERT INTO teething_records (baby_id, tooth_name, erupt_date, position, side, note)
     VALUES (1, '下中切牙', ?, '下颌', 'left', '验证出牙')""", (D_MAIN,))
 conn.execute("""INSERT INTO fontanelle_records
@@ -195,7 +198,7 @@ data = j.get("data") or []
 
 expected_types = {s[0] for s in SOURCES}
 got_types = {e["type"] for e in data}
-check("18 类全部能查出来，无静默缺失", got_types == expected_types,
+check("%d 类全部能查出来，无静默缺失" % len(expected_types), got_types == expected_types,
       {"缺": sorted(expected_types - got_types), "多": sorted(got_types - expected_types)})
 
 # 每类都恰好 1 条（feeding 有 2 条，单独算）

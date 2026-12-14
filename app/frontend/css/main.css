@@ -584,6 +584,15 @@ body {
     margin-bottom: 16px;
     box-shadow: var(--shadow);
 }
+/* 照护页有 9 个类型 tab：不换行会把「抚触按摩」挤成两行溢出，这里允许折行并等距 */
+.care-tabs-wrap {
+    flex-wrap: wrap;
+    gap: 4px;
+}
+.care-tabs-wrap .tab-btn {
+    flex: 0 0 auto;
+    padding: 6px 12px;
+}
 
 .tab-btn {
     flex: 1;
@@ -2105,6 +2114,8 @@ body {
 .timeline-icon.vaccine { background: #E0F7FA; }
 .timeline-icon.allergy { background: #FBE9E7; }
 .timeline-icon.checkup { background: #ECEFF1; }
+/* 日常照护（洗澡/按摩/玩耍/游泳/喝水…）：淡蓝，和喂奶/睡眠等底色区分开 */
+.timeline-icon.care { background: #E1F5FE; }
 
 /* 自定义日期段 */
 .timeline-custom-range {
@@ -2668,12 +2679,6 @@ body {
     flex-wrap: wrap;
     gap: 6px;
     margin-bottom: 8px;
-}
-/* 日记「喂水/补剂/洗澡」快捷模板按钮行：复用 .btn-sm，只补排列与换行 */
-.diary-quick-templates {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 6px;
 }
 .dt-btn {
     min-width: 36px;
@@ -11256,6 +11261,14 @@ body {
     font-size: 12px;
     color: var(--text-secondary);
 }
+/* 统计条：喂养/吸奶/睡眠/照护四页都用 .record-stats-bar 装一排 .stat-chip，
+   此前没有这条样式 —— chip 是块级，每个占满一整行，四页的「今日 N 次」都堆成竖条。 */
+.record-stats-bar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-bottom: 12px;
+}
 
 .stat-chip strong {
     color: var(--primary-color);
@@ -13156,7 +13169,9 @@ input:checked + .toggle-slider:before {
    文字被压成 0 宽，「喂奶」变成「喂」在上「奶」在下。 */
 .home-quick-actions {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(64px, 1fr));
+    /* 6 个按钮（喂奶/睡眠/尿布/成长/照护/批量）：64px 时 375px 屏只放得下 5 个，
+       第 6 个单独掉到第二行；52px 起 6 个正好一行，窄屏也不会孤立一个。 */
+    grid-template-columns: repeat(auto-fit, minmax(52px, 1fr));
     gap: 8px;
     padding: 0;
 }

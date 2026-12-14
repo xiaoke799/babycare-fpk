@@ -1091,6 +1091,24 @@ def init_db():
             FOREIGN KEY (baby_id) REFERENCES babies(id) ON DELETE CASCADE
         );
 
+        -- 日常照护记录（洗澡/抚触按摩/玩耍/游泳/户外/喝水/营养补剂/其他）。
+        -- 为什么不塞进 feeding_records：那里 amount 一列同时存「奶 ml」和「辅食 g」，
+        -- 喝水/补剂混进去会把「今日奶量」算错（dashboard 用 SUM(amount)）。
+        -- 单独一张表，量纲和统计口径都各归各的。
+        CREATE TABLE IF NOT EXISTS care_events (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            baby_id INTEGER NOT NULL,
+            event_type TEXT NOT NULL,        -- bath/massage/play/swim/outdoor/water/supplement/other
+            start_time TEXT NOT NULL,
+            duration_minutes INTEGER DEFAULT 0,
+            amount REAL DEFAULT NULL,        -- 喝水量(ml) / 补剂剂量（单位见 unit）
+            unit TEXT DEFAULT '',            -- ml / 粒 / 滴 / 片 / IU / g / 包
+            note TEXT DEFAULT '',
+            author TEXT DEFAULT '',
+            created_at TEXT DEFAULT (datetime('now', 'localtime')),
+            FOREIGN KEY (baby_id) REFERENCES babies(id) ON DELETE CASCADE
+        );
+
         -- 纸尿裤价格记录表（旧版，v4 迁移已迁移至 product_prices）
         CREATE TABLE IF NOT EXISTS diaper_prices (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1471,6 +1489,7 @@ def init_indexes():
         conn.execute('CREATE INDEX IF NOT EXISTS idx_temperature_baby ON temperature_records (baby_id, measure_time)')
         conn.execute('CREATE INDEX IF NOT EXISTS idx_teeth_baby ON baby_teeth (baby_id, erupt_date)')
         conn.execute('CREATE INDEX IF NOT EXISTS idx_tummytime_baby ON baby_tummytime (baby_id, start_time)')
+        conn.execute('CREATE INDEX IF NOT EXISTS idx_care_events_baby_time ON care_events (baby_id, start_time)')
         conn.commit()
     finally:
         conn.close()

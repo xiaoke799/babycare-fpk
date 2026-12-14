@@ -2264,6 +2264,8 @@ const NAV_HUBS = [
                 { page: 'leap', label: '飞跃期', icon: 'icon-rocket' },
             ]},
             { title: '生活', items: [
+                // 洗澡/按摩/玩耍/游泳/户外/喝水/补剂/其他 —— 一张照护表按类型分
+                { page: 'care', label: '日常照护', icon: 'icon-care' },
                 { page: 'diary', label: '日记', icon: 'icon-book' },
                 { page: 'photos', label: '相册', icon: 'icon-image' },
                 { page: 'diaper-price', label: '比价记账', icon: 'icon-tag' },
@@ -2592,6 +2594,9 @@ function loadPageData(page) {
             break;
         case 'diaper-record':
             loadDiaperPage();
+            break;
+        case 'care':
+            loadCarePage();
             break;
         case 'sleep-analysis': {
             // canvas 在 display:none 时宽高是 0，画了也是空白，只在视图可见时才画。
@@ -3874,6 +3879,11 @@ function showRecordModal(type) {
         diaper: '换尿布记录',
         growth: '身高体重'
     };
+    // 照护：表单自己在 recordModal 里铺开（类型一多，单独一套更清楚）
+    if (type === 'care') {
+        showCareModal('bath');
+        return;
+    }
     document.getElementById('recordModalTitle').textContent = titles[type] || '添加记录';
 
     if (type === 'growth') {
@@ -5672,29 +5682,6 @@ function initDiaryModal() {
     document.getElementById('closeDiaryModal').addEventListener('click', () => hideModal('diaryModal'));
     document.getElementById('cancelDiaryForm').addEventListener('click', () => hideModal('diaryModal'));
 
-    // 日常照护快捷模板：只预填标题+内容骨架，不自动保存——
-    // 家长要补具体数字/情况后自己点保存，避免记错（喂水量、补剂剂量因人而异）。
-    document.querySelectorAll('[data-diary-tpl]').forEach(btn => {
-        btn.addEventListener('click', () => {
-            const now = new Date();
-            const hh = String(now.getHours()).padStart(2, '0');
-            const mm = String(now.getMinutes()).padStart(2, '0');
-            const tpl = {
-                water: { title: '喂水', body: `- 时间：${hh}:${mm}\n- 水量：__ ml\n- 备注：` },
-                supplement: { title: '营养补剂', body: `- 时间：${hh}:${mm}\n- 名称/剂量：__（如 维生素D / 1粒）\n- 备注：` },
-                bath: { title: '洗澡', body: `- 时间：${hh}:${mm}\n- 水温：__ ℃\n- 情况：` },
-            }[btn.dataset.diaryTpl];
-            if (!tpl) return;
-            const titleEl = document.getElementById('diaryTitle');
-            const bodyEl = document.getElementById('diaryContent');
-            const dateEl = document.getElementById('diaryDate');
-            if (titleEl) titleEl.value = tpl.title;
-            if (bodyEl) bodyEl.value = tpl.body;
-            if (dateEl && !dateEl.value) dateEl.value = getToday();
-            if (titleEl) titleEl.focus();
-        });
-    });
-
     // 日记页面顶部添加按钮事件
     const addDiaryBtn = document.getElementById('addDiaryBtn');
     if (addDiaryBtn) {
@@ -6635,6 +6622,266 @@ function deleteCurrentWiki() {
 const TIMELINE_LIMIT = 2000;
 
 // 类型 -> 显示信息（图标字符 + 配色 class + 标题生成）。
+// ==================== 日常照护（洗澡/按摩/玩耍/游泳/户外/喝水/补剂/其他） ====================
+// 与后端 care_events.CARE_EVENT_TYPE_LABEL、validators.VALID_CARE_EVENT_TYPES 对齐。
+const CARE_EVENT_TYPES = [
+    { value: 'bath', label: '洗澡', emoji: '🛁' },
+    { value: 'massage', label: '抚触按摩', emoji: '🤲' },
+    { value: 'play', label: '玩耍', emoji: '🧸' },
+    { value: 'swim', label: '游泳', emoji: '🏊' },
+    { value: 'outdoor', label: '户外活动', emoji: '🌳' },
+    { value: 'water', label: '喝水', emoji: '💧', dose: true },
+    { value: 'supplement', label: '营养补剂', emoji: '💊', dose: true },
+    { value: 'other', label: '其他事件', emoji: '📌' },
+];
+const CARE_EVENT_LABEL = {};
+CARE_EVENT_TYPES.forEach(t => { CARE_EVENT_LABEL[t.value] = t.label; });
+const CARE_DOSE_TYPES = new Set(CARE_EVENT_TYPES.filter(t => t.dose).map(t => t.value));
+const CARE_DOSE_UNITS = ['ml', '粒', '滴', '片', '包', 'g', 'IU'];
+
+let editingCareId = null;   // 正在编辑的记录 id；null = 新增
+let careCache = {};         // id -> 记录（编辑回填）
+let carePageType = '';      // 当前筛选类型（'' = 全部）
+
+function careToLocal(v) {
+    if (!v) {
+        const n = new Date();
+        return `${formatDate(n)}T${String(n.getHours()).padStart(2, '0')}:${String(n.getMinutes()).padStart(2, '0')}`;
+    }
+    return String(v).trim().replace(' ', 'T').slice(0, 16);
+}
+
+function careFormHtml(rec, presetType) {
+    const r = rec || {};
+    const type = r.event_type || presetType || 'bath';
+    const typeOptions = CARE_EVENT_TYPES
+        .map(t => `<option value="${t.value}"${t.value === type ? ' selected' : ''}>${t.emoji} ${t.label}</option>`)
+        .join('');
+    const unitDefault = r.unit || (type === 'supplement' ? '粒' : 'ml');
+    const unitOptions = CARE_DOSE_UNITS
+        .map(u => `<option value="${u}"${u === unitDefault ? ' selected' : ''}>${u}</option>`)
+        .join('');
+    const amountVal = (r.amount === null || r.amount === undefined) ? '' : r.amount;
+    return `
+        <form id="careForm">
+            <div class="form-group">
+                <label>照护类型</label>
+                <select id="careType">${typeOptions}</select>
+            </div>
+            <div class="form-group">
+                <label>时间</label>
+                <input type="datetime-local" id="careStart" value="${careToLocal(r.start_time)}" required>
+            </div>
+            <div class="form-row">
+                <div class="form-group" id="careDurationGroup">
+                    <label>时长（分钟）</label>
+                    <input type="number" id="careDuration" min="0" max="1440" step="1" value="${r.duration_minutes || ''}">
+                </div>
+                <div class="form-group" id="careAmountGroup">
+                    <label>剂量</label>
+                    <input type="number" id="careAmount" min="0" step="0.1" value="${amountVal}" placeholder="可选">
+                </div>
+                <div class="form-group" id="careUnitGroup">
+                    <label>单位</label>
+                    <select id="careUnit">${unitOptions}</select>
+                </div>
+            </div>
+            <div class="form-group">
+                <label>备注</label>
+                <input type="text" id="careNote" value="${escapeHtml(r.note || '')}" placeholder="水温、宝宝反应…">
+            </div>
+            <div class="form-actions">
+                <button type="button" class="btn btn-cancel" id="cancelCareForm">取消</button>
+                <button type="submit" class="btn btn-primary">保存</button>
+            </div>
+        </form>
+    `;
+}
+
+/** 按时长型/剂量型切换字段：洗澡按摩看时长，喝水补剂看剂量+单位 */
+function applyCareTypeVisibility(type) {
+    const isDose = CARE_DOSE_TYPES.has(type);
+    const dur = document.getElementById('careDurationGroup');
+    const amt = document.getElementById('careAmountGroup');
+    const unit = document.getElementById('careUnitGroup');
+    if (dur) dur.style.display = isDose ? 'none' : 'block';
+    if (amt) amt.style.display = isDose ? 'block' : 'none';
+    if (unit) unit.style.display = isDose ? 'block' : 'none';
+    const unitSel = document.getElementById('careUnit');
+    if (unitSel && type === 'water') unitSel.value = 'ml';   // 喝水只有毫升
+}
+
+/** 打开照护表单：rec 有值就是编辑，presetType 用于页面上的快捷按钮 */
+function showCareModal(presetType, rec) {
+    editingCareId = rec && rec.id ? rec.id : null;
+    document.getElementById('recordModalTitle').textContent = editingCareId ? '编辑照护记录' : '记一次照护';
+    document.getElementById('recordModalBody').innerHTML = careFormHtml(rec || null, presetType);
+    const typeSel = document.getElementById('careType');
+    applyCareTypeVisibility(typeSel ? typeSel.value : (presetType || 'bath'));
+    typeSel?.addEventListener('change', function () { applyCareTypeVisibility(this.value); });
+    document.getElementById('cancelCareForm')?.addEventListener('click', () => hideModal('recordModal'));
+    document.getElementById('careForm')?.addEventListener('submit', function (e) {
+        e.preventDefault();
+        submitCareForm();
+    });
+    showModal('recordModal');
+}
+
+function collectCareForm() {
+    const type = document.getElementById('careType')?.value || '';
+    const start = document.getElementById('careStart')?.value || '';
+    if (!start) {
+        showToast.error('请填写时间');
+        return null;
+    }
+    const body = {
+        event_type: type,
+        start_time: start.replace('T', ' ') + ':00',
+    };
+    if (CARE_DOSE_TYPES.has(type)) {
+        const raw = document.getElementById('careAmount')?.value;
+        if (raw !== '' && raw !== undefined && raw !== null) {
+            body.amount = parseFloat(raw);
+            body.unit = document.getElementById('careUnit')?.value || '';
+        }
+    } else {
+        const raw = document.getElementById('careDuration')?.value;
+        if (raw !== '' && raw !== undefined && raw !== null) {
+            body.duration_minutes = parseInt(raw, 10) || 0;
+        }
+    }
+    body.note = document.getElementById('careNote')?.value || '';
+    return body;
+}
+
+async function submitCareForm() {
+    const body = collectCareForm();
+    if (!body) return;
+    const babyId = App.currentBaby;
+    if (!babyId) { showToast.warning('请先添加宝宝'); return; }
+    // 防重复提交：网络慢时连点「保存」会写两条同样的照护记录
+    if (globalThis.__careSubmitting) return;
+    globalThis.__careSubmitting = true;
+    try {
+        const url = editingCareId
+            ? `${App.apiBase}/api/babies/${babyId}/care-events/${editingCareId}`
+            : `${App.apiBase}/api/babies/${babyId}/care-events`;
+        const res = await api(url, { method: editingCareId ? 'PUT' : 'POST', body: JSON.stringify(body) });
+        if (!res.success) { showToast.error(res.message || '保存失败'); return; }
+        hideModal('recordModal');
+        showToast.success(editingCareId ? '已更新' : '已记录');
+        loadCarePage();
+        loadDashboard();
+        if (App.currentPage === 'timeline') loadTimeline();
+    } catch (err) {
+        console.error('保存照护记录失败:', err);
+        showToast.error('保存失败，请重试');   // 失败必须让人看见，不能静默关弹窗
+    } finally {
+        globalThis.__careSubmitting = false;
+    }
+}
+
+function careRowHtml(r) {
+    const label = CARE_EVENT_LABEL[r.event_type] || r.event_type || '照护';
+    const emoji = (CARE_EVENT_TYPES.find(t => t.value === r.event_type) || {}).emoji || '•';
+    const parts = [];
+    if (r.duration_minutes) parts.push(`${r.duration_minutes}分钟`);
+    if (r.amount !== null && r.amount !== undefined) parts.push(`${r.amount}${r.unit || ''}`);
+    if (r.note) parts.push(r.note);
+    return `
+        <div class="care-item">
+            <button class="care-delete" onclick="deleteCareEvent(${r.id})">✕</button>
+            <button class="care-edit" onclick="editCareEvent(${r.id})">✎</button>
+            <div class="care-item-header">
+                <span class="care-type">${emoji} ${label}</span>
+                <span class="care-time">${escapeHtml(formatRecordTime(r.start_time))}</span>
+            </div>
+            <div class="care-detail">${parts.length ? escapeHtml(parts.join(' · ')) : ''}</div>
+        </div>
+    `;
+}
+
+function loadCarePage() {
+    const container = document.getElementById('careList');
+    if (!container || !App.currentBaby) return;
+    const params = new URLSearchParams();
+    if (carePageType) params.set('type', carePageType);
+    params.set('limit', '500');
+    api(`/api/babies/${App.currentBaby}/care-events?${params.toString()}`).then(res => {
+        if (!res.success) {
+            // 读取失败要如实说，不能留着「暂无记录」让人以为没记过
+            container.innerHTML = `<p class="empty-tip">照护记录读取失败：${escapeHtml(res.message || '请刷新重试')}</p>`;
+            return;
+        }
+        const rows = res.data || [];
+        careCache = {};
+        rows.forEach(r => { careCache[r.id] = r; });
+        container.innerHTML = rows.length
+            ? rows.map(careRowHtml).join('')
+            : '<p class="empty-tip">暂无照护记录<br><small>点上面的按钮记一条</small></p>';
+        const more = document.getElementById('careLoadMoreWrap');
+        if (more) more.style.display = res.has_more ? '' : 'none';
+        renderCareTodayStats();
+    });
+}
+
+/** 今日统计：单独拉今天的数据算，别拿列表（可能是全部/别的类型）凑 */
+function renderCareTodayStats() {
+    if (!App.currentBaby) return;
+    const today = getToday();
+    const params = new URLSearchParams({ start: today, end: today, limit: '500' });
+    api(`/api/babies/${App.currentBaby}/care-events?${params.toString()}`).then(res => {
+        const set = (id, v) => { const el = document.getElementById(id); if (el) el.textContent = v; };
+        if (!res.success) {
+            // 失败留「--」而不是 0：0 会让人以为今天真的没洗没喝
+            set('careTodayCount', '--'); set('careTodayBath', '--'); set('careTodayWater', '--');
+            return;
+        }
+        const rows = res.data || [];
+        const bath = rows.filter(r => r.event_type === 'bath').length;
+        const water = rows.filter(r => r.event_type === 'water')
+            .reduce((s, r) => s + (parseFloat(r.amount) || 0), 0);
+        set('careTodayCount', rows.length);
+        set('careTodayBath', bath);
+        set('careTodayWater', Math.round(water));
+    });
+}
+
+function editCareEvent(id) {
+    const rec = careCache[id];
+    if (!rec) { showToast.error('记录已不在列表中，请刷新'); return; }
+    showCareModal(rec.event_type, rec);
+}
+
+function deleteCareEvent(id) {
+    const rec = careCache[id] || {};
+    const label = CARE_EVENT_LABEL[rec.event_type] || '照护记录';
+    if (!confirm(`删除这条「${label}」记录？`)) return;
+    api(`/api/care-events/${id}`, { method: 'DELETE' }).then(res => {
+        if (!res.success) { showToast.error(res.message || '删除失败'); return; }
+        showToast.success('已删除');
+        loadCarePage();
+    });
+}
+
+function initCarePage() {
+    document.getElementById('addCareBtnPage')?.addEventListener('click', () => showCareModal('bath'));
+    document.querySelectorAll('#careQuickActions [data-care]').forEach(btn => {
+        btn.addEventListener('click', () => showCareModal(btn.dataset.care));
+    });
+    document.querySelectorAll('#careTypeTabs [data-care-tab]').forEach(btn => {
+        btn.addEventListener('click', () => {
+            document.querySelectorAll('#careTypeTabs [data-care-tab]').forEach(b => b.classList.remove('active'));
+            btn.classList.add('active');
+            carePageType = btn.dataset.careTab || '';
+            loadCarePage();
+        });
+    });
+    document.getElementById('careLoadMoreBtn')?.addEventListener('click', () => {
+        showToast.info('已显示最近 500 条，更早的记录可在时间线按日期查看');
+    });
+}
+
 // ⚠️ 这里的键必须与后端 analytics._TIMELINE_SOURCES 的类型标识一一对应：
 //    少一项不会报错，只会让那个类型退化成兜底的「记录」。
 //    verify_timeline_expand.py 会核对「后端每一类在这里都有分支」。
@@ -6656,6 +6903,7 @@ const TIMELINE_TYPE_MAP = {
     pumping: { icon: '吸', class: 'pumping', title: () => '吸奶' },
     solidfood: { icon: '辅', class: 'solidfood', title: (e) => `初尝${e.food_name || '辅食'}` },
     tummy: { icon: '趴', class: 'tummy', title: () => '趴睡训练' },
+    care: { icon: '护', class: 'care', title: (e) => CARE_EVENT_LABEL[e.event_type] || '日常照护' },
     // 带牙位编码：中文牙名不唯一（「中切牙」有 4 颗），只有名字看不出是哪一颗
     teething: { icon: '牙', class: 'teething',
                 title: (e) => `出牙：${e.tooth_name || '乳牙'}${e.tooth_code ? ' (' + e.tooth_code + ')' : ''}` },
@@ -6893,6 +7141,17 @@ function getTimelineDetail(event) {
             const parts = [];
             if (event.duration_minutes) parts.push(`${event.duration_minutes}分钟`);
             if (event.milestone) parts.push(event.milestone);
+            if (event.note) parts.push(event.note);
+            return parts.filter(Boolean).join(' ');
+        }
+        case 'care': {
+            // 照护事件：时长型（洗澡/按摩/玩耍/游泳/户外）看 duration，
+            // 剂量型（喝水/补剂）看 amount+unit —— 两类字段不混着显示
+            const parts = [];
+            if (event.duration_minutes) parts.push(`${event.duration_minutes}分钟`);
+            if (event.amount != null && event.amount !== '') {
+                parts.push(`${event.amount}${event.unit || ''}`);
+            }
             if (event.note) parts.push(event.note);
             return parts.filter(Boolean).join(' ');
         }
@@ -13891,6 +14150,7 @@ function mainInit() {
     safeCall(initBottomTabs, 'initBottomTabs');
     safeCall(initQuickActions, 'initQuickActions');
     safeCall(initRecordPages, 'initRecordPages');
+    safeCall(initCarePage, 'initCarePage');
     safeCall(initGrowthModal, 'initGrowthModal');
     safeCall(initDiaryModal, 'initDiaryModal');
     safeCall(initKnowledgeCategories, 'initKnowledgeCategories');

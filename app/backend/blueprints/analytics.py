@@ -756,6 +756,10 @@ _TIMELINE_SOURCES = [
       ("reaction", "reaction"), ("note", "note")], ""),
     ("tummy", "tummy_time_records", "start_time",
      [("duration_minutes", "duration_minutes"), ("milestone", "milestone"), ("note", "note")], ""),
+    # 日常照护（洗澡/按摩/玩耍/游泳/户外/喝水/补剂/其他）：一张表按 event_type 区分
+    ("care", "care_events", "start_time",
+     [("event_type", "event_type"), ("duration_minutes", "duration_minutes"),
+      ("amount", "amount"), ("unit", "unit"), ("note", "note")], ""),
     ("teething", "teething_records", "erupt_date",
      [("tooth_code", "tooth_code"),
       ("tooth_name", "tooth_name"), ("position", "position"), ("side", "side"), ("note", "note")], ""),

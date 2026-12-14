@@ -82,17 +82,11 @@ chk("{ value: 'bottle_breast', label: '瓶喂母乳' }" in js, '喂养类型下�
 map_count = js.count('bottle_breast:')
 chk(map_count >= 3, '前端标签 map 3 处全含 bottle_breast', f'实际 {map_count} 处')
 chk('value="bottle_breast"' in js, '快捷记录/批量下拉含 bottle_breast')
-# 日记快捷模板
-for tpl in ('water', 'supplement', 'bath'):
-    chk(f'data-diary-tpl="{tpl}"' in idx, f'日记快捷模板 {tpl} 有按钮')
-    chk(f'{tpl}: {{' in js or f'{tpl}:' in js, f'日记快捷模板 {tpl} 有处理逻辑')
-chk('喂水' in js and '营养补剂' in js and '洗澡' in js, '日记模板文案含三个场景')
-# 模板按钮的容器样式必须存在（只加 HTML 不加 CSS → 三个按钮挤成一坨）
-css = open(os.path.join(ROOT, 'app', 'frontend', 'css', 'main.css'), encoding='utf-8').read()
-chk('class="diary-quick-templates"' in idx, '模板按钮挂在 diary-quick-templates 容器里')
-chk('.diary-quick-templates {' in css, 'diary-quick-templates 有样式（flex + gap）')
-chk('diary-quick-templates' in css and 'gap:' in css.split('.diary-quick-templates {')[1][:120],
-    '模板行有间距（gap），不会挤在一起')
+# 喂水/补剂/洗澡已升级成正式「日常照护」记录（care_events 表 + page-care），
+# 日记里那套临时快捷模板必须删掉 —— 同一件事两条录入路径，数据会分家。
+chk('data-diary-tpl' not in idx and 'data-diary-tpl' not in js,
+    '日记不再有照护快捷模板（统一走「日常照护」页，避免两条录入路径）')
+chk('id="page-care"' in idx, '照护页 page-care 存在（模板的替代入口）')
 # 不污染奶量的设计意图必须有注释说明
 chk('SUM(amount)' in open(os.path.join(HERE, 'blueprints', 'analytics.py'), encoding='utf-8').read(),
     '确认 dashboard 用 SUM(amount)（所以喂水没进 feeding）')

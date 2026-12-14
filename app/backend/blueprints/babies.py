@@ -16,6 +16,8 @@ from utils import get_db, get_baby_age, get_baby_age_months, row_to_dict, rows_t
 from user_context import require_admin, require_not_integration
 from constants import BABY_SCOPED_TABLES
 from validators import validate_date
+# 照护类型中文标签（CSV 导出用）：真值源在 care_events，别在这里抄第二份
+from blueprints.care_events import CARE_EVENT_TYPE_LABEL
 import safety_code
 
 bp = Blueprint("babies", __name__, url_prefix="/api/babies")
@@ -347,12 +349,21 @@ TABLE_EXPORTS = {
         'vaccine_type': {'free': '一类(免费)', 'paid': '二类(自费)'},
         'status': {'pending': '待接种', 'completed': '已完成', 'delayed': '延期', 'skipped': '跳过'},
     }),
+    'care': ('日常照护', [
+        ('start_time', '时间'), ('event_type', '照护类型'),
+        ('duration_minutes', '时长(分钟)'), ('amount', '剂量'), ('unit', '单位'),
+        ('note', '备注'), ('author', '记录人'),
+    ], 'start_time', {
+        # 标签真值源在 care_events.CARE_EVENT_TYPE_LABEL（蓝图里已导入），这里不另抄
+        'event_type': CARE_EVENT_TYPE_LABEL,
+    }),
 }
 # key -> 真实表名（只允许这里出现，杜绝拼任意表）
 _TABLE_KEY_TO_NAME = {
     'growth': 'growth_records', 'feeding': 'feeding_records', 'sleep': 'sleep_records',
     'diaper': 'diaper_records', 'temperature': 'temperature_records',
     'medication': 'medication_records', 'vaccine': 'vaccine_details',
+    'care': 'care_events',
 }
 
 

@@ -20,6 +20,7 @@ from blueprints.growth import bp as growth_bp
 from blueprints.feeding import bp as feeding_bp
 from blueprints.sleep import bp as sleep_bp
 from blueprints.diaper import bp as diaper_bp
+from blueprints.care_events import bp as care_events_bp
 from blueprints.shopping import bp as shopping_bp
 from blueprints.development import bp as development_bp
 from blueprints.vaccines import bp as vaccines_bp
@@ -47,6 +48,7 @@ ALL_BLUEPRINTS = [
     feeding_bp,
     sleep_bp,
     diaper_bp,
+    care_events_bp,
     shopping_bp,
     development_bp,
     vaccines_bp,

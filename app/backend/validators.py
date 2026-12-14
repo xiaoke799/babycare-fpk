@@ -50,6 +50,14 @@ VALID_SLEEP_QUALITY = {"good", "normal", "poor"}
 # babies API 允许 other（未指定/不愿透露），枚举与写入接口保持一致
 VALID_BABY_GENDERS = {"boy", "girl", "other"}
 VALID_FEEDING_SIDES = {"left", "right", "both"}
+# 日常照护事件（care_events.event_type）。洗澡/按摩/玩耍/游泳/户外是「时长型」，
+# 喝水/补剂是「剂量型」（amount + unit），other 兜底 —— 前端表单按类型切换字段。
+VALID_CARE_EVENT_TYPES = {
+    "bath", "massage", "play", "swim", "outdoor", "water", "supplement", "other",
+}
+# 剂量单位白名单：补剂剂量单位五花八门（1 粒维D / 0.5ml 铁剂 / 400IU），
+# 不收到白名单里会出现「粒」「粒装」「1粒」各写一遍，统计没法汇总。
+VALID_DOSE_UNITS = {"ml", "粒", "滴", "片", "包", "g", "IU"}
 
 # 秒级时长（左右侧哺乳计时器用）：上限 24 小时
 SECONDS_MAX = 86400

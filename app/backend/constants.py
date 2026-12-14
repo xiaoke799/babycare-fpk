@@ -156,6 +156,8 @@ EXPORT_TABLES = [
     'pumping_records', 'tummy_time_records', 'baby_tummytime',
     'temperature_records', 'medication_records', 'solid_food_records',
     'teething_records', 'baby_teeth', 'diary_entries', 'feeding_summary',
+    # 日常照护：洗澡/按摩/玩耍/游泳/户外/喝水/营养补剂/其他
+    'care_events',
     # --- 健康档案 ---
     'health_records', 'health_indicators', 'health_reminders',
     'checkup_records', 'vaccines', 'vaccine_details',
@@ -191,6 +193,7 @@ BABY_SCOPED_TABLES = {
     'pumping_records', 'tummy_time_records', 'baby_tummytime',
     'temperature_records', 'medication_records', 'solid_food_records',
     'teething_records', 'baby_teeth', 'diary_entries', 'feeding_summary',
+    'care_events',
     'health_records', 'health_indicators', 'health_reminders',
     'checkup_records', 'vaccines', 'vaccine_details',
     'allergy_tests', 'allergy_history', 'screenings',
