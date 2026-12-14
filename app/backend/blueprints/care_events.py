@@ -156,19 +156,40 @@ def add_care_event(baby_id):
 
 @bp.route("/api/babies/<int:baby_id>/care-events", methods=["GET"])
 def list_care_events(baby_id):
-    """照护记录列表（可按类型 / 日期范围筛，默认最近 500 条）"""
+    """照护记录列表（可按类型 / 类型组 / 日期范围筛，默认最近 500 条）
+
+    `types` 是逗号分隔的多类型筛选，为「早教 16 项」这种前端分组准备的。
+    为什么不能让前端拉 500 条再自己筛：家长记的洗澡/喝水多起来以后，
+    500 条窗口里可能一条早教都没有，早教 tab 会显示「暂无记录」——而记录
+    明明在库里。分页（has_more / total）也会跟着算错。
+    """
     db = get_db()
     event_type = (request.args.get("type") or "").strip()
+    types_raw = (request.args.get("types") or "").strip()
     start = (request.args.get("start") or "").strip()
     end = (request.args.get("end") or "").strip()
 
     where = ["baby_id = ?"]
     params = [baby_id]
+    # type 与 types 同时传的话会 AND 成「既是 A 又在 B 列表里」，通常直接空列表。
+    # 与其静默返回空（看着像「没记过」），不如说清楚调用写错了。
+    if event_type and types_raw:
+        return jsonify({"success": False, "message": "type 与 types 不能同时使用"}), 400
     if event_type:
         if event_type not in VALID_CARE_EVENT_TYPES:
             return jsonify({"success": False, "message": "照护类型无效"}), 400
         where.append("event_type = ?")
         params.append(event_type)
+    if types_raw:
+        types = [t.strip() for t in types_raw.split(",") if t.strip()]
+        if not types:
+            return jsonify({"success": False, "message": "照护类型无效"}), 400
+        # 逐个校验：拼错一个就 400，别静默少筛一类（少筛会让列表多出别的类型）
+        bad = [t for t in types if t not in VALID_CARE_EVENT_TYPES]
+        if bad:
+            return jsonify({"success": False, "message": "照护类型无效：%s" % ",".join(bad)}), 400
+        where.append("event_type IN (%s)" % ",".join("?" * len(types)))
+        params.extend(types)
     if start:
         # 统一 date() 比较：库里可能混着 'YYYY-MM-DD' 与带时分秒两种写法
         where.append("date(start_time) >= date(?)")

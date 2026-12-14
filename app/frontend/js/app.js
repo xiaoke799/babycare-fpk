@@ -6898,9 +6898,13 @@ function loadCarePage() {
     const container = document.getElementById('careList');
     if (!container || !App.currentBaby) return;
     const params = new URLSearchParams();
-    // 「早教」是前端分组（16 项），后端只认单一 event_type，不能把 early 传过去
+    // 「早教」是前端分组（16 项）。后端支持 types= 多类型筛选，必须交给后端筛：
+    // 先拉 500 条再前端过滤的话，家长记的洗澡/喝水一多，早教会被挤出窗口，
+    // tab 显示「暂无记录」但记录其实在库里；has_more / total 也会算错。
     const isEarlyTab = carePageType === 'early';
-    if (carePageType && !isEarlyTab) params.set('type', carePageType);
+    const earlyKeys = CARE_EVENT_TYPES.filter(t => t.group).map(t => t.value);
+    if (isEarlyTab) params.set('types', earlyKeys.join(','));
+    else if (carePageType) params.set('type', carePageType);
     params.set('limit', '500');
     api(`/api/babies/${App.currentBaby}/care-events?${params.toString()}`).then(res => {
         if (!res.success) {
@@ -6908,11 +6912,7 @@ function loadCarePage() {
             container.innerHTML = `<p class="empty-tip">照护记录读取失败：${escapeHtml(res.message || '请刷新重试')}</p>`;
             return;
         }
-        let rows = res.data || [];
-        if (isEarlyTab) {
-            const earlySet = new Set(CARE_EVENT_TYPES.filter(t => t.group).map(t => t.value));
-            rows = rows.filter(r => earlySet.has(r.event_type));
-        }
+        const rows = res.data || [];
         careCache = {};
         rows.forEach(r => { careCache[r.id] = r; });
         container.innerHTML = rows.length
@@ -7039,13 +7039,13 @@ function updateEarlySelection() {
 function markEarlyCheckedToday() {
     if (!App.currentBaby) return;
     const today = getToday();
+    // 同样用 types= 让后端只回早教那几类，别拉今天全部照护再前端挑
+    const earlyKeys = CARE_EVENT_TYPES.filter(t => t.group).map(t => t.value);
     const params = new URLSearchParams({ start: today, end: today, limit: '500' });
+    params.set('types', earlyKeys.join(','));
     api(`/api/babies/${App.currentBaby}/care-events?${params.toString()}`).then(res => {
         if (!res.success) return;   // 拉不到就保持未勾选，不臆断「今天都没做」
-        const earlySet = new Set(CARE_EVENT_TYPES.filter(t => t.group).map(t => t.value));
-        const done = new Set((res.data || [])
-            .filter(r => earlySet.has(r.event_type))
-            .map(r => r.event_type));
+        const done = new Set((res.data || []).map(r => r.event_type));
         document.querySelectorAll('.early-checkin-btn').forEach(btn => {
             if (done.has(btn.dataset.early)) markEarlyBtnChecked(btn);
         });
@@ -7083,7 +7083,6 @@ async function submitEarlyBatch() {
     // '09:30:00:00'，后端 validate_datetime 直接 400）。
     const start = (pickedTime || careToLocal(null)).replace('T', ' ').slice(0, 16) + ':00';
     const submitBtn = document.getElementById('earlySubmitBtn');
-    const originalText = submitBtn ? submitBtn.textContent : '打卡';
     globalThis.__earlyCheckinBusy = true;
     if (submitBtn) { submitBtn.disabled = true; submitBtn.textContent = '提交中…'; }
 
@@ -7120,11 +7119,9 @@ async function submitEarlyBatch() {
         if (failCount === 0) hideModal('recordModal');
     } finally {
         globalThis.__earlyCheckinBusy = false;
-        if (submitBtn) {
-            // 若是全成功已关窗，这里恢复文本也无妨（元素已不在视口）
-            submitBtn.textContent = originalText;
-            submitBtn.disabled = document.querySelectorAll('.early-checkin-btn.selected').length === 0;
-        }
+        // 必须按当前选中数重算：成功项已退出选中态，把点击时的「打卡 3 项」
+        // 写回去会和剩下实际选中的项数对不上。
+        updateEarlySelection();
     }
 }
 
@@ -19921,7 +19918,9 @@ function loadCareReport(startStr, endStr) {
         const earlySet = new Set(earlyItems.map(t => t.value));
         const earlyRecords = records.filter(r => earlySet.has(r.event_type));
         const supplementRecords = records.filter(r => r.event_type === 'supplement');
-        const dailyRecords = records.filter(r => !earlySet.has(r.event_type) && r.event_type !== 'supplement');
+        // ⚠ 日常照护包含补剂：图里绿色柱子是「非早教」全部，明细里也要一致，
+        // 否则绿色柱子的高度对不上「日常照护 N 次」这个数（补剂被漏算）。
+        const dailyRecords = records.filter(r => !earlySet.has(r.event_type));
 
         // ---- 早教：覆盖 / 频次 / 最常做 / 分组覆盖 ----
         const earlyDone = new Set(earlyRecords.map(r => r.event_type));
@@ -20392,6 +20391,10 @@ function drawCareTrendChart(records, earlySet) {
     if (dates.length === 0) return;
 
     const maxVal = Math.max(...dates.map(d => (earlyByDay[d] || 0) + (dailyByDay[d] || 0)), 1);
+    // 刻度取整档（0/1/2…），不按 maxVal/4 直接算：后者会印出「0 2 3 5 6」这种
+    // 看着像坏了的刻度。柱子按 axisMax 缩放，顶格刻度不小于实际最大值，刻度仍诚实。
+    const step = Math.max(1, Math.ceil(maxVal / 4));
+    const axisMax = step * 4;
 
     // 坐标轴
     ctx.strokeStyle = '#E0E0E0';
@@ -20407,9 +20410,8 @@ function drawCareTrendChart(records, earlySet) {
     ctx.font = '11px sans-serif';
     ctx.textAlign = 'right';
     for (let i = 0; i <= 4; i++) {
-        const val = Math.ceil(maxVal * (i / 4));
         const y = height - padding.bottom - chartH * (i / 4);
-        ctx.fillText(String(val), padding.left - 5, y + 4);
+        ctx.fillText(String(step * i), padding.left - 5, y + 4);
     }
 
     // 堆叠柱：日常照护在下，早教在上
@@ -20418,8 +20420,8 @@ function drawCareTrendChart(records, earlySet) {
     dates.forEach((date, i) => {
         const x = padding.left + slot * i + (slot - barWidth) / 2;
         const baseY = height - padding.bottom;
-        const dailyH = chartH * ((dailyByDay[date] || 0) / maxVal);
-        const earlyH = chartH * ((earlyByDay[date] || 0) / maxVal);
+        const dailyH = chartH * ((dailyByDay[date] || 0) / axisMax);
+        const earlyH = chartH * ((earlyByDay[date] || 0) / axisMax);
         if (dailyH > 0) {
             ctx.fillStyle = '#66BB6A';
             ctx.fillRect(x, baseY - dailyH, barWidth, dailyH);

@@ -138,6 +138,15 @@ chk('id="earlyLearnBtn"' in idx, '早教打卡入口存在（16 项早教不挤�
 early_block = care_block
 fe_early = {k for k in fe_pairs if k not in daily_types}
 chk(len(fe_early) == 16, '前端早教打卡类型为 16 项', fe_early)
+# group 是前端区分「早教 vs 日常」的唯一标记：漏写一个 group，那一项就会从早教
+# 打卡弹窗和「早教」tab 里静默消失（记录本身还在，只是打不了卡、筛不出来）。
+# 后端有 VALID_EARLY_LEARN_TYPES 真值源，两边必须相等。
+from validators import VALID_EARLY_LEARN_TYPES  # noqa: E402
+fe_grouped = {k for k in re.findall(r"\{ value: '(\w+)'[^}]*group: '", early_block)}
+chk(fe_grouped == set(VALID_EARLY_LEARN_TYPES),
+    '前端带 group 的项 == 后端 VALID_EARLY_LEARN_TYPES（漏标 group 会在早教里消失）',
+    {'前端多': sorted(fe_grouped - set(VALID_EARLY_LEARN_TYPES)),
+     '后端多': sorted(set(VALID_EARLY_LEARN_TYPES) - fe_grouped)})
 chk('function showEarlyLearnModal' in js and "t.group" in js and ".early-checkin-btn" in js,
     '早教打卡弹窗按 group 渲染并绑定按钮（动态控件在插入函数内绑定）')
 chk('data-care-tab="early"' in idx, '照护页有「早教」筛选 tab')
@@ -242,6 +251,14 @@ mutated = consts.replace("    'care_events',\n", '', 1)
 chk(mutated.count("'care_events'") < consts.count("'care_events'"), '对照：确实抹掉了一处')
 chk(mutated.count("'care_events'") < 2, '抹掉后清单不足两处 → 前台判据会转红（非恒真）',
     mutated.count("'care_events'"))
+
+# 早教 group 判据的对照：抹掉一项的 group，集合必须真的变小（判据会转红）
+broken_early = early_block.replace("{ value: 'roll_over', label: '翻身练习', emoji: '🔄', group: '大动作' }",
+                                   "{ value: 'roll_over', label: '翻身练习', emoji: '🔄' }")
+chk(broken_early != early_block, '对照：确实抹掉了一项早教的 group')
+broken_grouped = {k for k in re.findall(r"\{ value: '(\w+)'[^}]*group: '", broken_early)}
+chk(broken_grouped != fe_grouped and 'roll_over' not in broken_grouped,
+    '抹掉 group 后集合判据转红（非恒真）', sorted(fe_grouped - broken_grouped))
 
 print()
 if fails:

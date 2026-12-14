@@ -209,6 +209,16 @@ chk('new Set([...Object.keys(earlyByDay), ...Object.keys(dailyByDay)])' in _draw
 chk(bool(_re.search(r'\.report-tabs \{[^}]*overflow-x:\s*auto', read('app/frontend/css/main.css'))),
     '报表 5 个 tab 在窄屏可横向滚动（否则最后一个 tab 被挤掉）')
 
+# 早教 tab 必须由后端筛。前端在 500 条窗口里自己挑会漏记录：
+# 洗澡/喝水记多了，早教就被挤出窗口，tab 显示「暂无记录」而记录还在库里。
+_care_page = js.split('function loadCarePage', 1)[-1].split('\nfunction ', 1)[0]
+chk("params.set('types', earlyKeys.join(','))" in _care_page,
+    '早教 tab 用 types= 交给后端筛（16 项多类型）')
+chk('earlySet.has(r.event_type)' not in _care_page,
+    '早教 tab 不再前端过滤（前端过滤会漏记录、分页也算错）')
+chk("request.args.get(\"types\")" in read('app/backend/blueprints/care_events.py'),
+    '后端 list_care_events 认 types= 参数')
+
 
 def _js_array(name):
     m = _re.search(r'const %s = \[[^\]]*?\];' % name, js, _re.S)
@@ -270,6 +280,34 @@ for t, label in [('wash_face', '洗脸'), ('roll_over', '翻身练习')]:
         'event_type': t, 'start_time': now, 'duration_minutes': 5})
     chk(r.status_code == 200 and (r.get_json() or {}).get('data', {}).get('event_type') == t,
         f'{label} POST → 200', r.status_code)
+
+# 再多记几条非早教，验证早教 tab 由后端筛（不是前端在 500 条窗口里挑）
+for t in ('bath', 'water', 'outdoor'):
+    client.post(f'/api/babies/{baby_id}/care-events', json={
+        'event_type': t, 'start_time': now, 'amount': 100, 'unit': 'ml'})
+
+# types= 多类型筛选：早教 tab 的数据来源
+EARLY_KEYS = 'touch,feel_ball,passive_exercise,gas_exercise,roll_over,pull_sit,vestibular,' \
+             'track_card,grasp,foot_piano,language_eye,reading,music_bell,peekaboo,mirror,head_butt'
+r = client.get(f'/api/babies/{baby_id}/care-events?types={EARLY_KEYS}')
+_rows = (r.get_json() or {}).get('data') or []
+_early_set = set(EARLY_KEYS.split(','))
+chk(r.status_code == 200 and bool(_rows) and all(x['event_type'] in _early_set for x in _rows),
+    'types= 只回早教那几类（早教 tab 依赖它，前端挑窗口会漏记录）',
+    sorted({x['event_type'] for x in _rows}))
+chk(not any(x['event_type'] in ('bath', 'water', 'outdoor', 'supplement') for x in _rows),
+    'types= 不把洗澡/喝水/补剂混进来', [x['event_type'] for x in _rows])
+r = client.get(f'/api/babies/{baby_id}/care-events?types=touch,no_such_type')
+chk(r.status_code == 400, 'types= 里拼错类型直接 400（静默少筛会混进别的类型）', r.status_code)
+r = client.get(f'/api/babies/{baby_id}/care-events?type=bath&types=touch,roll_over')
+chk(r.status_code == 400, 'type 与 types 同时传被拒（否则 AND 成空列表，看着像没记过）',
+    r.status_code)
+# 不带 types 时行为不变：所有类型都在
+r = client.get(f'/api/babies/{baby_id}/care-events')
+_all = (r.get_json() or {}).get('data') or []
+chk(any(x['event_type'] == 'bath' for x in _all) and any(x['event_type'] in _early_set for x in _all),
+    '不带 types 时仍是全类型列表（加筛选不能改默认行为）',
+    sorted({x['event_type'] for x in _all}))
 
 # 大便性状/量：POST + PUT
 r = client.post(f'/api/babies/{baby_id}/diaper', json={
@@ -482,6 +520,14 @@ chk(broken_union != _draw_care
 broken_batch = _batch.replace('Promise.all', 'for (const _x of picked) {}')
 chk(broken_batch != _batch and 'Promise.all' not in broken_batch,
     '对照：确实把批量打卡退回逐项串行（静态判据会转红）')
+
+# 退回「前端在 500 条窗口里自己挑早教」——判据必须转红
+broken_page = _care_page.replace("params.set('types', earlyKeys.join(','))", '')
+broken_page += "rows = rows.filter(r => earlySet.has(r.event_type));"
+chk(broken_page != _care_page
+    and "params.set('types', earlyKeys.join(','))" not in broken_page
+    and 'earlySet.has(r.event_type)' in broken_page,
+    '对照：确实退回前端过滤早教（两条静态判据都会转红）')
 
 print()
 if fails:

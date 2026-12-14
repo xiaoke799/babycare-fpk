@@ -681,8 +681,10 @@ body {
     color: var(--text-secondary);
     margin: 4px 0 12px;
 }
-/* 今日进度：贴在分组上方，配合每项的打勾一眼看出还差几项 */
+/* 今日进度：贴在分组上方，配合每项的打勾一眼看出还差几项。
+   align-self 必写：正文改成 flex 列后，交叉轴默认拉伸会把胶囊拉成整条横幅。 */
 .early-progress {
+    align-self: flex-start;
     display: inline-block;
     margin: 0 0 12px;
     padding: 4px 12px;
@@ -693,7 +695,33 @@ body {
     color: var(--primary-color);
     font-weight: 600;
 }
-.early-groups { display: flex; flex-direction: column; gap: 12px; }
+/* 16 项自己滚，时间与「打卡」按钮常驻可见。
+   把正文改成 flex 列，分组区 flex:1 + min-height:0 吃掉剩余高度：
+   这样「分组区滚动」与「正文滚动」不会同时发生，操作栏永远在可视区里。
+   ⚠ 不用 position:sticky 贴底：sticky 的约束矩形在 Chromium 里是滚动容器的
+   内容盒（扣掉了内边距），bottom:0 会让操作栏停在离可见底边 20px 处，
+   下面漏一条滚过去的内容。
+   :has 不支持的旧内核退化成「正文滚动 + 分组区最高 46vh」，仍可用。 */
+.modal-body:has(.early-groups) {
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+}
+.modal-body:has(.early-groups) > * {
+    flex: 0 0 auto;          /* 时间/提示/进度/操作栏不许被压扁 */
+}
+.modal-body:has(.early-groups) > .early-groups {
+    flex: 1 1 auto;
+    min-height: 0;
+}
+.early-groups {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    max-height: 46vh;
+    overflow-y: auto;
+    padding-right: 4px;
+}
 .early-group-title {
     font-size: 13px;
     font-weight: 600;
@@ -713,23 +741,23 @@ body {
     color: var(--primary-color);
     font-weight: 600;
 }
-/* 本次勾选待提交：实心填充，和「今天已完成」的描边态区分开 */
+/* 本次勾选待提交：实心填充 + 深色字，和「今天已完成」的描边态一眼分开。
+   ⚠ 文字不用 #fff：主色 #FFAD7A 很浅，白字对比度只有 2:1 左右；深棕在浅色
+   与深色主题下都够看（填充本身两种主题都是浅橙，文字就该一直深）。 */
 .early-checkin-btn.selected {
     background: var(--primary-color);
-    color: #fff;
+    color: #4A2B1A;
     border-color: var(--primary-color);
+    font-weight: 600;
 }
-/* 底部固定操作栏：选完多项一次提交 */
+/* 底部操作栏：选完多项一次提交（分组区自己滚，这里常驻） */
 .early-actions {
-    position: sticky;
-    bottom: 0;
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 12px;
-    margin-top: 16px;
-    padding: 10px 0 2px;
-    background: var(--card-bg);
+    margin-top: 12px;
+    padding: 10px 0 0;
     border-top: 1px solid var(--border-color);
 }
 .early-selected-count {
@@ -10834,11 +10862,19 @@ body {
 
 .report-stat-label {
     color: var(--text-secondary);
+    /* 标签不许被长值挤扁：「分组覆盖」本来是 4 个字，被挤成两行很难读 */
+    flex: 0 0 auto;
+    margin-right: 12px;
 }
 
 .report-stat-value {
     font-weight: 600;
     color: var(--text-primary);
+    /* 长值（如「感官刺激 4/4 · 大动作 2/3 · …」）靠右换行，而不是把标签压扁 */
+    flex: 1 1 auto;
+    min-width: 0;
+    text-align: right;
+    word-break: break-word;
 }
 
 @media (max-width: 480px) {
