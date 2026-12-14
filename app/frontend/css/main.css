@@ -695,6 +695,12 @@ body {
 }
 .early-checkin-btn { padding: 8px 12px; }
 .early-checkin-btn:disabled { opacity: 0.6; cursor: default; }
+/* 今日已打卡：主色描边 + 加粗，和未做的区分开（不用实心填充，免得压过「保存」按钮） */
+.early-checkin-btn.checked {
+    border-color: var(--primary-color);
+    color: var(--primary-color);
+    font-weight: 600;
+}
 
 .quick-btn-special:hover {
     background: var(--primary-color);

@@ -12,7 +12,7 @@ from flask import Blueprint, request, jsonify
 
 from utils import get_db, row_to_dict, rows_to_list, _get_int_arg
 from logger import get_logger
-from validators import MILK_FEEDING_TYPES
+from validators import MILK_FEEDING_TYPES, VALID_EARLY_LEARN_TYPES
 import growth_utils
 import vaccine_utils
 # 睡眠达标判定复用 ai_engine 的一套口径（SLEEP_GUIDELINES + ±2 小时容差），
@@ -304,6 +304,9 @@ FEEDING_TYPE_LABEL = {
 #    （曾让首页「今日奶量目标」进度虚高）。白名单从 validators.MILK_FEEDING_TYPES 派生，
 #    别在这里另抄一份 —— 两处清单走岔就是下一步静默出错。
 MILK_TYPES_SQL = "(" + ",".join("'%s'" % t for t in sorted(MILK_FEEDING_TYPES)) + ")"
+# 早教 16 项类型集合（周报按「本周完成了几项」做 distinct 统计）。从 validators 派生，
+# 与打卡白名单同源，别在这里另抄一份。
+EARLY_TYPES_SQL = "(" + ",".join("'%s'" % t for t in sorted(VALID_EARLY_LEARN_TYPES)) + ")"
 DIAPER_TYPE_LABEL = {"wet": "尿湿", "dirty": "大便", "both": "大小便", "dry": "干爽"}
 DIAPER_COLOR_LABEL = {"black": "黑色", "brown": "棕色", "green": "绿色", "yellow": "黄色", "other": "其他"}
 SIDE_LABEL = {"left": "左侧", "right": "右侧", "both": "双侧"}
@@ -1502,6 +1505,22 @@ def get_periodic_report(baby_id):
                 "SELECT COUNT(*) FROM temperature_records WHERE baby_id = ?"
                 " AND is_fever = 1 AND date(measure_time) >= ? AND date(measure_time) < ?",
                 (baby_id, s, e)) or 0),
+            # 照护：纸质记录本落地后，家长会问「这周早教做了几项 / 补剂吃了几次」。
+            # early_items 取「不同早教项目数」——纸质本是打勾表，同一项做 5 遍仍算 1 项。
+            "care_count": int(_scalar(
+                "SELECT COUNT(*) FROM care_events WHERE baby_id = ?"
+                " AND date(start_time) >= ? AND date(start_time) < ?",
+                (baby_id, s, e)) or 0),
+            "early_items": int(_scalar(
+                "SELECT COUNT(DISTINCT event_type) FROM care_events WHERE baby_id = ?"
+                " AND date(start_time) >= ? AND date(start_time) < ?"
+                f" AND event_type IN {EARLY_TYPES_SQL}",
+                (baby_id, s, e)) or 0),
+            "supplement_count": int(_scalar(
+                "SELECT COUNT(*) FROM care_events WHERE baby_id = ?"
+                " AND date(start_time) >= ? AND date(start_time) < ?"
+                " AND event_type = 'supplement'",
+                (baby_id, s, e)) or 0),
         }
 
     cur, prev = _bucket(s_cur, e_cur), _bucket(s_prev, e_prev)
@@ -1574,7 +1593,8 @@ def get_periodic_report(baby_id):
             "daily": daily,
             "delta": {k: _delta(k) for k in
                       ("feeding_count", "feeding_ml", "sleep_minutes",
-                       "diaper_count", "fever_count")},
+                       "diaper_count", "fever_count",
+                       "care_count", "early_items", "supplement_count")},
             "growth": growth_cur,
             "milestone_count": int(_scalar(
                 "SELECT COUNT(*) FROM milestones WHERE baby_id = ?"

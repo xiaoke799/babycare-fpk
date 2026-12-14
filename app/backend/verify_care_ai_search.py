@@ -107,7 +107,8 @@ def ai_static(src):
 def search_static(src):
     return {
         'search import 中文标签': 'from blueprints.care_events import CARE_EVENT_TYPE_LABEL' in src,
-        'search 源含 care': '("care", "care_events", "start_time", "event_type", ["note"]),' in src,
+        # 文本列加了 substance（搜「益生菌」要能命中补剂），别把列清单写死成 ["note"]
+        'search 源含 care': '("care", "care_events", "start_time", "event_type"' in src,
         'search 中文标签匹配(q in v)': 'if q in v]' in src,
         '通用: 枚举反查构造 <列> IN': 'where_sql, title_col, ",".join("?" * len(matched))' in src,
         '通用: 枚举标题翻中文': 'title = label_map.get(str(title), title)' in src,

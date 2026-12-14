@@ -65,9 +65,13 @@ _SEARCH_SOURCES = [
     # 记录备注：平时多为 NULL，但真写了的往往是关键信息（「便便有奶瓣」之类）
     ("feeding", "feeding_records", "start_time", "feeding_type", ["note"]),
     ("sleep", "sleep_records", "start_time", "sleep_quality", ["note"]),
-    ("diaper", "diaper_records", "change_time", "diaper_type", ["note"]),
-    # 日常照护：type 列存的是 bath/massage…，搜「洗澡」要能命中（下面按中文标签翻译）
-    ("care", "care_events", "start_time", "event_type", ["note"]),
+    # 大便性状/量是纸质记录本新增的自由文本列：家长会搜「糊状」「干硬」找那次异常便便，
+    # 只搜 note 会把它们漏掉（记了却搜不到 = 白记）。
+    ("diaper", "diaper_records", "change_time", "diaper_type",
+     ["note", "stool_texture", "stool_amount"]),
+    # 日常照护：type 列存的是 bath/massage…，搜「洗澡」要能命中（下面按中文标签翻译）。
+    # substance 是补剂种类（AD/D3/益生菌…），搜「益生菌」「D3」要能命中。
+    ("care", "care_events", "start_time", "event_type", ["note", "substance"]),
 ]
 
 _SNIPPET_RADIUS = 30   # 关键字前后各取多少字

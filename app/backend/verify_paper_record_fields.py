@@ -138,6 +138,30 @@ chk('id="earlyLearnBtn"' in idx and 'function showEarlyLearnModal' in js
     and "body.querySelectorAll('.early-checkin-btn')" in js,
     '早教打卡入口 + 动态按钮在插入函数内绑定（铁律：别只写弹窗没有入口）')
 
+# 下游可用性：记了还得「搜得到 / 看得到」，否则新字段等于白记
+srch = read('app/backend/blueprints/search.py')
+care_line = srch.split('("care", "care_events"', 1)[-1].split('),', 1)[0]
+dia_line = srch.split('("diaper", "diaper_records"', 1)[-1].split('),', 1)[0]
+chk('"substance"' in care_line, '搜索 care 文本列含 substance（否则搜「益生菌」搜不到补剂）', care_line)
+chk('"stool_texture"' in dia_line and '"stool_amount"' in dia_line,
+    '搜索 diaper 文本列含性状/量（否则搜「糊状」搜不到）', dia_line)
+chk("id=\"careTodayEarly\"" in idx and "id=\"careTodaySupplement\"" in idx,
+    '照护统计栏有早教/补剂 chip')
+chk('careTodayEarly' in js and 'earlyCount' in js and 'careTodaySupplement' in js,
+    'renderCareTodayStats 统计早教项数与补剂次数')
+chk('function markEarlyCheckedToday' in js and "classList.add('checked')" in js
+    and '.early-checkin-btn.checked' in read('app/frontend/css/main.css'),
+    '早教弹窗回显今日已打卡（纸质本的打勾体验）')
+
+ana_src = read('app/backend/blueprints/analytics.py')
+# 判「真的按 distinct 项统计」这段 SQL，而不是只判 'early_items' 这个键名
+# （delta 元组里也有这个键名，判键名会被抹掉统计块后仍绿）。
+chk('COUNT(DISTINCT event_type) FROM care_events' in ana_src
+    and 'EARLY_TYPES_SQL' in ana_src and 'VALID_EARLY_LEARN_TYPES' in ana_src,
+    '周期报告后端按 distinct 早教项统计（从 validators 单一真值源派生）')
+chk("periodicCardHtml('早教'" in js and "periodicCardHtml('补剂'" in js,
+    '周报前端渲染早教/补剂卡片')
+
 print()
 print('=== ② 动态正向 ===')
 client = app.test_client()
@@ -194,6 +218,22 @@ chk(drow['stool_texture'] == '软条' and drow['stool_amount'] == '多',
     'PUT 后性状/量真的改了', (drow['stool_texture'], drow['stool_amount']))
 
 # 时间线：四类的新字段都要能读到（后端列映射断了这里就空）
+# 搜索：补剂种类 / 大便性状要被搜到（只改静态文本列不写库验证 = 假判据）
+def search_q(q):
+    rr = client.get(f'/api/babies/{baby_id}/search?q={q}')
+    jj = (rr.get_json() or {})
+    return rr.status_code, (jj.get('data') or jj.get('hits') or [])
+
+
+code, hs = search_q('D3')
+chk(code == 200 and any(h.get('type') == 'care' for h in hs),
+    '搜「D3」命中补剂记录（substance 已进搜索文本列）', hs[:2])
+# 注意：上面 PUT 已把性状改成「软条」，搜旧值「糊状」必然落空，别拿它当判据
+code, hs = search_q('软条')
+dia_hs = [h for h in hs if h.get('type') == 'diaper']
+chk(code == 200 and bool(dia_hs) and '软条' in (dia_hs[0].get('snippet') or ''),
+    '搜「软条」命中大便记录且摘要含性状（性状已进搜索文本列）', hs[:2])
+
 r = client.get(f'/api/babies/{baby_id}/timeline?type=care&from={today}&to={today}')
 tl_care = (r.get_json() or {}).get('data') or []
 sub_ev = [e for e in tl_care if e.get('event_type') == 'supplement']
@@ -214,6 +254,14 @@ r = client.get(f'/api/babies/{baby_id}/export-table?table=care')
 text_c = r.data.decode('utf-8-sig')
 chk('补剂种类' in text_c and 'D3' in text_c and '洗脸' in text_c and '翻身练习' in text_c,
     '照护 CSV 有补剂种类/洗脸/早教中文标签', text_c.splitlines()[:2])
+
+# 周报（家长最常看的「这周怎么样」）：早教/补剂必须进卡片，否则刚记的等于白记
+r = client.get(f'/api/babies/{baby_id}/periodic-report?period=week')
+per_cur = ((r.get_json() or {}).get('data') or {}).get('current') or {}
+chk(r.status_code == 200 and per_cur.get('early_items') == 1,
+    '周报 current.early_items = 1（本周完成 1 项早教，同项多次不重复计）', per_cur)
+chk(per_cur.get('supplement_count') == 1,
+    '周报 current.supplement_count = 1（本周补剂 1 次）', per_cur)
 
 # AI 统计：补剂按种类计数（用户明确要统计）
 import ai_tools  # noqa: E402
@@ -262,6 +310,16 @@ broken_ai = ai.replace('"supplement_by_substance": care_supplement_by_substance,
 chk(broken_ai != ai, '对照：确实从 AI 返回体抹掉了补剂种类统计')
 chk('"supplement_by_substance"' not in broken_ai,
     '抹掉后静态判据「AI 补剂统计」转红（非恒真）')
+
+broken_care_line = care_line.replace(', "substance"', '')
+chk(broken_care_line != care_line and '"substance"' not in broken_care_line,
+    '对照：确实从搜索 care 文本列抹掉了 substance（静态判据会转红）')
+
+# 抹掉「按项去重」这个实现（改成 COUNT(*)）——静态判据靠这段 SQL 特征，必须转红
+broken_ana = ana.replace('SELECT COUNT(DISTINCT event_type) FROM care_events',
+                         'SELECT COUNT(*) FROM care_events')
+chk(broken_ana != ana and 'COUNT(DISTINCT event_type) FROM care_events' not in broken_ana,
+    '对照：确实把周期报告早教统计退化成计次（静态判据会转红）')
 
 print()
 if fails:

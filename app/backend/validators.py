@@ -52,17 +52,23 @@ VALID_BABY_GENDERS = {"boy", "girl", "other"}
 VALID_FEEDING_SIDES = {"left", "right", "both"}
 # 日常照护事件（care_events.event_type）。洗澡/按摩/玩耍/游泳/户外是「时长型」，
 # 喝水/补剂是「剂量型」（amount + unit），other 兜底 —— 前端表单按类型切换字段。
-VALID_CARE_EVENT_TYPES = {
+# 日常照护类型（有独立入口/有时长或剂量语义）
+VALID_DAILY_CARE_TYPES = {
     "bath", "massage", "play", "swim", "outdoor", "water", "supplement", "other",
     "wash_face",   # 卫生：洗脸（洗澡/游泳已有 bath/swim）
-    # 锻炼早教：照纸质记录本 5 组 16 项。打卡=记一条带时间的 care_event，
-    # 与洗澡等共用一张表（不另建打卡表，避免同一件事两条录入路径）。
+}
+# 锻炼早教：照纸质记录本 5 组 16 项。打卡=记一条带时间的 care_event，
+# 与洗澡等共用一张表（不另建打卡表，避免同一件事两条录入路径）。
+# ⚠ 单独成一个集合：周报要按「本周做了几项早教」统计（distinct），
+#   靠一堆 if 从 VALID_CARE_EVENT_TYPES 里筛会又造一个真值源。
+VALID_EARLY_LEARN_TYPES = {
     "touch", "feel_ball", "passive_exercise", "gas_exercise",          # 抚触/触感球/被动操/排气操
     "roll_over", "pull_sit", "vestibular",                              # 大动作
     "track_card", "grasp", "foot_piano",                                # 精细动作认知
     "language_eye", "reading", "music_bell",                            # 语言
     "peekaboo", "mirror", "head_butt",                                  # 游戏
 }
+VALID_CARE_EVENT_TYPES = VALID_DAILY_CARE_TYPES | VALID_EARLY_LEARN_TYPES
 # 补剂种类（care_events.substance）：照纸质记录本，喝水已有独立 water 类型，
 # 这里只列真正需要「种类」维度的营养补充剂，便于统计「本月 D3 补了几次」。
 VALID_SUPPLEMENT_SUBSTANCES = {"AD", "D3", "DHA", "益生菌", "铁剂", "乳糖酶", "其他"}

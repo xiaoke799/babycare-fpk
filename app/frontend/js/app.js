@@ -6934,15 +6934,23 @@ function renderCareTodayStats() {
         if (!res.success) {
             // 失败留「--」而不是 0：0 会让人以为今天真的没洗没喝
             set('careTodayCount', '--'); set('careTodayBath', '--'); set('careTodayWater', '--');
+            set('careTodayEarly', '--'); set('careTodaySupplement', '--');
             return;
         }
         const rows = res.data || [];
         const bath = rows.filter(r => r.event_type === 'bath').length;
         const water = rows.filter(r => r.event_type === 'water')
             .reduce((s, r) => s + (parseFloat(r.amount) || 0), 0);
+        // 早教按「今天完成了几个不同项目」计（纸质本是打勾表，一项做多次仍算 1 项），
+        // 直接数次数会让人以为完成了 5 项、其实只做了同一项 5 遍。
+        const earlySet = new Set(CARE_EVENT_TYPES.filter(t => t.group).map(t => t.value));
+        const earlyCount = new Set(rows.filter(r => earlySet.has(r.event_type)).map(r => r.event_type)).size;
+        const supplementCount = rows.filter(r => r.event_type === 'supplement').length;
         set('careTodayCount', rows.length);
         set('careTodayBath', bath);
         set('careTodayWater', Math.round(water));
+        set('careTodayEarly', earlyCount);
+        set('careTodaySupplement', supplementCount);
     });
 }
 
@@ -6995,6 +7003,32 @@ function showEarlyLearnModal() {
         btn.addEventListener('click', () => earlyCheckin(btn));
     });
     showModal('recordModal');
+    markEarlyCheckedToday();
+}
+
+/** 打开弹窗后按今天的记录给已完成项打勾（纸质本的核心体验：一眼看还差哪几项） */
+function markEarlyCheckedToday() {
+    if (!App.currentBaby) return;
+    const today = getToday();
+    const params = new URLSearchParams({ start: today, end: today, limit: '500' });
+    api(`/api/babies/${App.currentBaby}/care-events?${params.toString()}`).then(res => {
+        if (!res.success) return;   // 拉不到就保持未勾选，不臆断「今天都没做」
+        const earlySet = new Set(CARE_EVENT_TYPES.filter(t => t.group).map(t => t.value));
+        const done = new Set((res.data || [])
+            .filter(r => earlySet.has(r.event_type))
+            .map(r => r.event_type));
+        document.querySelectorAll('.early-checkin-btn').forEach(btn => {
+            if (done.has(btn.dataset.early)) markEarlyBtnChecked(btn);
+        });
+    });
+}
+
+/** 把单个早教按钮标成「今日已打卡」（保留原 label，避免多次标记叠出 ✓✓） */
+function markEarlyBtnChecked(btn) {
+    if (!btn) return;
+    if (!btn.dataset.label) btn.dataset.label = btn.textContent.replace(/^✓\s*/, '');
+    btn.classList.add('checked');
+    btn.textContent = '✓ ' + btn.dataset.label;
 }
 
 /** 单次打卡：用弹窗里选的时间写一条照护事件 */
@@ -7012,14 +7046,18 @@ async function earlyCheckin(btn) {
             method: 'POST',
             body: JSON.stringify({ event_type: type, start_time: start, note: '' }),
         });
-        if (!res.success) { showToast.error(res.message || '打卡失败'); return; }
-        btn.textContent = '✓ ' + original;
-        setTimeout(() => { btn.textContent = original; }, 1200);
+        if (!res.success) {
+            btn.textContent = original;   // 失败要复原，不能留「✓」骗人
+            showToast.error(res.message || '打卡失败');
+            return;
+        }
+        markEarlyBtnChecked(btn);         // 打卡成功 → 永久打勾（今天已完成）
         showToast.success('已打卡');
         loadCarePage();
         loadDashboard();
     } catch (err) {
         console.error('早教打卡失败:', err);
+        btn.textContent = original;
         showToast.error('打卡失败，请重试');
     } finally {
         btn.disabled = false;
@@ -21604,6 +21642,9 @@ async function loadPeriodicReport(period) {
         periodicCardHtml('睡眠', sleepHours, '小时', delta.sleep_minutes === null || delta.sleep_minutes === undefined
             ? null : Math.round(delta.sleep_minutes / 6) / 10, false),
         periodicCardHtml('换尿布', cur.diaper_count || 0, '次', delta.diaper_count, false),
+        // 纸质记录本的照护项：早教按「完成几种」（打勾语义，同项多次不算多项），补剂按次数
+        periodicCardHtml('早教', cur.early_items || 0, '项', delta.early_items, false),
+        periodicCardHtml('补剂', cur.supplement_count || 0, '次', delta.supplement_count, false),
         periodicCardHtml('发热', cur.fever_count || 0, '次', delta.fever_count, true),
         periodicCardHtml('里程碑', d.milestone_count || 0, '个', null, false),
     ];
