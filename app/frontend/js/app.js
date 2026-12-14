@@ -6995,16 +6995,44 @@ function showEarlyLearnModal() {
             <label>打卡时间</label>
             <input type="datetime-local" id="earlyCheckinTime" value="${careToLocal(null)}">
         </div>
-        <p class="early-checkin-tip">点一下即记一条，自动进入时间线；同一项一天可打卡多次。</p>
+        <p class="early-checkin-tip">点选今天做过的项目（可多选），再点下方「打卡」；今天已做过的会打勾，不用重复选。</p>
         <div class="early-progress" id="earlyProgress">今日已完成 0 / ${CARE_EVENT_TYPES.filter(t => t.group).length} 项</div>
         <div class="early-groups">${groupsHtml}</div>
+        <div class="early-actions">
+            <span class="early-selected-count" id="earlySelectedCount">未选择</span>
+            <button type="button" class="btn btn-primary" id="earlySubmitBtn" disabled>打卡</button>
+        </div>
     `;
     // 动态插入的按钮：插入后立刻在此函数内绑定（不靠外部初始化）
     body.querySelectorAll('.early-checkin-btn').forEach(btn => {
-        btn.addEventListener('click', () => earlyCheckin(btn));
+        btn.addEventListener('click', () => toggleEarlySelect(btn));
     });
+    document.getElementById('earlySubmitBtn')?.addEventListener('click', submitEarlyBatch);
     showModal('recordModal');
     markEarlyCheckedToday();
+}
+
+/** 点选/取消一项（已打勾的项今天做过了，不再参与选择） */
+function toggleEarlySelect(btn) {
+    if (!btn) return;
+    if (btn.classList.contains('checked')) {
+        showToast.info('这一项今天已经打卡了');
+        return;
+    }
+    btn.classList.toggle('selected');
+    updateEarlySelection();
+}
+
+/** 刷新底部「已选 N 项」与打卡按钮可用状态 */
+function updateEarlySelection() {
+    const picked = document.querySelectorAll('.early-checkin-btn.selected').length;
+    const label = document.getElementById('earlySelectedCount');
+    const btn = document.getElementById('earlySubmitBtn');
+    if (label) label.textContent = picked ? `已选 ${picked} 项` : '未选择';
+    if (btn) {
+        btn.disabled = picked === 0;
+        btn.textContent = picked ? `打卡 ${picked} 项` : '打卡';
+    }
 }
 
 /** 打开弹窗后按今天的记录给已完成项打勾（纸质本的核心体验：一眼看还差哪几项） */
@@ -7042,38 +7070,61 @@ function markEarlyBtnChecked(btn) {
     btn.textContent = '✓ ' + btn.dataset.label;
 }
 
-/** 单次打卡：用弹窗里选的时间写一条照护事件 */
-async function earlyCheckin(btn) {
-    const type = btn.dataset.early;
-    if (!type || globalThis.__earlyCheckinBusy) return;
-    const picked = document.getElementById('earlyCheckinTime')?.value;
-    const start = (picked || careToLocal(null)).replace('T', ' ') + ':00';
+/** 批量打卡：把选中的多项一次提交（点一项发一次太慢，家长一次要补好几项） */
+async function submitEarlyBatch() {
+    if (globalThis.__earlyCheckinBusy) return;
+    const picked = Array.from(document.querySelectorAll('.early-checkin-btn.selected'));
+    if (!picked.length) return;
+    const babyId = App.currentBaby;
+    if (!babyId) { showToast.warning('请先添加宝宝'); return; }
+
+    const pickedTime = document.getElementById('earlyCheckinTime')?.value;
+    // slice(0,16) 兜住「浏览器带秒」的 datetime-local（'…T09:30:00' + ':00' 会变成
+    // '09:30:00:00'，后端 validate_datetime 直接 400）。
+    const start = (pickedTime || careToLocal(null)).replace('T', ' ').slice(0, 16) + ':00';
+    const submitBtn = document.getElementById('earlySubmitBtn');
+    const originalText = submitBtn ? submitBtn.textContent : '打卡';
     globalThis.__earlyCheckinBusy = true;
-    const original = btn.textContent;
-    btn.disabled = true;
-    btn.textContent = '保存中…';
+    if (submitBtn) { submitBtn.disabled = true; submitBtn.textContent = '提交中…'; }
+
     try {
-        const res = await api(`/api/babies/${App.currentBaby}/care-events`, {
-            method: 'POST',
-            body: JSON.stringify({ event_type: type, start_time: start, note: '' }),
+        // 并发提交，逐条独立成败：一条失败不能让其它条白丢
+        const results = await Promise.all(picked.map(btn =>
+            api(`/api/babies/${babyId}/care-events`, {
+                method: 'POST',
+                body: JSON.stringify({ event_type: btn.dataset.early, start_time: start, note: '' }),
+            }).then(res => ({ btn, ok: !!(res && res.success), msg: res && res.message }))
+              .catch(() => ({ btn, ok: false, msg: '网络错误' }))
+        ));
+        const okCount = results.filter(r => r.ok).length;
+        const failCount = results.length - okCount;
+
+        // 成功的立即打勾并退出选中态（否则「已选 N 项」还挂着已成功的项）；
+        // 失败的原样留着，让用户看得到哪几项没成功
+        results.forEach(r => {
+            if (!r.ok) return;
+            r.btn.classList.remove('selected');
+            markEarlyBtnChecked(r.btn);
         });
-        if (!res.success) {
-            btn.textContent = original;   // 失败要复原，不能留「✓」骗人
-            showToast.error(res.message || '打卡失败');
-            return;
+        updateEarlyProgress();
+        updateEarlySelection();
+
+        if (okCount > 0) {
+            showToast.success(failCount ? `已打卡 ${okCount} 项，${failCount} 项失败` : `已打卡 ${okCount} 项`);
+            loadCarePage();
+            loadDashboard();
+        } else {
+            showToast.error('打卡失败，请重试');
         }
-        markEarlyBtnChecked(btn);         // 打卡成功 → 永久打勾（今天已完成）
-        updateEarlyProgress();            // 弹窗还开着，进度要跟着变
-        showToast.success('已打卡');
-        loadCarePage();
-        loadDashboard();
-    } catch (err) {
-        console.error('早教打卡失败:', err);
-        btn.textContent = original;
-        showToast.error('打卡失败，请重试');
+        // 全部成功就关窗；有失败就留着，用户能看见哪几项没打上
+        if (failCount === 0) hideModal('recordModal');
     } finally {
-        btn.disabled = false;
         globalThis.__earlyCheckinBusy = false;
+        if (submitBtn) {
+            // 若是全成功已关窗，这里恢复文本也无妨（元素已不在视口）
+            submitBtn.textContent = originalText;
+            submitBtn.disabled = document.querySelectorAll('.early-checkin-btn.selected').length === 0;
+        }
     }
 }
 
@@ -19678,6 +19729,9 @@ function loadReportData(tab) {
         case 'diaper':
             loadDiaperReport(startStr, endStr);
             break;
+        case 'care':
+            loadCareReport(startStr, endStr);
+            break;
         case 'growth':
             loadGrowthReport();
             break;
@@ -19838,6 +19892,108 @@ function loadDiaperReport(startStr, endStr) {
     }).catch(err => {
         renderReportError('尿布报表加载失败');
         console.error('加载尿布报表失败:', err);
+    });
+}
+
+/**
+ * 照护 / 早教报表：照护页记了 30 天的洗澡、补剂、16 项早教，报表页此前一条都看不到。
+ * 「记了看不见」和「记了搜不到」一样，等于白记。
+ *
+ * 统计口径要分开（混在一起会误读）：
+ *   早教按「项」去重 = 这 30 天碰过几项（覆盖）；
+ *   早教按「次」计 = 一共做了多少次（频次）；
+ *   补剂按种类分 = AD/D3/DHA 才是家长关心的颗粒度，不是「补剂 12 次」一句话。
+ */
+function loadCareReport(startStr, endStr) {
+    const params = new URLSearchParams({ start: startStr, end: endStr, limit: '2000' });
+    api(`/api/babies/${App.currentBaby}/care-events?${params.toString()}`).then(res => {
+        if (!res.success) {
+            renderReportError(res.message);
+            return;
+        }
+        const records = res.data || [];
+        if (records.length === 0) {
+            renderReportEmpty('最近 30 天没有照护 / 早教记录');
+            return;
+        }
+
+        const earlyItems = CARE_EVENT_TYPES.filter(t => t.group);
+        const earlySet = new Set(earlyItems.map(t => t.value));
+        const earlyRecords = records.filter(r => earlySet.has(r.event_type));
+        const supplementRecords = records.filter(r => r.event_type === 'supplement');
+        const dailyRecords = records.filter(r => !earlySet.has(r.event_type) && r.event_type !== 'supplement');
+
+        // ---- 早教：覆盖 / 频次 / 最常做 / 分组覆盖 ----
+        const earlyDone = new Set(earlyRecords.map(r => r.event_type));
+        const earlyTimes = {};
+        earlyRecords.forEach(r => { earlyTimes[r.event_type] = (earlyTimes[r.event_type] || 0) + 1; });
+        const earlyRanked = earlyItems
+            .filter(t => earlyTimes[t.value])
+            .map(t => ({ ...t, count: earlyTimes[t.value] }))
+            .sort((a, b) => b.count - a.count);
+        const topEarly = earlyRanked.length
+            ? `${earlyRanked[0].emoji} ${earlyRanked[0].label} ${earlyRanked[0].count} 次`
+            : '-';
+
+        const groupNames = [];
+        earlyItems.forEach(t => { if (!groupNames.includes(t.group)) groupNames.push(t.group); });
+        const groupText = groupNames.map(name => {
+            const items = earlyItems.filter(t => t.group === name);
+            const done = items.filter(t => earlyDone.has(t.value)).length;
+            return `${name} ${done}/${items.length}`;
+        }).join(' · ');
+
+        const neverDone = earlyItems.filter(t => !earlyDone.has(t.value));
+        const neverText = neverDone.length === 0
+            ? '全部做过 ✓'
+            : neverDone.slice(0, 4).map(t => t.label).join('、')
+                + (neverDone.length > 4 ? ` 等 ${neverDone.length} 项` : '');
+
+        // ---- 补剂按种类 ----
+        const subTimes = {};
+        supplementRecords.forEach(r => {
+            const k = r.substance || '未填种类';
+            subTimes[k] = (subTimes[k] || 0) + 1;
+        });
+        const subText = Object.keys(subTimes).length
+            ? Object.entries(subTimes).sort((a, b) => b[1] - a[1])
+                .map(([k, v]) => `${k} ${v}次`).join(' · ')
+            : '未记录';
+
+        // ---- 日常照护按类型（洗澡/抚触/户外…）----
+        const dailyTimes = {};
+        dailyRecords.forEach(r => {
+            const k = CARE_EVENT_LABEL[r.event_type] || r.event_type || '未知';
+            dailyTimes[k] = (dailyTimes[k] || 0) + 1;
+        });
+        const dailyText = Object.keys(dailyTimes).length
+            ? Object.entries(dailyTimes).sort((a, b) => b[1] - a[1])
+                .map(([k, v]) => `${k} ${v}次`).join(' · ')
+            : '未记录';
+
+        renderSummaryCards([
+            { value: records.length + '次', label: '照护 / 早教总次数' },
+            { value: `${earlyDone.size}/${earlyItems.length}`, label: '早教项目覆盖' },
+            { value: dailyRecords.length + '次', label: '日常照护' },
+        ]);
+
+        drawCareTrendChart(records, earlySet);
+
+        renderStats([
+            { label: '早教总次数', value: earlyRecords.length + ' 次' },
+            { label: '最常做', value: topEarly },
+            { label: '分组覆盖', value: groupText || '-' },
+            { label: '还没做过', value: neverText },
+            { label: '补剂种类', value: subText },
+            { label: '日常照护', value: dailyText },
+        ]);
+
+        // 后端 limit 上限 2000。被截断时报表数字会偏小，必须说出来，
+        // 否则家长会当成「这 30 天就这么多次」。
+        if (res.has_more) showToast('记录超过 2000 条，报表只统计了最近 2000 条');
+    }).catch(err => {
+        renderReportError('照护报表加载失败');
+        console.error('加载照护报表失败:', err);
     });
 }
 
@@ -20192,6 +20348,99 @@ function drawDiaperTrendChart(records, startStr, endStr) {
         
         ctx.fillStyle = '#FFA726';
         ctx.fillRect(x, y, barWidth, barH);
+    });
+}
+
+/**
+ * 每日照护 / 早教次数（堆叠柱）：底部绿色 = 日常照护，顶部橙色 = 早教打卡。
+ * 两种颜色画在一张图上，家长一眼能看出「哪天只换了尿布没做早教」。
+ */
+function drawCareTrendChart(records, earlySet) {
+    const canvas = document.getElementById('reportChart');
+    if (!canvas) return;
+    const ctx = canvas.getContext('2d');
+    const dpr = window.devicePixelRatio || 1;
+    const rect = canvas.getBoundingClientRect();
+    canvas.width = rect.width * dpr;
+    canvas.height = 250 * dpr;
+    ctx.scale(dpr, dpr);
+    const width = rect.width;
+    const height = 250;
+
+    ctx.clearRect(0, 0, width, height);
+
+    const titleEl = document.getElementById('reportChartTitle');
+    if (titleEl) titleEl.textContent = '每日照护 / 早教次数';
+
+    const padding = { top: 34, right: 20, bottom: 40, left: 50 };
+    const chartW = width - padding.left - padding.right;
+    const chartH = height - padding.top - padding.bottom;
+
+    // care_events 的时间列是 start_time，recordDateKey 已覆盖
+    const earlyByDay = {};
+    const dailyByDay = {};
+    records.forEach(r => {
+        const date = recordDateKey(r);
+        if (!date) return;
+        if (earlySet.has(r.event_type)) earlyByDay[date] = (earlyByDay[date] || 0) + 1;
+        else dailyByDay[date] = (dailyByDay[date] || 0) + 1;
+    });
+
+    // ⚠ 两边的日期并集，不能只用其中一边：某天只做了早教没有日常照护时，
+    // 只按 dailyByDay 取日期会把那天从图上抹掉。
+    const dates = Array.from(new Set([...Object.keys(earlyByDay), ...Object.keys(dailyByDay)])).sort();
+    if (dates.length === 0) return;
+
+    const maxVal = Math.max(...dates.map(d => (earlyByDay[d] || 0) + (dailyByDay[d] || 0)), 1);
+
+    // 坐标轴
+    ctx.strokeStyle = '#E0E0E0';
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(padding.left, padding.top);
+    ctx.lineTo(padding.left, height - padding.bottom);
+    ctx.lineTo(width - padding.right, height - padding.bottom);
+    ctx.stroke();
+
+    // Y 轴刻度
+    ctx.fillStyle = '#999';
+    ctx.font = '11px sans-serif';
+    ctx.textAlign = 'right';
+    for (let i = 0; i <= 4; i++) {
+        const val = Math.ceil(maxVal * (i / 4));
+        const y = height - padding.bottom - chartH * (i / 4);
+        ctx.fillText(String(val), padding.left - 5, y + 4);
+    }
+
+    // 堆叠柱：日常照护在下，早教在上
+    const slot = chartW / dates.length;
+    const barWidth = Math.min(15, Math.max(slot - 2, 2));
+    dates.forEach((date, i) => {
+        const x = padding.left + slot * i + (slot - barWidth) / 2;
+        const baseY = height - padding.bottom;
+        const dailyH = chartH * ((dailyByDay[date] || 0) / maxVal);
+        const earlyH = chartH * ((earlyByDay[date] || 0) / maxVal);
+        if (dailyH > 0) {
+            ctx.fillStyle = '#66BB6A';
+            ctx.fillRect(x, baseY - dailyH, barWidth, dailyH);
+        }
+        if (earlyH > 0) {
+            ctx.fillStyle = '#FFA726';
+            ctx.fillRect(x, baseY - dailyH - earlyH, barWidth, earlyH);
+        }
+    });
+
+    // 图例（画在画布上：报表页只有一个 title 元素，没有 DOM 图例位）
+    const legend = [['#66BB6A', '日常照护'], ['#FFA726', '早教打卡']];
+    let lx = padding.left;
+    ctx.font = '11px sans-serif';
+    ctx.textAlign = 'left';
+    legend.forEach(([color, text]) => {
+        ctx.fillStyle = color;
+        ctx.fillRect(lx, padding.top - 22, 10, 10);
+        ctx.fillStyle = '#666';
+        ctx.fillText(text, lx + 14, padding.top - 13);
+        lx += 14 + ctx.measureText(text).width + 16;
     });
 }
 

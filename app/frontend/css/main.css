@@ -713,6 +713,29 @@ body {
     color: var(--primary-color);
     font-weight: 600;
 }
+/* 本次勾选待提交：实心填充，和「今天已完成」的描边态区分开 */
+.early-checkin-btn.selected {
+    background: var(--primary-color);
+    color: #fff;
+    border-color: var(--primary-color);
+}
+/* 底部固定操作栏：选完多项一次提交 */
+.early-actions {
+    position: sticky;
+    bottom: 0;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    margin-top: 16px;
+    padding: 10px 0 2px;
+    background: var(--card-bg);
+    border-top: 1px solid var(--border-color);
+}
+.early-selected-count {
+    font-size: 13px;
+    color: var(--text-secondary);
+}
 
 .quick-btn-special:hover {
     background: var(--primary-color);
@@ -11569,9 +11592,14 @@ input:checked + .toggle-slider:before {
     display: flex;
     gap: 8px;
     margin-top: 12px;
+    /* 加了「照护」后是 5 个 tab，窄屏放不下。这组规则在后面、会覆盖前面那组，
+       所以 overflow-x / flex-shrink 必须在这里也写一遍，否则窄屏 tab 被压扁换行。 */
+    overflow-x: auto;
+    padding-bottom: 4px;
 }
 
 .report-tab {
+    flex-shrink: 0;
     padding: 8px 20px;
     border: 1px solid var(--border-color);
     border-radius: 20px;

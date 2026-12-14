@@ -161,9 +161,54 @@ chk('id="earlyProgress"' in js and 'function updateEarlyProgress' in js
     and 'updateEarlyProgress()' in js,
     '早教弹窗显示今日进度并在打卡后即时刷新')
 
-# 前后端白名单一致性：三套枚举两处各写一份，走岔了就是「前端能选、后端 400」
-# 或「后端支持、前端选不到」。补剂与单位此前没有任何门禁守着。
-import re as _re  # noqa: E402
+import re as _re  # noqa: E402  （本文件先做静态读取再判，此处集中放在使用点之前）
+
+
+# 批量打卡：一次补 5 项不该发 5 轮请求。切出 submitEarlyBatch 函数体再判，
+# 避免"函数名在旁边就算有"这种假绿。
+_batch = js.split('function submitEarlyBatch', 1)[-1].split('\nfunction ', 1)[0]
+_toggle = js.split('function toggleEarlySelect', 1)[-1].split('\nfunction ', 1)[0]
+chk('id="earlySubmitBtn"' in js and 'function submitEarlyBatch' in js
+    and "addEventListener('click', submitEarlyBatch)" in js,
+    '早教弹窗有批量提交按钮并已绑定（写按钮不绑 = 死按钮）')
+chk('Promise.all' in _batch and ".early-checkin-btn.selected" in _batch,
+    '批量打卡一次并发提交全部选中项（而不是逐项串行）')
+chk('failCount === 0' in _batch and "hideModal('recordModal')" in _batch,
+    '有失败就不关窗，让家长看见哪几项没打上')
+chk('api(' not in _toggle and 'fetch(' not in _toggle,
+    '点选/取消只是本地状态，不发请求（省事的前提是不打服务器）', _toggle[:120])
+chk("classList.toggle('selected')" in _toggle and 'function updateEarlySelection' in js
+    and '.early-checkin-btn.selected' in read('app/frontend/css/main.css'),
+    '选中态有独立样式并可取消（与已打卡的 checked 分开，否则分不清「选了」和「做过了」）')
+
+# 报表页「照护」tab：照护/早教记了 30 天，报表页一条看不到 = 记了看不见
+# ⚠ 不能只判 "case 'care':" —— 页面跳转那两处也有同样的 case（2598/7421 行），
+# 那样判是恒真的假绿。必须判到「分支体内真的调了 loadCareReport」。
+_care_branch = "case 'care':\n            loadCareReport(startStr, endStr);\n            break;"
+chk('data-tab="care"' in idx, '报表页有「照护」tab（index.html）')
+chk(_care_branch in js,
+    '切到照护 tab 会真正加载照护报表（写 tab 不写分支 = 点了没反应）')
+chk('function loadCareReport' in js,
+    '照护报表有独立实现（否则上面那条只能靠 case 里一句不存在的调用成立）')
+_care_rep = js.split('function loadCareReport', 1)[-1].split('\nfunction ', 1)[0]
+chk("/care-events?" in _care_rep and 'start: startStr' in _care_rep,
+    '照护报表按 30 天区间拉 care-events（不是拉全量再前端筛）')
+chk('new Set(earlyItems.map(t => t.value))' in _care_rep,
+    '早教项目清单从类型真值源现算（不在报表里另抄一份 16 项）')
+chk('earlyDone.size' in _care_rep and 'earlyRecords.length' in _care_rep,
+    '早教同时给「覆盖几项」与「做了多少次」（只给一个会误读）')
+chk("r.substance || '未填种类'" in _care_rep,
+    '补剂按种类分（AD/D3/DHA 才是家长关心的颗粒度）')
+chk('res.has_more' in _care_rep,
+    '被 limit 截断时明确提示（否则数字偏小被当成真结论）')
+_draw_care = js.split('function drawCareTrendChart', 1)[-1].split('\n// 绘制成长趋势图', 1)[0]
+chk('function drawCareTrendChart' in js and 'drawCareTrendChart(records, earlySet)' in _care_rep,
+    '照护报表画每日趋势图（有卡片没图 = 看不出变化）')
+chk('new Set([...Object.keys(earlyByDay), ...Object.keys(dailyByDay)])' in _draw_care,
+    '趋势图日期取两边并集（只按一边取，只做早教的那天会从图上消失）')
+chk(bool(_re.search(r'\.report-tabs \{[^}]*overflow-x:\s*auto', read('app/frontend/css/main.css'))),
+    '报表 5 个 tab 在窄屏可横向滚动（否则最后一个 tab 被挤掉）')
+
 
 def _js_array(name):
     m = _re.search(r'const %s = \[[^\]]*?\];' % name, js, _re.S)
@@ -421,6 +466,22 @@ chk(broken_ana != ana and 'COUNT(DISTINCT event_type) FROM care_events' not in b
 broken_auto = AW.replace("    'care',\n", '', 1)
 chk(broken_auto != AW and "'care'," not in broken_auto.split('AUTO_RECORD_TYPES = (', 1)[-1].split(')', 1)[0],
     '对照：确实把 care 从 AUTO_RECORD_TYPES 抹掉（静态判据会转红）')
+
+# 新增的两组判据（批量打卡 / 照护报表）同样要有对照，否则只是「看着写了」
+broken_branch = js.replace(_care_branch, '')
+chk(broken_branch != js and _care_branch not in broken_branch,
+    '对照：确实抹掉了照护 tab 的加载分支（静态判据会转红）')
+
+broken_union = _draw_care.replace(
+    'Array.from(new Set([...Object.keys(earlyByDay), ...Object.keys(dailyByDay)]))',
+    'Object.keys(dailyByDay)')
+chk(broken_union != _draw_care
+    and 'new Set([...Object.keys(earlyByDay), ...Object.keys(dailyByDay)])' not in broken_union,
+    '对照：确实把趋势图日期退化成只看日常照护（静态判据会转红）')
+
+broken_batch = _batch.replace('Promise.all', 'for (const _x of picked) {}')
+chk(broken_batch != _batch and 'Promise.all' not in broken_batch,
+    '对照：确实把批量打卡退回逐项串行（静态判据会转红）')
 
 print()
 if fails:
