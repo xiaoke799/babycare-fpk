@@ -7107,7 +7107,8 @@ function getTimelineDetail(event) {
         case 'diaper': {
             const parts = [];
             if (event.color) {
-                const colorMap = {black: '黑色', brown: '棕色', green: '绿色', yellow: '黄色'};
+                // 对齐后端 DIAPER_COLOR_LABEL（含 other=其他，别漏了露英文）
+                const colorMap = {black: '黑色', brown: '棕色', green: '绿色', yellow: '黄色', other: '其他'};
                 parts.push(colorMap[event.color] || event.color);
             }
             if (event.note) parts.push(event.note);
@@ -7137,7 +7138,11 @@ function getTimelineDetail(event) {
         case 'solidfood': {
             const parts = [];
             if (event.amount) parts.push(event.amount);
-            if (event.reaction && event.reaction !== 'none') parts.push(`有反应：${event.reaction}`);
+            // reaction 存英文键 none/mild/severe（VALID_FOOD_REACTIONS），必须翻中文
+            const reactionMap = { none: '无反应', mild: '轻微反应', severe: '严重反应' };
+            if (event.reaction && event.reaction !== 'none') {
+                parts.push(reactionMap[event.reaction] || event.reaction);
+            }
             if (event.note) parts.push(event.note);
             return parts.filter(Boolean).join(' ');
         }
@@ -7161,8 +7166,11 @@ function getTimelineDetail(event) {
         }
         case 'teething': {
             const parts = [];
-            if (event.position) parts.push(event.position);
-            if (event.side) parts.push(event.side);
+            // position=upper/lower、side=left/right/center（后端 VALID_TEETH_*），翻中文
+            const posMap = { upper: '上颌', lower: '下颌' };
+            const sideMap = { left: '左侧', right: '右侧', center: '正中' };
+            if (event.position) parts.push(posMap[event.position] || event.position);
+            if (event.side) parts.push(sideMap[event.side] || event.side);
             if (event.note) parts.push(event.note);
             return parts.filter(Boolean).join(' ');
         }
