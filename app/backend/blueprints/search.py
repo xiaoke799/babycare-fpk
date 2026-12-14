@@ -24,6 +24,26 @@ from logger import get_logger
 bp = Blueprint("search", __name__)
 logger = get_logger("search")
 
+# 枚举列的「英文键 ↔ 中文」搜索标签（单一真值源）。
+# 这几类的标题列存的是英文键（breast/wet/good/bath…），用户搜的是中文，
+# 不翻译就既搜不到、结果标题还外露英文。统一在这里定义，供「中文反查键」
+# 与「标题翻中文」两处共用，避免两处各抄一份走岔。
+# 中文取值以 babies.py 的 CSV 导出映射为准（面向用户），不用 analytics 里
+# 那套略有出入的简称（奶瓶/尿湿）。sleep 标题用质量中文，与列表「质量:好」一致。
+_ENUM_LABELS = {
+    "feeding_type": {
+        "breast": "母乳", "bottle": "配方奶", "bottle_breast": "瓶喂母乳",
+        "mixed": "混合喂养", "solid": "辅食",
+    },
+    "diaper_type": {
+        "wet": "小便", "dirty": "大便", "both": "大小便", "dry": "干爽",
+    },
+    # sleep 的标题列是「质量」而非事件名，单独一个「好」没有上下文，
+    # 加「睡眠」前缀让结果可读（搜「好」「睡眠」都能命中）。
+    "sleep_quality": {"good": "睡眠·好", "normal": "睡眠·一般", "poor": "睡眠·差"},
+    "event_type": CARE_EVENT_TYPE_LABEL,   # 照护沿用其单一真值源
+}
+
 # (类型标识, 表名, 时间列, 标题列, 参与匹配的文本列)
 # ⚠️ 类型标识要与前端 TIMELINE_TYPE_MAP 的键对得上，否则结果页会退化成兜底图标。
 _SEARCH_SOURCES = [
@@ -100,14 +120,15 @@ def search_baby(baby_id):
         select_sql = "".join(", {} AS c{}".format(c, i) for i, c in enumerate(cols))
         where_sql = " OR ".join(
             "{} LIKE ? ESCAPE '\\'".format(c) for c in cols)
-        # 照护类型存英文键（bath/massage…），用户搜的是中文（洗澡/按摩）：
-        # 把命中的中文标签翻回枚举值一并查，否则「搜洗澡」永远零结果。
+        # 枚举标题列存英文键（breast/wet/good/bath…），用户搜的是中文
+        # （母乳/小便/好/洗澡）：把命中的中文标签翻回英文键一并查，否则零结果。
         extra_params = []
-        if type_key == "care":
-            matched = [k for k, v in CARE_EVENT_TYPE_LABEL.items() if q in v]
+        label_map = _ENUM_LABELS.get(title_col)
+        if label_map:
+            matched = [k for k, v in label_map.items() if q in v]
             if matched:
-                where_sql = "({} OR event_type IN ({}))".format(
-                    where_sql, ",".join("?" * len(matched)))
+                where_sql = "({} OR {} IN ({}))".format(
+                    where_sql, title_col, ",".join("?" * len(matched)))
                 extra_params = matched
         query = "SELECT id, {} AS time{} FROM {} WHERE baby_id = ? AND ({})".format(
             time_col, select_sql, table, where_sql)
@@ -122,11 +143,11 @@ def search_baby(baby_id):
 
         for r in rows:
             title = r["c0"]
-            # 照护的标题列存的是英文键（bath/water…），后端先翻成中文：
-            # ① 靠中文标签命中时摘要 fallback 到标题，不翻译会露出 "bath"；
-            # ② 前端虽也有一层兜底翻译，但 API 返回中文对调用方更一致。
-            if type_key == "care":
-                title = CARE_EVENT_TYPE_LABEL.get(str(title), title)
+            # 枚举标题列的英文键（bath/breast/wet/good…）翻成中文再返回：
+            # ① 靠中文标签命中时摘要 fallback 到标题，不翻译会露出英文键；
+            # ② 前端搜索结果只带 type/title，没有 subtype，靠不了时间线那套翻译。
+            if label_map:
+                title = label_map.get(str(title), title)
             # 摘要优先取「非标题列里第一个命中的」，这样用户看到的是上下文而不是标题本身
             snippet = ""
             for i in range(1, len(cols)):

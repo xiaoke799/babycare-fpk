@@ -109,8 +109,12 @@ def search_static(src):
         'search import 中文标签': 'from blueprints.care_events import CARE_EVENT_TYPE_LABEL' in src,
         'search 源含 care': '("care", "care_events", "start_time", "event_type", ["note"]),' in src,
         'search 中文标签匹配(q in v)': 'if q in v]' in src,
-        'search 构造 event_type IN': ' OR event_type IN ({}))' in src,
-        'search 后端标题翻中文': 'CARE_EVENT_TYPE_LABEL.get(str(title), title)' in src,
+        '通用: 枚举反查构造 <列> IN': 'where_sql, title_col, ",".join("?" * len(matched))' in src,
+        '通用: 枚举标题翻中文': 'title = label_map.get(str(title), title)' in src,
+        '_ENUM_LABELS 含 feeding_type': '"feeding_type": {' in src,
+        '_ENUM_LABELS 含 diaper_type': '"diaper_type": {' in src,
+        '_ENUM_LABELS 含 sleep_quality': '"sleep_quality": {' in src,
+        '_ENUM_LABELS 复用照护真值源': '"event_type": CARE_EVENT_TYPE_LABEL' in src,
     }
 
 
@@ -167,6 +171,22 @@ with app.app_context():
         "VALUES (?,?,?,?,?,?,?)",
         (baby_id, 'massage', f'{today} 17:00:00', 15, None, '', '睡前做的'),
     )
+    # 喂养/尿布/睡眠：标题列存英文键，中文搜索与标题翻译都要覆盖
+    db.execute(
+        "INSERT INTO feeding_records (baby_id, start_time, feeding_type, amount, note) "
+        "VALUES (?,?,?,?,?)", (baby_id, f'{today} 15:00:00', 'breast', 120, ''))
+    db.execute(
+        "INSERT INTO feeding_records (baby_id, start_time, feeding_type, amount, note) "
+        "VALUES (?,?,?,?,?)", (baby_id, f'{today} 15:30:00', 'bottle', 90, ''))
+    db.execute(
+        "INSERT INTO diaper_records (baby_id, change_time, diaper_type, note) "
+        "VALUES (?,?,?,?)", (baby_id, f'{today} 14:00:00', 'wet', ''))
+    db.execute(
+        "INSERT INTO diaper_records (baby_id, change_time, diaper_type, note) "
+        "VALUES (?,?,?,?)", (baby_id, f'{today} 14:30:00', 'dirty', ''))
+    db.execute(
+        "INSERT INTO sleep_records (baby_id, start_time, duration_minutes, sleep_quality, is_nap, note) "
+        "VALUES (?,?,?,?,?,?)", (baby_id, f'{today} 13:00:00', 60, 'good', 1, ''))
     cur_other = db.execute(
         "INSERT INTO care_events (baby_id, event_type, start_time, note) VALUES (?,?,?,?)",
         (other_id, 'bath', f'{today} 16:00:00', '别家宝宝'),
@@ -259,27 +279,63 @@ chk(code == 200 and len(other_care) == 1 and other_care[0]['id'] == other_bath_i
 code, hits, _ = search_hits('bath')
 chk(all(h.get('id') != other_bath_id for h in hits), '主宝宝搜索不含隔离宝记录')
 
+# --- 喂养/尿布/睡眠：中文命中 + 标题翻中文 ---
+for kw, want_type, want_title in [
+    ('母乳', 'feeding', '母乳'), ('配方奶', 'feeding', '配方奶'),
+    ('小便', 'diaper', '小便'), ('大便', 'diaper', '大便'),
+    ('好', 'sleep', '睡眠·好'),
+]:
+    code, hs, _ = search_hits(kw)
+    matched = [h for h in hs if h['type'] == want_type]
+    chk(code == 200 and len(matched) == 1 and matched[0]['title'] == want_title,
+        '搜中文「%s」命中 %s 且标题中文' % (kw, want_type), matched)
+
+# 英文键命中同样翻中文（不外露 breast/wet/good）
+for kw, want_type, want_title in [
+    ('breast', 'feeding', '母乳'), ('wet', 'diaper', '小便'),
+    ('good', 'sleep', '睡眠·好'),
+]:
+    code, hs, _ = search_hits(kw)
+    matched = [h for h in hs if h['type'] == want_type]
+    chk(len(matched) == 1 and matched[0]['title'] == want_title,
+        '搜英文键「%s」命中且标题翻中文' % kw, matched)
+
 # ---------------------------------------------------------------------------
 # ③ 动态负向对照：破坏中文标签翻译 → 中文搜索必须从命中转零命中
 # ---------------------------------------------------------------------------
 print()
 print('=== ③ 动态负向对照（破坏中文标签翻译实现） ===')
 orig_map = search_mod.CARE_EVENT_TYPE_LABEL
+orig_enum = search_mod._ENUM_LABELS
 try:
     mutated = dict(orig_map)
     mutated['bath'] = 'MUTATED_BATH'      # 模拟 bath 的中文标签被删/改坏
     search_mod.CARE_EVENT_TYPE_LABEL = mutated
+    # _ENUM_LABELS 的 event_type 指向 orig_map，改 CARE_EVENT_TYPE_LABEL 不影响它；
+    # 要同时把 event_type 槽位也换成 mutated，才算真正破坏照护的中文反查。
+    mut_enum = dict(orig_enum)
+    mut_enum['event_type'] = mutated
+    mut_enum['feeding_type'] = {'breast': 'MUTATED'}   # 破坏喂养中文标签
+    search_mod._ENUM_LABELS = mut_enum
     code, hits_mut, _ = search_hits('洗澡')
     care_mut = [h for h in hits_mut if h['type'] == 'care']
     chk(code == 200 and len(care_mut) == 0,
         '翻译被破坏后搜「洗澡」零命中（判据非恒真）',
         [(h['type'], h['title']) for h in hits_mut])
+    code, hs_mut, _ = search_hits('母乳')
+    feed_mut = [h for h in hs_mut if h['type'] == 'feeding']
+    chk(len(feed_mut) == 0,
+        '喂养标签被破坏后搜「母乳」零命中（判据非恒真）', feed_mut)
 finally:
     search_mod.CARE_EVENT_TYPE_LABEL = orig_map
+    search_mod._ENUM_LABELS = orig_enum
 
 code, hits_back, _ = search_hits('洗澡')
 chk(any(h['type'] == 'care' for h in hits_back),
     '恢复映射后重新命中（对照可逆，非副作用）')
+code, hs_back, _ = search_hits('母乳')
+chk(any(h['type'] == 'feeding' for h in hs_back),
+    '恢复喂养映射后重新命中（对照可逆）')
 
 # ---------------------------------------------------------------------------
 # ④ 静态负向对照：抹掉实现行 → 静态判据必须转红（不是注释假阳性）
