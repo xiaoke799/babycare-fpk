@@ -15,7 +15,13 @@ from logger import get_logger
 from validators import MILK_FEEDING_TYPES, VALID_EARLY_LEARN_TYPES, validate_date
 import growth_utils
 import vaccine_utils
-from sleep_utils import SLEEP_DAY_EXPR
+from sleep_utils import (
+    SLEEP_DAY_EXPR,
+    galland_band,
+    evaluate_bisq,
+    night_wakes_from_sessions,
+    night_wakeful_gaps,
+)
 # 睡眠达标判定复用 ai_engine 的一套口径（SLEEP_GUIDELINES + ±2 小时容差），
 # 不在这里另立第二份参考值 —— 否则「睡眠分析」和「AI 睡眠洞察」会给出互相打架的结论。
 from ai_engine import SLEEP_GUIDELINES, get_age_months
@@ -1258,6 +1264,7 @@ def get_sleep_analysis(baby_id):
                   SUM(CASE WHEN is_nap = 1 THEN duration_minutes ELSE 0 END) as nap_total,
                   SUM(CASE WHEN COALESCE(is_nap, 0) = 0 THEN duration_minutes ELSE 0 END) as night_total,
                   MAX(CASE WHEN COALESCE(is_nap, 0) = 0 THEN duration_minutes ELSE 0 END) as longest_night,
+                  SUM(CASE WHEN COALESCE(is_nap, 0) = 0 THEN 1 ELSE 0 END) as night_sessions,
                   COUNT(*) as sessions,
                   AVG(CASE sleep_quality WHEN 'good' THEN 3
                                          WHEN 'normal' THEN 2
@@ -1268,6 +1275,19 @@ def get_sleep_analysis(baby_id):
            ORDER BY date""",
         (baby_id, start_date),
     ).fetchall()
+
+    # 夜觉段明细（算段间清醒近似 WASO）：只取夜觉，按入睡时间排
+    night_rows = db.execute(
+        f"""SELECT {SLEEP_DAY_EXPR} as date, start_time, end_time, duration_minutes
+           FROM sleep_records
+           WHERE baby_id = ? AND {SLEEP_DAY_EXPR} >= ? AND COALESCE(is_nap, 0) = 0
+           ORDER BY start_time""",
+        (baby_id, start_date),
+    ).fetchall()
+    night_by_day: dict[str, list[tuple]] = {}
+    for r in night_rows:
+        d = r["date"]
+        night_by_day.setdefault(d, []).append((r["start_time"] or "", r["end_time"] or ""))
 
     # 平均值统计（按睡眠日 wake-day 筛）
     stats = db.execute(
@@ -1326,6 +1346,10 @@ def get_sleep_analysis(baby_id):
     # 质量分数（1-3）翻成中文标签。映射只在这一处维护，前端直接用 label，
     # 免得前后端各存一份分数→文字的对照表、改了一边忘另一边。
     daily = rows_to_list(rows)
+    wake_days_with_data = 0
+    sum_wakes = 0
+    sum_wakeful = 0
+    sum_total_for_bisq = 0
     for d in daily:
         score = d.get("quality_score")
         # 别用 round()：Python 是「银行家舍入」，2.5 会舍成 2（偶数），
@@ -1333,20 +1357,43 @@ def get_sleep_analysis(baby_id):
         d["quality_label"] = (
             SLEEP_QUALITY_LABELS.get(int(score + 0.5), "") if score is not None else ""
         )
+        # 夜醒 = 夜觉段数 − 1；段间清醒 ≈ WASO（日记推导，家长对自主接觉偏漏报）
+        n_sessions = int(d.get("night_sessions") or 0)
+        d["night_wakes"] = night_wakes_from_sessions(n_sessions)
+        d["night_wakeful_min"] = night_wakeful_gaps(night_by_day.get(d.get("date") or "", []))
+        if (d.get("total") or 0) > 0:
+            wake_days_with_data += 1
+            sum_wakes += d["night_wakes"]
+            sum_wakeful += d["night_wakeful_min"]
+            sum_total_for_bisq += (d.get("total") or 0)
 
+    avg_wakes = (sum_wakes / wake_days_with_data) if wake_days_with_data else None
+    avg_wakeful = (sum_wakeful / wake_days_with_data) if wake_days_with_data else None
+    avg_total_min = (sum_total_for_bisq / wake_days_with_data) if wake_days_with_data else None
+    screening = evaluate_bisq(avg_wakes, avg_wakeful, avg_total_min)
     reference = _build_sleep_reference(db, baby_id, stats["sum_total"] or 0, days)
+    bands = galland_band(reference["age_months"] if reference else None)
 
     return jsonify({
         "success": True,
         "data": {
             "daily": daily,
             "reference": reference,
+            "screening": screening,
+            "bands": bands,
+            "convention": "wake-day",
             "averages": {
                 "avg_duration": round(stats["avg_duration"] or 0, 1),
                 "avg_nap": round(stats["avg_nap"] or 0, 1),
                 "avg_night": round(stats["avg_night"] or 0, 1),
+                "avg_night_wakes": round(avg_wakes, 2) if avg_wakes is not None else None,
+                "avg_night_wakeful_min": round(avg_wakeful, 0) if avg_wakeful is not None else None,
+                "avg_longest_night": round(
+                    (sum((d.get("longest_night") or 0) for d in daily) / wake_days_with_data)
+                    if wake_days_with_data else 0, 0),
                 "sum_total": stats["sum_total"] or 0,
                 "total_sessions": stats["total_sessions"] or 0,
+                "days_with_data": wake_days_with_data,
             },
             "quality_distribution": quality_map,
             "avg_bedtime": avg_bedtime_str,

@@ -204,6 +204,58 @@ w2 = d2.get("week") or {}
 chk((w2.get("avg_minutes") or 0) == 0 and (w2.get("days_with_record") or 0) == 0,
     "无记录时 avg=0 且 days_with_record=0", str(w2))
 
+print("=== I. 夜醒推导 + BISQ 筛查 + 分龄参考带 ===")
+# 新宝宝：昨晚被拆成 4 段短夜觉（夜醒 3 次）+ 24h 总睡眠偏短 → 应触发 BISQ
+with app.app_context():
+    db = get_db()
+    db.execute("INSERT INTO babies (name, birthday, gender) VALUES (?,?,?)",
+               ("筛宝宝", str(today - datetime.timedelta(days=300)), "boy"))  # ~10 月龄
+    bid3 = db.execute("SELECT last_insert_rowid() AS i FROM babies").fetchone()["i"]
+    # 5 段夜觉落在同一睡眠日（醒来日=今天）：段间 20 分钟清醒 → wakes=4 > 3，BISQ 夜醒命中
+    segs = [(f"{T} 00:00:00", f"{T} 01:00:00", 60),
+            (f"{T} 01:20:00", f"{T} 02:00:00", 40),
+            (f"{T} 02:20:00", f"{T} 03:00:00", 40),
+            (f"{T} 03:20:00", f"{T} 04:00:00", 40),
+            (f"{T} 04:20:00", f"{T} 05:00:00", 40)]
+    for s, e, m in segs:
+        db.execute(
+            "INSERT INTO sleep_records (baby_id, start_time, end_time, duration_minutes, is_nap)"
+            " VALUES (?,?,?,?,0)", (bid3, s, e, m))
+    db.commit()
+r = c.get(f"/api/babies/{bid3}/sleep-analysis?days=7").get_json()
+dd = (r or {}).get("data") or {}
+day_row = next((x for x in (dd.get("daily") or []) if x.get("date") == T), None)
+chk(day_row is not None and day_row.get("night_wakes") == 4,
+    "夜醒推导 = 夜觉段数-1 = 4", str(day_row))
+chk(day_row is not None and (day_row.get("night_wakeful_min") or 0) >= 50,
+    "段间清醒 ≈ WASO ≥50min", str(day_row and day_row.get("night_wakeful_min")))
+sc = dd.get("screening") or {}
+chk("night_wakes" in (sc.get("flags") or []), "BISQ 夜醒>3 命中", str(sc))
+chk("night_wakefulness" in (sc.get("flags") or []), "BISQ 夜醒清醒>1h 命中", str(sc))
+chk(sc.get("should_consult") is True, "BISQ should_consult=True", str(sc))
+chk("不是诊断" in (sc.get("note") or ""), "BISQ 文案声明不是诊断", sc.get("note"))
+bands = dd.get("bands") or {}
+chk(bands.get("total_h") and bands.get("who_24h"), "10 月龄有 Galland/WHO 参考带", str(bands.get("age_band")))
+chk(bands.get("age_band") == "7-11m", "10 月龄落在 7-11m 带", bands.get("age_band"))
+
+# 负向：单段长夜觉 + 充足小睡 → 不触发 BISQ
+with app.app_context():
+    db = get_db()
+    db.execute("INSERT INTO babies (name, birthday, gender) VALUES (?,?,?)",
+               ("好宝宝", str(today - datetime.timedelta(days=300)), "boy"))
+    bid4 = db.execute("SELECT last_insert_rowid() AS i FROM babies").fetchone()["i"]
+    db.execute(
+        "INSERT INTO sleep_records (baby_id, start_time, end_time, duration_minutes, is_nap)"
+        " VALUES (?,?,?,?,0)", (bid4, f"{Y} 20:00:00", f"{T} 06:00:00", 600))
+    db.execute(
+        "INSERT INTO sleep_records (baby_id, start_time, end_time, duration_minutes, is_nap)"
+        " VALUES (?,?,?,?,1)", (bid4, f"{T} 09:00:00", f"{T} 11:00:00", 120))
+    db.commit()
+r = c.get(f"/api/babies/{bid4}/sleep-analysis?days=7").get_json()
+sc2 = ((r or {}).get("data") or {}).get("screening") or {}
+chk(not (sc2.get("flags") or []), "充足睡眠不触发 BISQ", str(sc2))
+chk(sc2.get("should_consult") is False, "should_consult=False", str(sc2))
+
 print()
 if fails:
     print(f"FAIL {len(fails)} 项：")

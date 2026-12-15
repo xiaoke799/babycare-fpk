@@ -11934,7 +11934,8 @@ function loadSleepAnalysis() {
         const avgDuration = data.averages.avg_duration;
         const avgNap = data.averages.avg_nap;
         const avgNight = data.averages.avg_night;
-        const totalSessions = data.averages.total_sessions;
+        const avgLsp = data.averages.avg_longest_night || 0;
+        const avgWakes = data.averages.avg_night_wakes;
         const avgBedtime = data.avg_bedtime || '--';
 
         document.getElementById('sleepAnalysisStats').innerHTML = `
@@ -11943,12 +11944,12 @@ function loadSleepAnalysis() {
                 <span class="sleep-stat-label">平均总睡眠</span>
             </div>
             <div class="sleep-stat-card">
-                <span class="sleep-stat-value">${formatMinutes(avgNight)}</span>
-                <span class="sleep-stat-label">平均夜间睡眠</span>
+                <span class="sleep-stat-value">${formatMinutes(avgLsp)}</span>
+                <span class="sleep-stat-label">平均昨夜长觉</span>
             </div>
             <div class="sleep-stat-card">
-                <span class="sleep-stat-value">${formatMinutes(avgNap)}</span>
-                <span class="sleep-stat-label">平均小憩</span>
+                <span class="sleep-stat-value">${avgWakes == null ? '--' : avgWakes.toFixed(1)}</span>
+                <span class="sleep-stat-label">平均夜醒（次）</span>
             </div>
             <div class="sleep-stat-card">
                 <span class="sleep-stat-value">${avgBedtime}</span>
@@ -11974,18 +11975,19 @@ function loadSleepAnalysis() {
             </div>
         ` : '<p class="empty-tip">暂无质量数据</p>';
 
-        // 睡眠建议
+        // 睡眠建议：有 BISQ 筛查优先用筛查，没有数据就留白（不编「节律良好」）
+        const sc = data.screening || {};
         let tips = '';
-        if (avgDuration < 600 && data.days >= 3) {
-            tips = '💡 宝宝平均睡眠时间偏少，建议关注睡眠环境舒适度';
+        if (data.averages.days_with_data === 0) {
+            tips = '暂无足够睡眠记录，先记几天再看分析。';
+        } else if (sc.should_consult) {
+            tips = '📋 近几天有指标落在筛查提示区间（见上方提示卡），如持续担心，建议咨询儿保。';
         } else if (data.bedtime_variance && data.bedtime_variance > 60) {
             tips = '💡 入睡时间波动较大，建议建立规律的睡前程序';
         } else if (quality.poor > quality.good) {
             tips = '💡 睡眠质量较差的情况较多，注意观察是否有不适';
-        } else if (avgDuration >= 600 && avgDuration <= 960) {
-            tips = '✅ 宝宝睡眠状况良好，继续保持！';
         } else {
-            tips = '💡 继续记录睡眠数据，获取更精准的分析';
+            tips = '✅ 近几天未触发筛查提示，继续保持记录。';
         }
 
         document.getElementById('sleepPredictionContent').innerHTML = `
@@ -11998,6 +12000,7 @@ function loadSleepAnalysis() {
                 <p>${tips}</p>
             </div>
         `;
+        renderSleepScreening(data.screening, data.bands);
 
         // 绘制图表
         drawSleepChart(data.daily);
@@ -12013,6 +12016,8 @@ function loadSleepAnalysis() {
             const total = d.total || 0;
             const night = d.night_total || 0;
             const nap = d.nap_total || 0;
+            const lsp = d.longest_night || 0;
+            const wakes = d.night_wakes != null ? d.night_wakes : '--';
             const nightPct = total > 0 ? (night / total * 100) : 0;
             const napPct = total > 0 ? (nap / total * 100) : 0;
             const dateParts = d.date.split('-');
@@ -12029,6 +12034,7 @@ function loadSleepAnalysis() {
                         <div class="sleep-daily-nap" style="width: ${napPct}%"></div>
                     </div>
                     <span class="sleep-daily-total">${formatMinutes(total)}</span>
+                    <span class="sleep-daily-meta">长觉 ${formatMinutes(lsp)} · 夜醒 ${wakes}</span>
                     ${qualityLabel ? `<span class="sleep-daily-quality">${qualityLabel}</span>` : ''}
                 </div>
             `;
@@ -12139,6 +12145,60 @@ function renderSleepGoal(ref) {
         建议 ${suggested} 小时 · ${tail}</span>
         <span class="sleep-goal-sub">${escapeHtml(ageText)}参考${extra.length ? ' · ' + extra.join(' · ') : ''}</span>
     `;
+}
+
+/** BISQ 筛查提示 + Galland 分龄参考带。只提示不诊断；无数据留白。 */
+function renderSleepScreening(screening, bands) {
+    const host = document.getElementById('sleepPredictionContent');
+    if (!host) return;
+    // 插到 tips 之后：先由 loadSleepAnalysis 写入 quality+tips，再追加筛查卡
+    const wrap = document.createElement('div');
+    wrap.className = 'sleep-quality-section';
+    const sc = screening || {};
+    const flags = sc.flags || [];
+    const det = sc.details || {};
+    const flagLabel = {
+        night_wakes: `夜醒偏多（${det.night_wakes != null ? det.night_wakes : '?'} 次/晚）`,
+        night_wakefulness: `夜间清醒偏长（约 ${det.night_wakeful_min != null ? det.night_wakeful_min : '?'} 分钟）`,
+        short_total: `24h 总睡眠偏短（约 ${det.total_24h_min != null ? Math.round(det.total_24h_min / 6) / 10 : '?'} 小时）`,
+    };
+    let scHtml;
+    if (!sc || (det.night_wakes == null && det.total_24h_min == null)) {
+        scHtml = '<p class="empty-tip">暂无足够数据做筛查提示</p>';
+    } else if (flags.length) {
+        scHtml = `
+            <p class="sleep-bisq-warn">⚠️ ${flags.map(f => escapeHtml(flagLabel[f] || f)).join('；')}
+            —— 这是 BISQ 筛查提示，<strong>不是诊断</strong>。如持续担心，建议咨询儿保或儿童睡眠门诊。</p>
+            <p class="sleep-bisq-meta">参考：BISQ（Sadeh 2004）切点 · 夜醒>3 次 / 夜醒>1h / 24h<9h</p>
+        `;
+    } else {
+        scHtml = `<p class="sleep-bisq-ok">✅ 近几天未触发 BISQ 筛查提示（夜醒 ≤${'3'} 次、24h ≥9h 等）。</p>`;
+    }
+
+    let bandHtml = '';
+    if (bands) {
+        const t = bands.total_h || [];
+        const l = bands.lsp_h;
+        const w = bands.wakes;
+        const who = bands.who_24h || [];
+        const fmtBand = (arr) => (arr && arr.length === 3)
+            ? `${arr[0]}h（约 ${arr[1]}–${arr[2]}）` : '—';
+        bandHtml = `
+            <h4>分龄参考带（Galland 2012 · WHO/AASM）</h4>
+            <div class="sleep-bisq-meta">
+                24h 总睡眠 ${fmtBand(t)} · 指南 ${who.length === 2 ? who[0] + '–' + who[1] + 'h' : '—'}<br>
+                昨夜长觉 ${fmtBand(l)} · 夜醒 ${fmtBand(w)} 次
+            </div>
+            <p class="sleep-bisq-meta">参考带是群体统计，亚洲研究约短 1 小时/24h，<strong>不作硬阈值</strong>。</p>
+        `;
+    }
+
+    wrap.innerHTML = `
+        <h4>筛查与参考</h4>
+        ${scHtml}
+        ${bandHtml}
+    `;
+    host.appendChild(wrap);
 }
 
 function drawSleepPatternChart(patternData) {

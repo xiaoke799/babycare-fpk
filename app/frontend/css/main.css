@@ -4498,6 +4498,35 @@ body {
     line-height: 1.6;
 }
 
+.sleep-bisq-warn {
+    font-size: 12px;
+    color: var(--text-primary);
+    line-height: 1.6;
+    background: var(--bg-color);
+    border-left: 3px solid var(--warning-color, #f39c12);
+    padding: 8px 10px;
+    border-radius: 6px;
+}
+
+.sleep-bisq-ok {
+    font-size: 12px;
+    color: var(--text-secondary);
+    line-height: 1.6;
+}
+
+.sleep-bisq-meta {
+    font-size: 11px;
+    color: var(--text-secondary);
+    line-height: 1.5;
+    margin-top: 6px;
+}
+
+.sleep-daily-meta {
+    font-size: 10px;
+    color: var(--text-secondary);
+    white-space: nowrap;
+}
+
 .sleep-daily-quality {
     font-size: 10px;
     padding: 2px 6px;
