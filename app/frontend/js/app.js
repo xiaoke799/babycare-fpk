@@ -658,7 +658,9 @@ function initMascot() {
         const diapersWeek = pick(diaperRes) || [];
         const growthList = pick(growthRes) || [];
         const dayOf = t => String(t || '').slice(0, 10);
-        const sleeps = sleepsWeek.filter(r => dayOf(r.start_time) === today);
+        // 睡眠日 = wake-day（与后端 sleep_utils 同口径）：整觉归醒来日
+        const sleepDayOf = r => dayOf(r.end_time || r.start_time);
+        const sleeps = sleepsWeek.filter(r => sleepDayOf(r) === today);
         const diapers = diapersWeek.filter(r => dayOf(r.change_time) === today);
         const todayFed = feeding.today || {};
         let feedCount = 0, feedAmount = 0;
@@ -967,7 +969,7 @@ function initMascot() {
                 cardRow('参考', sleepRefHours(s.baby?.age_months ?? 0)),
             ];
             return {
-                title: '今日睡眠' + (s.sleepMinToday ? ' · ' + fmtDuration(s.sleepMinToday) : ''),
+                title: '今日睡眠' + (s.sleepMinToday ? ' · ' + fmtDuration(s.sleepMinToday) : '') + '（含昨夜）',
                 html: cardGrid(rows),
             };
         },
@@ -4621,7 +4623,8 @@ function loadSleepPage() {
     bindSleepPageControls();
 }
 
-/** 顶部统计栏：今日次数 / 总时长 / 夜间 / 小憩 / 距上次（走 /stats，前端不再全量自己算） */
+/** 顶部统计栏：今日次数 / 总时长 / 昨夜长觉 / 小憩 / 距上次（走 /stats，前端不再全量自己算）
+ *  日归属 wake-day：昨夜长觉+今日小憩都算「今日」 */
 function loadSleepStats() {
     api(`/api/babies/${App.currentBaby}/sleep/stats`).then(res => {
         if (!res.success) return;
@@ -11584,7 +11587,7 @@ function generateShareCard() {
         const statsY = 260;
         const statItems = [
             { icon: '', value: data.today_feeding.count, label: '今日喂奶', unit: '次' },
-            { icon: '', value: data.today_sleep.total_minutes, label: '今日睡眠', unit: '分钟' },
+            { icon: '', value: data.today_sleep.total_minutes, label: '今日睡眠·含昨夜', unit: '分钟' },
             { icon: '', value: data.today_diaper.count, label: '今日换尿布', unit: '次' },
             { icon: '', value: data.latest_growth ? data.latest_growth.weight : '--', label: '最新体重', unit: 'kg' }
         ];

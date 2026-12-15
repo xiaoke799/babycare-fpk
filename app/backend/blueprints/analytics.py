@@ -15,6 +15,7 @@ from logger import get_logger
 from validators import MILK_FEEDING_TYPES, VALID_EARLY_LEARN_TYPES, validate_date
 import growth_utils
 import vaccine_utils
+from sleep_utils import SLEEP_DAY_EXPR
 # 睡眠达标判定复用 ai_engine 的一套口径（SLEEP_GUIDELINES + ±2 小时容差），
 # 不在这里另立第二份参考值 —— 否则「睡眠分析」和「AI 睡眠洞察」会给出互相打架的结论。
 from ai_engine import SLEEP_GUIDELINES, get_age_months
@@ -561,7 +562,8 @@ def today_summary(baby_id):
                 "SELECT COUNT(*) FROM diaper_records WHERE baby_id=? AND substr(change_time,1,10)=?",
                 (baby_id, today)),
             "sleep_minutes": _one(
-                "SELECT COALESCE(SUM(duration_minutes),0) FROM sleep_records WHERE baby_id=? AND substr(start_time,1,10)=?",
+                f"SELECT COALESCE(SUM(duration_minutes),0) FROM sleep_records"
+                f" WHERE baby_id=? AND {SLEEP_DAY_EXPR}=?",
                 (baby_id, today)),
             "latest_growth": dict(growth) if growth else None,
         },
@@ -591,8 +593,9 @@ def get_dashboard(baby_id):
         ).fetchone()
 
         sleep = db.execute(
-            """SELECT COALESCE(SUM(duration_minutes), 0) as total_minutes
-               FROM sleep_records WHERE baby_id = ? AND start_time >= ? AND start_time < ?""",
+            f"""SELECT COALESCE(SUM(duration_minutes), 0) as total_minutes
+               FROM sleep_records WHERE baby_id = ?
+                 AND {SLEEP_DAY_EXPR} >= ? AND {SLEEP_DAY_EXPR} < ?""",
             (baby_id, today, tomorrow),
         ).fetchone()
 
@@ -1018,10 +1021,12 @@ def get_yearly_report(baby_id):
         """时间列既有日期也有时间戳，统一用 date() 比较"""
         return "date({}) >= ? AND date({}) < ?".format(time_col, time_col)
 
-    def _sum(table, col, time_col):
+    def _sum(table, col, time_col, day_expr=None):
+        """求和。day_expr 覆盖默认 date(time_col) —— 睡眠按 wake-day 归日。"""
         try:
+            where = f"{day_expr} >= ? AND {day_expr} < ?" if day_expr else _range_where(time_col)
             q = ("SELECT SUM({}) AS s FROM {} WHERE baby_id = ? AND {}").format(
-                col, table, _range_where(time_col))
+                col, table, where)
             row = db.execute(q, (baby_id, y + "-01-01", next_y + "-01-01")).fetchone()
             return row["s"] or 0
         except Exception as e:
@@ -1030,8 +1035,17 @@ def get_yearly_report(baby_id):
 
     feeding_count = _count_in_year(db, "feeding_records", "start_time", year, baby_id)
     feeding_ml = round(float(_sum("feeding_records", "amount", "start_time") or 0))
-    sleep_count = _count_in_year(db, "sleep_records", "start_time", year, baby_id)
-    sleep_minutes = _sum("sleep_records", "duration_minutes", "start_time")
+    # 睡眠按 wake-day 计入年：12-31 23:00→01-01 03:00 的整觉算进新年第一天
+    try:
+        sleep_count = db.execute(
+            f"SELECT COUNT(*) AS c FROM sleep_records WHERE baby_id = ? "
+            f"AND CAST(strftime('%Y', {SLEEP_DAY_EXPR}) AS INTEGER) = ?",
+            (baby_id, year),
+        ).fetchone()["c"] or 0
+    except Exception as e:
+        logger.warning("年度睡眠计数跳过：%s", e)
+        sleep_count = 0
+    sleep_minutes = _sum("sleep_records", "duration_minutes", "start_time", day_expr=SLEEP_DAY_EXPR)
     sleep_hours = round(float(sleep_minutes or 0) / 60, 1)
     diaper_count = _count_in_year(db, "diaper_records", "change_time", year, baby_id)
     diary_count = _count_in_year(db, "diary_entries", "entry_date", year, baby_id)
@@ -1240,45 +1254,46 @@ def get_sleep_analysis(baby_id):
     # SQLite 对非数字文本一律按 0 参与聚合，AVG(sleep_quality) 恒等于 0，
     # 前端再拿 0 去查标签表就永远查不到 —— 「睡眠质量」一直显示不出来。
     rows = db.execute(
-        """SELECT date(start_time) as date, SUM(duration_minutes) as total,
+        f"""SELECT {SLEEP_DAY_EXPR} as date, SUM(duration_minutes) as total,
                   SUM(CASE WHEN is_nap = 1 THEN duration_minutes ELSE 0 END) as nap_total,
                   SUM(CASE WHEN COALESCE(is_nap, 0) = 0 THEN duration_minutes ELSE 0 END) as night_total,
+                  MAX(CASE WHEN COALESCE(is_nap, 0) = 0 THEN duration_minutes ELSE 0 END) as longest_night,
                   COUNT(*) as sessions,
                   AVG(CASE sleep_quality WHEN 'good' THEN 3
                                          WHEN 'normal' THEN 2
                                          WHEN 'poor' THEN 1 END) as quality_score
            FROM sleep_records
-           WHERE baby_id = ? AND date(start_time) >= ?
-           GROUP BY date(start_time)
+           WHERE baby_id = ? AND {SLEEP_DAY_EXPR} >= ?
+           GROUP BY date
            ORDER BY date""",
         (baby_id, start_date),
     ).fetchall()
 
-    # 平均值统计
+    # 平均值统计（按睡眠日 wake-day 筛）
     stats = db.execute(
-        """SELECT AVG(duration_minutes) as avg_duration,
+        f"""SELECT AVG(duration_minutes) as avg_duration,
                   AVG(CASE WHEN is_nap = 1 THEN duration_minutes ELSE NULL END) as avg_nap,
                   AVG(CASE WHEN COALESCE(is_nap, 0) = 0 THEN duration_minutes ELSE NULL END) as avg_night,
                   SUM(duration_minutes) as sum_total,
                   COUNT(*) as total_sessions
-           FROM sleep_records WHERE baby_id = ? AND date(start_time) >= ?""",
+           FROM sleep_records WHERE baby_id = ? AND {SLEEP_DAY_EXPR} >= ?""",
         (baby_id, start_date),
     ).fetchone()
 
     # 睡眠质量分布
     quality_dist = db.execute(
-        """SELECT sleep_quality, COUNT(*) as count
+        f"""SELECT sleep_quality, COUNT(*) as count
            FROM sleep_records
-           WHERE baby_id = ? AND date(start_time) >= ? AND sleep_quality IS NOT NULL
+           WHERE baby_id = ? AND {SLEEP_DAY_EXPR} >= ? AND sleep_quality IS NOT NULL
            GROUP BY sleep_quality""",
         (baby_id, start_date),
     ).fetchall()
 
-    # 入睡时间分析（夜间睡眠）
+    # 入睡时间分析（夜间睡眠）——入睡钟点仍看 start_time，但样本按睡眠日圈
     bedtime_stats = db.execute(
-        """SELECT AVG(CAST(strftime('%H', start_time) AS INTEGER) * 60 + CAST(strftime('%M', start_time) AS INTEGER)) as avg_bedtime_minutes
+        f"""SELECT AVG(CAST(strftime('%H', start_time) AS INTEGER) * 60 + CAST(strftime('%M', start_time) AS INTEGER)) as avg_bedtime_minutes
            FROM sleep_records
-           WHERE baby_id = ? AND date(start_time) >= ? AND COALESCE(is_nap, 0) = 0 AND start_time IS NOT NULL""",
+           WHERE baby_id = ? AND {SLEEP_DAY_EXPR} >= ? AND COALESCE(is_nap, 0) = 0 AND start_time IS NOT NULL""",
         (baby_id, start_date),
     ).fetchone()
 
@@ -1286,9 +1301,9 @@ def get_sleep_analysis(baby_id):
     bedtime_variance = None
     if bedtime_stats and bedtime_stats["avg_bedtime_minutes"]:
         bedtime_rows = db.execute(
-            """SELECT CAST(strftime('%H', start_time) AS INTEGER) * 60 + CAST(strftime('%M', start_time) AS INTEGER) as bedtime_minutes
+            f"""SELECT CAST(strftime('%H', start_time) AS INTEGER) * 60 + CAST(strftime('%M', start_time) AS INTEGER) as bedtime_minutes
                FROM sleep_records
-               WHERE baby_id = ? AND date(start_time) >= ? AND COALESCE(is_nap, 0) = 0 AND start_time IS NOT NULL""",
+               WHERE baby_id = ? AND {SLEEP_DAY_EXPR} >= ? AND COALESCE(is_nap, 0) = 0 AND start_time IS NOT NULL""",
             (baby_id, start_date),
         ).fetchall()
         if bedtime_rows and len(bedtime_rows) > 1:
@@ -1381,11 +1396,14 @@ def get_pattern_data(baby_id, pattern_type):
         return jsonify({"success": True, "data": data, "type": "feeding"})
 
     elif pattern_type == "sleep":
+        # 24h 节律按入睡钟点分桶（这是对的），但样本窗口按睡眠日 wake-day 圈：
+        # 昨晚 23:00 入睡、今早 03:00 醒的那觉，钟点落在 23 点桶，日子算今天。
         start_date = (datetime.date.today() - datetime.timedelta(days=days - 1)).strftime("%Y-%m-%d")
+        end_exclusive = (datetime.date.today() + datetime.timedelta(days=1)).strftime("%Y-%m-%d")
         records = db.execute(
-            """SELECT start_time, end_time, duration_minutes, is_nap FROM sleep_records
-               WHERE baby_id = ? AND start_time >= ?""",
-            (baby_id, start_date),
+            f"""SELECT start_time, end_time, duration_minutes, is_nap FROM sleep_records
+               WHERE baby_id = ? AND {SLEEP_DAY_EXPR} >= ? AND {SLEEP_DAY_EXPR} < ?""",
+            (baby_id, start_date, end_exclusive),
         ).fetchall()
         hourly = {h: {"nap": 0, "night": 0, "count": 0} for h in range(24)}
         for r in records:
@@ -1421,8 +1439,8 @@ def get_sleep_prediction(baby_id):
     today = datetime.date.today()
     start_date = (today - datetime.timedelta(days=13)).strftime("%Y-%m-%d")
     records = db.execute(
-        """SELECT start_time, end_time, duration_minutes, is_nap FROM sleep_records
-           WHERE baby_id = ? AND date(start_time) >= ?
+        f"""SELECT start_time, end_time, duration_minutes, is_nap FROM sleep_records
+           WHERE baby_id = ? AND {SLEEP_DAY_EXPR} >= ?
            ORDER BY start_time DESC""",
         (baby_id, start_date),
     ).fetchall()
@@ -1545,8 +1563,8 @@ def get_periodic_report(baby_id):
                 f" AND feeding_type IN {MILK_TYPES_SQL}",
                 (baby_id, s, e)) or 0)),
             "sleep_minutes": int(float(_scalar(
-                "SELECT SUM(duration_minutes) FROM sleep_records WHERE baby_id = ?"
-                " AND start_time >= ? AND start_time < ?",
+                f"SELECT SUM(duration_minutes) FROM sleep_records WHERE baby_id = ?"
+                f" AND {SLEEP_DAY_EXPR} >= ? AND {SLEEP_DAY_EXPR} < ?",
                 (baby_id, s, e)) or 0)),
             "diaper_count": int(_scalar(
                 "SELECT COUNT(*) FROM diaper_records WHERE baby_id = ?"
@@ -1592,8 +1610,8 @@ def get_periodic_report(baby_id):
         sleep_by_day = {
             (r[0] or ''): float(r[1] or 0)
             for r in db.execute(
-                "SELECT date(start_time) d, SUM(duration_minutes) v FROM sleep_records"
-                " WHERE baby_id = ? AND start_time >= ? AND start_time < ?"
+                f"SELECT {SLEEP_DAY_EXPR} d, SUM(duration_minutes) v FROM sleep_records"
+                f" WHERE baby_id = ? AND {SLEEP_DAY_EXPR} >= ? AND {SLEEP_DAY_EXPR} < ?"
                 " GROUP BY d", (baby_id, s_cur, e_cur)).fetchall()
         }
         for i in range((end - start).days):

@@ -69,7 +69,8 @@ def get_clinic_summary(baby_id):
     ).fetchone()[0]
 
     sleep_total = db.execute(
-        'SELECT COALESCE(SUM(duration_minutes), 0) FROM sleep_records WHERE baby_id = ? AND date(start_time) >= ?',
+        'SELECT COALESCE(SUM(duration_minutes), 0) FROM sleep_records'
+        ' WHERE baby_id = ? AND date(COALESCE(end_time, start_time)) >= ?',
         (baby_id, week_ago)
     ).fetchone()[0]
 

@@ -21,6 +21,7 @@ from validators import (
     validate_date,
     as_flag, VALID_SLEEP_QUALITY, NOTE_MAX_LENGTH,
 )
+from sleep_utils import SLEEP_DAY_EXPR
 
 bp = Blueprint("sleep", __name__)
 
@@ -250,25 +251,35 @@ def update_sleep_record(baby_id, record_id):
 
 @bp.route("/api/babies/<int:baby_id>/sleep/stats", methods=["GET"])
 def get_sleep_stats(baby_id):
-    """获取睡眠统计（今日 / 近 7 天），避免前端拉全量自己算"""
+    """获取睡眠统计（今日 / 近 7 天），避免前端拉全量自己算。
+
+    日归属走 wake-day（sleep_utils.SLEEP_DAY_EXPR）：夜间长觉归醒来日。
+    「今日」= 昨夜长觉 + 今日小睡；23:00→次日 03:00 的 4 小时记在今天，不记昨天。
+    """
     db = get_db()
     today = datetime.date.today().strftime("%Y-%m-%d")
     week_start = (datetime.date.today() - datetime.timedelta(days=6)).strftime("%Y-%m-%d")
+    day_after_today = (datetime.date.today() + datetime.timedelta(days=1)).strftime("%Y-%m-%d")
+    day_after_week = (datetime.date.today() + datetime.timedelta(days=1)).strftime("%Y-%m-%d")
 
-    def _agg(since):
+    def _agg(day_from, day_to_exclusive):
+        """按睡眠日区间 [day_from, day_to_exclusive) 聚合。"""
         rows = db.execute(
-            """SELECT COUNT(*) AS count,
+            f"""SELECT COUNT(*) AS count,
                       COALESCE(SUM(duration_minutes), 0) AS total,
                       COALESCE(SUM(CASE WHEN is_nap = 1 THEN duration_minutes ELSE 0 END), 0) AS nap,
-                      COALESCE(SUM(CASE WHEN is_nap = 0 THEN duration_minutes ELSE 0 END), 0) AS night
-               FROM sleep_records WHERE baby_id = ? AND substr(start_time, 1, 10) >= ?""",
-            (baby_id, since),
+                      COALESCE(SUM(CASE WHEN COALESCE(is_nap, 0) = 0 THEN duration_minutes ELSE 0 END), 0) AS night,
+                      COALESCE(MAX(CASE WHEN COALESCE(is_nap, 0) = 0 THEN duration_minutes ELSE 0 END), 0) AS longest_night
+               FROM sleep_records
+               WHERE baby_id = ? AND {SLEEP_DAY_EXPR} >= ? AND {SLEEP_DAY_EXPR} < ?""",
+            (baby_id, day_from, day_to_exclusive),
         ).fetchone()
         return {
             "count": rows["count"],
             "total_minutes": rows["total"],
             "nap_minutes": rows["nap"],
             "night_minutes": rows["night"],
+            "longest_night_minutes": rows["longest_night"],
         }
 
     last_row = db.execute(
@@ -284,19 +295,20 @@ def get_sleep_stats(baby_id):
             # 负数 = 记了未来的时间，前端显示成 '--'，这里不偷偷抹平
             minutes_since_last = int((datetime.datetime.now() - last_dt).total_seconds() // 60)
 
-    # 近 7 天平均：只统计有记录的天，没记录的天不算进去
+    # 近 7 天平均：只统计有记录的天，没记录的天不算进去；「有记录的日子」= 睡眠日
     days_with_record = db.execute(
-        "SELECT COUNT(DISTINCT substr(start_time, 1, 10)) FROM sleep_records "
-        "WHERE baby_id = ? AND substr(start_time, 1, 10) >= ?",
-        (baby_id, week_start),
+        f"SELECT COUNT(DISTINCT {SLEEP_DAY_EXPR}) FROM sleep_records "
+        f"WHERE baby_id = ? AND {SLEEP_DAY_EXPR} >= ? AND {SLEEP_DAY_EXPR} < ?",
+        (baby_id, week_start, day_after_week),
     ).fetchone()[0]
-    week = _agg(week_start)
+    week = _agg(week_start, day_after_week)
     week["days_with_record"] = days_with_record
     week["avg_minutes"] = round(week["total_minutes"] / days_with_record) if days_with_record else 0
 
     return jsonify({"success": True, "data": {
-        "today": _agg(today),
+        "today": _agg(today, day_after_today),
         "week": week,
         "last_time": last_time,
         "minutes_since_last": minutes_since_last,
+        "day_convention": "wake-day",
     }})

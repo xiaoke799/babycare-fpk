@@ -21,6 +21,7 @@ import growth_utils
 import utils as _utils
 from validators import MILK_FEEDING_TYPES
 import vaccine_utils
+from sleep_utils import SLEEP_DAY_EXPR
 
 logger = logging.getLogger(__name__)
 
@@ -402,9 +403,13 @@ def analyze_sleep(baby, sleep_records):
         })
         return insights
 
-    # 近7天统计
+    # 近7天统计（按睡眠日 wake-day：整觉归醒来日，与 sleep_utils 同口径）
     week_ago = (datetime.datetime.now() - datetime.timedelta(days=7)).strftime('%Y-%m-%d')
-    recent = [r for r in sleep_records if r.get('start_time', '')[:10] >= week_ago]
+
+    def _wake_day(r):
+        return (r.get('end_time') or r.get('start_time') or '')[:10]
+
+    recent = [r for r in sleep_records if _wake_day(r) >= week_ago]
 
     if recent:
         total_minutes = sum(r.get('duration_minutes', 0) or 0 for r in recent)
@@ -821,7 +826,7 @@ def _answer_sleep(question, db, baby_id, baby_context=None):
         try:
             week_ago = (datetime.datetime.now() - datetime.timedelta(days=7)).strftime('%Y-%m-%d')
             rows = db.execute(
-                'SELECT * FROM sleep_records WHERE baby_id = ? AND date(start_time) >= ? ORDER BY start_time DESC',
+                f'SELECT * FROM sleep_records WHERE baby_id = ? AND {SLEEP_DAY_EXPR} >= ? ORDER BY start_time DESC',
                 (baby_id, week_ago)
             ).fetchall()
             records = [dict(r) for r in rows]
@@ -1166,7 +1171,7 @@ def _answer_query_sleep(db, baby_id, baby_context=None):
         name = (baby_context or {}).get('name', '宝宝')
         week_ago = (datetime.datetime.now() - datetime.timedelta(days=7)).strftime('%Y-%m-%d')
         rows = db.execute(
-            'SELECT * FROM sleep_records WHERE baby_id = ? AND date(start_time) >= ? ORDER BY start_time DESC LIMIT 50',
+            f'SELECT * FROM sleep_records WHERE baby_id = ? AND {SLEEP_DAY_EXPR} >= ? ORDER BY start_time DESC LIMIT 50',
             (baby_id, week_ago)
         ).fetchall()
         records = [dict(r) for r in rows]
@@ -2427,9 +2432,10 @@ def _generate_period_report(db, baby_id, days, period_name):
         }
 
     # === 睡眠数据 ===
+    # 日归属 wake-day：整觉归醒来日；SQL 同 sleep_utils.SLEEP_DAY_EXPR
     sleep_period = db.execute(
-        """SELECT * FROM sleep_records WHERE baby_id = ?
-           AND date(start_time) >= ? ORDER BY start_time""",
+        f"""SELECT * FROM sleep_records WHERE baby_id = ?
+           AND {SLEEP_DAY_EXPR} >= ? ORDER BY start_time""",
         (baby_id, start_str)
     ).fetchall()
     sleep_list = [dict(r) for r in sleep_period]
