@@ -12,10 +12,11 @@
 import datetime
 import csv
 import io
+import math
 from flask import Blueprint, request, jsonify, Response
 
 from utils import get_db, row_to_dict, rows_to_list, normalize_author, json_body
-from validators import (validate_date, validate_enum, validate_text_length,
+from validators import (validate_date, validate_enum, validate_text_length, as_text, as_flag,
                         NOTE_MAX_LENGTH, NAME_MAX_LENGTH)
 
 bp = Blueprint("vaccines", __name__)
@@ -29,9 +30,9 @@ VALID_REACTION_SEVERITY = {"none", "mild", "moderate", "severe"}
 # 疫苗日期列（纯日期语义，走 validate_date 而不是 validate_datetime）
 _VACCINE_DATE_FIELDS = ('scheduled_date', 'actual_date', 'next_dose_date',
                         'antibody_test_date')
-# 短文本列（名称/厂家/批号/医院/医生/部位）
+# 短文本列（名称/厂家/批号/医院/医生/部位/抗体结果）
 _VACCINE_SHORT_FIELDS = ('manufacturer', 'batch_number', 'hospital', 'doctor',
-                         'injection_site')
+                         'injection_site', 'antibody_result')
 # 长文本列（反应详情/备注）
 _VACCINE_LONG_FIELDS = ('reaction_detail', 'note')
 
@@ -47,16 +48,19 @@ def _validate_vaccine_payload(data, require_name=True):
     """
     if not isinstance(data, dict):
         return None, '无效数据'
-    if require_name and not (data.get('vaccine_name') or '').strip():
-        return None, '请填写疫苗名称'
 
     clean = {}
 
-    if 'vaccine_name' in data:
-        ok, v, err = validate_text_length(data.get('vaccine_name'), NAME_MAX_LENGTH, '疫苗名称')
+    if 'vaccine_name' in data or require_name:
+        # 旧代码 `(data.get('vaccine_name') or '').strip()` 遇 list 直接 AttributeError 500
+        ok, name, nerr = as_text(data.get('vaccine_name'), '疫苗名称', max_length=NAME_MAX_LENGTH)
         if not ok:
-            return None, err
-        clean['vaccine_name'] = v
+            return None, nerr
+        name = name.strip()
+        if not name:
+            return None, '请填写疫苗名称'
+        if 'vaccine_name' in data:
+            clean['vaccine_name'] = name
 
     if 'vaccine_type' in data or require_name:
         ok, v, err = validate_enum(data.get('vaccine_type', 'free'), VALID_VACCINE_TYPES, '疫苗类型')
@@ -65,10 +69,16 @@ def _validate_vaccine_payload(data, require_name=True):
         clean['vaccine_type'] = v or 'free'
 
     if 'dose_number' in data:
+        raw_dose = data.get('dose_number')
+        # float("inf") 走 int() 抛的是 OverflowError 而不是 ValueError；
+        # 2.5 之类的小数以前被 int() 静默截成 2 —— 「第 2.5 剂」不该变成第 2 剂
         try:
-            dose = int(data.get('dose_number'))
+            dose_f = float(raw_dose)
         except (TypeError, ValueError):
             return None, '剂次必须为整数'
+        if not math.isfinite(dose_f) or dose_f != int(dose_f):
+            return None, '剂次必须为整数'
+        dose = int(dose_f)
         if dose < 1 or dose > 20:
             return None, '剂次需在 1-20 之间'
         clean['dose_number'] = dose
@@ -96,7 +106,10 @@ def _validate_vaccine_payload(data, require_name=True):
         clean['reaction_severity'] = v or 'none'
 
     if 'has_reaction' in data or require_name:
-        clean['has_reaction'] = 1 if data.get('has_reaction') else 0
+        ok, has_reaction, herr = as_flag(data.get('has_reaction'), '不良反应标记')
+        if not ok:
+            return None, herr
+        clean['has_reaction'] = has_reaction
 
     for f in _VACCINE_SHORT_FIELDS:
         if f in data or require_name:
@@ -125,6 +138,7 @@ _DATE_LABELS = {
     'hospital': '接种单位',
     'doctor': '医生',
     'injection_site': '接种部位',
+    'antibody_result': '抗体检测结果',
 }
 
 
@@ -689,13 +703,16 @@ def vaccine_schedule(baby_id):
     db = get_db()
     baby = db.execute('SELECT birthday FROM babies WHERE id = ?', (baby_id,)).fetchone()
     if baby and baby['birthday']:
-        birth = datetime.datetime.strptime(baby['birthday'], '%Y-%m-%d')
-        # 日期按**精确天数**推进（与 health_records 的疫苗计划同口径）
-        for v in standard_schedule:
-            v['scheduled_date'] = (birth + datetime.timedelta(days=v['scheduled_days'])).strftime('%Y-%m-%d')
-            v['scheduled_age_display'] = _format_age_display(v['scheduled_age_months'])
-        for v in recommended:
-            v['scheduled_date'] = (birth + datetime.timedelta(days=v['scheduled_days'])).strftime('%Y-%m-%d')
-            v['scheduled_age_display'] = _format_age_display(v['scheduled_age_months'])
+        try:
+            birth = datetime.datetime.strptime(baby['birthday'], '%Y-%m-%d')
+            # 日期按**精确天数**推进（与 health_records 的疫苗计划同口径）
+            for v in standard_schedule:
+                v['scheduled_date'] = (birth + datetime.timedelta(days=v['scheduled_days'])).strftime('%Y-%m-%d')
+                v['scheduled_age_display'] = _format_age_display(v['scheduled_age_months'])
+            for v in recommended:
+                v['scheduled_date'] = (birth + datetime.timedelta(days=v['scheduled_days'])).strftime('%Y-%m-%d')
+                v['scheduled_age_display'] = _format_age_display(v['scheduled_age_months'])
+        except (ValueError, TypeError, OverflowError):
+            return jsonify({'success': False, 'message': '宝宝出生日期无效或超出可计算范围'}), 400
 
     return jsonify({'success': True, 'standard': standard_schedule, 'recommended': recommended})

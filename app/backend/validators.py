@@ -8,6 +8,7 @@
 """
 
 import datetime
+import math
 
 # ==================== 数值范围定义 ====================
 
@@ -90,82 +91,99 @@ CONTENT_MAX_LENGTH = 5000   # 日记/描述字段
 NAME_MAX_LENGTH = 100       # 名称字段
 
 
+
+def _to_finite_float(value):
+    """转有限浮点数；非数字 / NaN / ±Infinity 一律返回 None。
+
+    为什么必须单独拦：只写 `if v < MIN or v > MAX` 时 NaN 与任何数比较都是 False，
+    于是 "nan" 一路过闸写进库里 —— sqlite 把 NaN 存成 NULL（数值静默丢失），
+    而 POST 回显的 jsonify 会吐出字面量 NaN（浏览器 JSON.parse 直接抛错，
+    记录其实已经写进去了，用户一刷新才发现/或重复提交）。Infinity 同理会把
+    整个列表接口的 JSON 变成不可解析，或让求和/排序变成 inf。
+
+    `float("inf")` 会被区间判断拦住，但 `int(float("inf"))` 抛的是 OverflowError
+    而不是 ValueError —— 所以这里统一先判 isfinite，转换点不再各自 try。
+    """
+    try:
+        v = float(value)
+    except (ValueError, TypeError):
+        return None
+    if not math.isfinite(v):
+        return None
+    return v
+
+
 def validate_amount(value, field_name="奶量"):
     """验证奶量/食物量"""
     if value is None:
         return True, None, None
-    try:
-        v = float(value)
-        if v < AMOUNT_MIN or v > AMOUNT_MAX:
-            return False, None, f"{field_name}需在 {AMOUNT_MIN}-{AMOUNT_MAX}ml 之间"
-        return True, v, None
-    except (ValueError, TypeError):
+    v = _to_finite_float(value)
+    if v is None:
         return False, None, f"{field_name}必须为数字"
+    if v < AMOUNT_MIN or v > AMOUNT_MAX:
+        return False, None, f"{field_name}需在 {AMOUNT_MIN}-{AMOUNT_MAX}ml 之间"
+    return True, v, None
 
 
 def validate_height(value, field_name="身高"):
     """验证身高"""
     if value is None:
         return True, None, None
-    try:
-        v = float(value)
-        if v < HEIGHT_MIN or v > HEIGHT_MAX:
-            return False, None, f"{field_name}需在 {HEIGHT_MIN}-{HEIGHT_MAX}cm 之间"
-        return True, v, None
-    except (ValueError, TypeError):
+    v = _to_finite_float(value)
+    if v is None:
         return False, None, f"{field_name}必须为数字"
+    if v < HEIGHT_MIN or v > HEIGHT_MAX:
+        return False, None, f"{field_name}需在 {HEIGHT_MIN}-{HEIGHT_MAX}cm 之间"
+    return True, v, None
 
 
 def validate_weight(value, field_name="体重"):
     """验证体重"""
     if value is None:
         return True, None, None
-    try:
-        v = float(value)
-        if v < WEIGHT_MIN or v > WEIGHT_MAX:
-            return False, None, f"{field_name}需在 {WEIGHT_MIN}-{WEIGHT_MAX}kg 之间"
-        return True, v, None
-    except (ValueError, TypeError):
+    v = _to_finite_float(value)
+    if v is None:
         return False, None, f"{field_name}必须为数字"
+    if v < WEIGHT_MIN or v > WEIGHT_MAX:
+        return False, None, f"{field_name}需在 {WEIGHT_MIN}-{WEIGHT_MAX}kg 之间"
+    return True, v, None
 
 
 def validate_bmi(value, field_name="BMI"):
     """验证 BMI"""
     if value is None:
         return True, None, None
-    try:
-        v = float(value)
-        if v < BMI_MIN or v > BMI_MAX:
-            return False, None, f"{field_name}需在 {BMI_MIN}-{BMI_MAX} 之间"
-        return True, v, None
-    except (ValueError, TypeError):
+    v = _to_finite_float(value)
+    if v is None:
         return False, None, f"{field_name}必须为数字"
+    if v < BMI_MIN or v > BMI_MAX:
+        return False, None, f"{field_name}需在 {BMI_MIN}-{BMI_MAX} 之间"
+    return True, v, None
 
 
 def validate_head_circumference(value, field_name="头围"):
     """验证头围"""
     if value is None:
         return True, None, None
-    try:
-        v = float(value)
-        if v < HEAD_CIRC_MIN or v > HEAD_CIRC_MAX:
-            return False, None, f"{field_name}需在 {HEAD_CIRC_MIN}-{HEAD_CIRC_MAX}cm 之间"
-        return True, v, None
-    except (ValueError, TypeError):
+    v = _to_finite_float(value)
+    if v is None:
         return False, None, f"{field_name}必须为数字"
+    if v < HEAD_CIRC_MIN or v > HEAD_CIRC_MAX:
+        return False, None, f"{field_name}需在 {HEAD_CIRC_MIN}-{HEAD_CIRC_MAX}cm 之间"
+    return True, v, None
 
 
 def validate_duration(value, field_name="时长"):
     """验证时长（分钟）"""
     if value is None:
         return True, None, None
-    try:
-        v = int(float(value))
-        if v < DURATION_MIN or v > DURATION_MAX:
-            return False, None, f"{field_name}需在 {DURATION_MIN}-{DURATION_MAX} 分钟之间"
-        return True, v, None
-    except (ValueError, TypeError):
+    f = _to_finite_float(value)
+    if f is None:
         return False, None, f"{field_name}必须为整数"
+    v = int(f)
+    if v < DURATION_MIN or v > DURATION_MAX:
+        return False, None, f"{field_name}需在 {DURATION_MIN}-{DURATION_MAX} 分钟之间"
+    return True, v, None
 
 
 def validate_enum(value, valid_set, field_name="类型"):
@@ -183,11 +201,59 @@ def validate_enum(value, valid_set, field_name="类型"):
 
 
 def validate_text_length(value, max_length, field_name="文本"):
-    """验证文本长度"""
+    """验证文本长度。
+
+    list/dict/tuple/set 直接判非法（不做 str() 强转）：请求体里把 object/list 传进
+    文本列时，str() 会把它变成 "['a']" / "{'a': 1}" 静默入库；而没走本函数的
+    路由直接把它绑给 sqlite，会抛 InterfaceError → 500。文本列只收标量。
+    """
     if value is None:
         return True, None, None
+    if isinstance(value, (list, dict, tuple, set)):
+        return False, None, f"{field_name}必须为文本"
     s = str(value)
     if len(s) > max_length:
+        return False, None, f"{field_name}超出最大长度 {max_length} 字符（当前 {len(s)}）"
+    return True, s, None
+
+
+def as_flag(value, field_name="标记", default=0):
+    """布尔标志位归一化。返回 (ok, 0/1, 错误)。
+
+    只认 bool / 0 / 1 / '0' / '1' / 'true' / 'false'（大小写不敏感）；
+    空值用 default。旧写法 `1 if data.get(k) else 0` 会把字符串 "false" 当 1、
+    把 ['x'] 当 1（静默反转语义），也会让对象类型一路入库。
+    """
+    if value is None or (isinstance(value, str) and not value.strip()):
+        return True, default, None
+    if isinstance(value, bool):
+        return True, 1 if value else 0, None
+    if isinstance(value, (int, float)):
+        if math.isfinite(value) and value in (0, 1):
+            return True, int(value), None
+        return False, None, f"{field_name}格式无效"
+    if isinstance(value, str):
+        low = value.strip().lower()
+        if low in ("1", "true"):
+            return True, 1, None
+        if low in ("0", "false"):
+            return True, 0, None
+    return False, None, f"{field_name}格式无效"
+
+
+def as_text(value, field_name="文本", max_length=None, default=""):
+    """请求体文本字段的统一归一化：返回 (ok, 文本, 错误)。
+
+    None → default；list/dict/tuple/set 判非法（路由据此回 400，而非 500 或
+    把 "['a']" 存进库）；其余标量转 str；给了 max_length 就顺带卡长度。
+    路由里凡是「data.get(...) 直接 strip() / 直接绑 sqlite」的文本字段都应走这里。
+    """
+    if value is None:
+        return True, default, None
+    if isinstance(value, (list, dict, tuple, set)):
+        return False, None, f"{field_name}必须为文本"
+    s = str(value)
+    if max_length is not None and len(s) > max_length:
         return False, None, f"{field_name}超出最大长度 {max_length} 字符（当前 {len(s)}）"
     return True, s, None
 
@@ -240,6 +306,11 @@ def validate_datetime(value, field_name="时间", default_now=False):
         # 只给到日期：落到当天 12:00，避免凌晨/未来时刻把统计日算错
         dt = dt.replace(hour=12, minute=0, second=0)
 
+    # 年份收口：9999 年入库后任何「+N 天」计算（疫苗计划/随访推荐/飞跃期预测）
+    # 都会 OverflowError → 500；0001 年同理会让年龄为十几万天。合理人生范围足够。
+    if not (1900 <= dt.year <= 2100):
+        return False, None, f"{field_name}年份超出合理范围（1900-2100）"
+
     return True, dt.strftime("%Y-%m-%d %H:%M:%S"), None
 
 
@@ -263,6 +334,8 @@ def validate_date(value, field_name="日期", default_today=False):
         dt = datetime.datetime.strptime(text, "%Y-%m-%d")
     except ValueError:
         return False, None, f"{field_name}格式应为 YYYY-MM-DD"
+    if not (1900 <= dt.year <= 2100):
+        return False, None, f"{field_name}年份超出合理范围（1900-2100）"
     return True, dt.strftime("%Y-%m-%d"), None
 
 
@@ -287,10 +360,10 @@ def validate_seconds(value, field_name="时长"):
     """验证秒级时长（左右侧哺乳计时器）。0 视为未填，返回 None。"""
     if value in (None, ""):
         return True, None, None
-    try:
-        v = int(round(float(value)))
-    except (TypeError, ValueError):
+    f = _to_finite_float(value)
+    if f is None:
         return False, None, f"{field_name}必须为数字（单位：秒）"
+    v = int(round(f))
     if v < 0 or v > SECONDS_MAX:
         return False, None, f"{field_name}需在 0-{SECONDS_MAX} 秒之间"
     return True, (v if v > 0 else None), None

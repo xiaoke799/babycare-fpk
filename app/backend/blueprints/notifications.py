@@ -14,6 +14,7 @@ from flask import Blueprint, request, jsonify, g
 
 from user_context import require_auth, require_admin
 from utils import json_body
+from validators import as_flag
 
 logger = get_logger("notifications")
 bp = Blueprint("notifications", __name__, url_prefix="/api/notifications")
@@ -159,12 +160,18 @@ def update_config():
         if key in _SECRET_KEYS and value == _mask(cfg.get(key)):
             continue
 
+        # 所有配置项都是标量（地址/开关/数字/时间）。容器类型必须拒：
+        # 旧代码 `bool(['x'])` 把开关置 True、凭据/标题原样存成 list，
+        # 之后推送格式化 str(list) 拼出 "['x']" 发出去。
+        if isinstance(value, (list, dict, tuple, set)):
+            return jsonify({"success": False, "message": f"{key} 格式不正确"}), 400
+
         if key in _INT_RANGES:
             # 这些值直接决定调度频率：传 0/负数/字符串会让提醒逻辑算错间隔，
             # 早期实现直接 int() 后存库，填个「三」就整条请求 500
             try:
                 value = int(value)
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 return jsonify({"success": False, "message": f"{key} 需要是数字"}), 400
             lo, hi = _INT_RANGES[key]
             value = max(lo, min(value, hi))
@@ -182,7 +189,10 @@ def update_config():
                 return jsonify({"success": False, "message": "推送地址需以 http:// 或 https:// 开头"}), 400
 
         elif key.endswith("_enabled"):
-            value = bool(value)
+            ok_f, flag, ferr = as_flag(value, key)
+            if not ok_f:
+                return jsonify({"success": False, "message": ferr}), 400
+            value = bool(flag)
 
         cfg[key] = value
 
@@ -242,7 +252,7 @@ def get_history():
     # 夹紧分页参数：limit 无上限时，前端传个大数就能把整张历史表拉进内存
     limit = request.args.get("limit", 50, type=int) or 50
     limit = max(1, min(limit, 200))
-    offset = max(0, request.args.get("offset", 0, type=int) or 0)
+    offset = min(max(request.args.get("offset", 0, type=int) or 0, 0), 1_000_000)
 
     history = notifier.get_history(limit=limit, offset=offset)
     return jsonify({"success": True, "history": history})

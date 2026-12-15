@@ -9,11 +9,13 @@
 
 import datetime
 import json
+import math
 import sqlite3
 from flask import Blueprint, request, jsonify
 
 from utils import get_db, row_to_dict, rows_to_list, json_body, normalize_author
 from validators import (validate_datetime, validate_date, validate_text_length,
+                        validate_enum, validate_duration, as_text, as_flag,
                         NOTE_MAX_LENGTH, NAME_MAX_LENGTH)
 import vaccine_utils
 
@@ -139,7 +141,7 @@ def get_clinic_summary(baby_id):
 @bp.route('/api/babies/<int:baby_id>/temperatures', methods=['POST'])
 def add_temperature(baby_id):
     """添加体温记录"""
-    data = request.get_json()
+    data = json_body()
     if not data or 'temperature' not in data:
         return jsonify({'success': False, 'message': '请填写体温'}), 400
 
@@ -147,11 +149,19 @@ def add_temperature(baby_id):
         temp = float(data['temperature'])
     except (TypeError, ValueError):
         return jsonify({'success': False, 'message': '请填写有效的体温数值'}), 400
-    if not (30.0 <= temp <= 45.0):
+    if not (30.0 <= temp <= 45.0):   # NaN 比较恒 False，not(False) 会把它拦下
         return jsonify({'success': False, 'message': '温度数值不合理'}), 400
 
     # 自动判断发热（腋温 >= 37.3，耳温 >= 37.5，口温 >= 37.6，肛温 >= 38.0）
-    method = data.get('measure_method', 'ear')
+    # 测量方式必须走白名单：野字符串以前原样入库，发热阈值却悄悄按耳温 37.5 算，
+    # 于是「腋下 37.4」这种应报警的被存成不报警，界面还显示不出方式中文。
+    ok_m, method, merr = validate_enum(data.get('measure_method') or 'ear',
+                                       {'armpit', 'ear', 'oral', 'rectal'}, '测量方式')
+    if not ok_m:
+        return jsonify({'success': False, 'message': merr}), 400
+    ok_n, note, nerr = validate_text_length(data.get('note'), NOTE_MAX_LENGTH, '备注')
+    if not ok_n:
+        return jsonify({'success': False, 'message': nerr}), 400
     fever_thresholds = {'armpit': 37.3, 'ear': 37.5, 'oral': 37.6, 'rectal': 38.0}
     threshold = fever_thresholds.get(method, 37.5)
     is_fever = 1 if temp >= threshold else 0
@@ -168,7 +178,7 @@ def add_temperature(baby_id):
     db.execute(
         '''INSERT INTO temperature_records (baby_id, temperature, measure_time, measure_method, is_fever, note, author)
            VALUES (?, ?, ?, ?, ?, ?, ?)''',
-        (baby_id, temp, measure_time, method, is_fever, data.get('note', ''), normalize_author(data))
+        (baby_id, temp, measure_time, method, is_fever, note or '', normalize_author(data))
     )
     db.commit()
 
@@ -206,7 +216,7 @@ def get_temperature_record(baby_id, temp_id):
 @bp.route('/api/babies/<int:baby_id>/temperatures/<int:temp_id>', methods=['PUT'])
 def update_temperature(baby_id, temp_id):
     """更新体温记录（自动重算是否发热）"""
-    data = request.get_json()
+    data = json_body()
     if not data or 'temperature' not in data:
         return jsonify({'success': False, 'message': '请填写体温'}), 400
 
@@ -217,7 +227,13 @@ def update_temperature(baby_id, temp_id):
     if not (30.0 <= temp <= 45.0):
         return jsonify({'success': False, 'message': '温度数值不合理'}), 400
 
-    method = data.get('measure_method', 'ear')
+    ok_m, method, merr = validate_enum(data.get('measure_method') or 'ear',
+                                       {'armpit', 'ear', 'oral', 'rectal'}, '测量方式')
+    if not ok_m:
+        return jsonify({'success': False, 'message': merr}), 400
+    ok_n, note, nerr = validate_text_length(data.get('note'), NOTE_MAX_LENGTH, '备注')
+    if not ok_n:
+        return jsonify({'success': False, 'message': nerr}), 400
     fever_thresholds = {'armpit': 37.3, 'ear': 37.5, 'oral': 37.6, 'rectal': 38.0}
     threshold = fever_thresholds.get(method, 37.5)
     is_fever = 1 if temp >= threshold else 0
@@ -231,7 +247,7 @@ def update_temperature(baby_id, temp_id):
         '''UPDATE temperature_records
            SET temperature = ?, measure_time = ?, measure_method = ?, is_fever = ?, note = ?
            WHERE id = ? AND baby_id = ?''',
-        (temp, measure_time, method, is_fever, data.get('note', ''),
+        (temp, measure_time, method, is_fever, note or '',
          temp_id, baby_id)
     )
     if cur.rowcount == 0:
@@ -257,15 +273,15 @@ def get_temperature_records(baby_id):
 @bp.route('/api/babies/<int:baby_id>/medications', methods=['POST'])
 def add_medication(baby_id):
     """添加用药记录"""
-    data = request.get_json()
-    if not data or not data.get('medication_name'):
+    data = json_body()
+    if not data.get('medication_name'):
         return jsonify({'success': False, 'message': '请填写药品名称'}), 400
 
     # 计算下次用药时间
     interval = data.get('next_dose_interval', 0)
     try:
         interval = int(interval)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return jsonify({'success': False, 'message': '间隔时间必须为整数'}), 400
     if interval < 0:
         return jsonify({'success': False, 'message': '间隔时间不能为负数'}), 400
@@ -279,6 +295,13 @@ def add_medication(baby_id):
     ok, med_note, err = validate_text_length(data.get('note'), NOTE_MAX_LENGTH, '备注')
     if not ok:
         return jsonify({'success': False, 'message': err}), 400
+    ok, dosage, err = as_text(data.get('dosage'), '剂量', max_length=100)
+    if not ok:
+        return jsonify({'success': False, 'message': err}), 400
+    ok, dosage_unit, err = as_text(data.get('dosage_unit'), '剂量单位', max_length=20,
+                                   default='mg')
+    if not ok:
+        return jsonify({'success': False, 'message': err}), 400
 
     ok, measure_time, terr = validate_datetime(data.get('measure_time'), '用药时间', default_now=True)
     if not ok:
@@ -287,13 +310,17 @@ def add_medication(baby_id):
     next_dose_time = ''
     if interval > 0:
         t = datetime.datetime.strptime(measure_time, '%Y-%m-%d %H:%M:%S')
-        next_dose_time = (t + datetime.timedelta(hours=interval)).strftime('%Y-%m-%d %H:%M:%S')
+        try:
+            next_dose_time = (t + datetime.timedelta(hours=interval)).strftime('%Y-%m-%d %H:%M:%S')
+        except (OverflowError, ValueError):
+            # measure_time=9999-12-31 + 间隔 → 年份溢出 10000，datetime 直接抛 OverflowError（500）
+            return jsonify({'success': False, 'message': '用药时间与间隔超出可计算范围'}), 400
 
     db = get_db()
     db.execute(
         '''INSERT INTO medication_records (baby_id, medication_name, dosage, dosage_unit, measure_time, next_dose_interval, next_dose_time, note)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?)''',
-        (baby_id, med_name, data.get('dosage', ''), data.get('dosage_unit', 'mg'),
+        (baby_id, med_name, dosage or '', dosage_unit or 'mg',
          measure_time, interval, next_dose_time, med_note or '')
     )
     db.commit()
@@ -327,10 +354,18 @@ def get_medication_list(baby_id):
 
 def _parse_tummytime_payload(data):
     """把提交数据规整成入库用的字段字典，返回 (payload, error)。"""
-    start = (data.get('start_time') or '').strip()
+    # 文本字段先过 as_text：start_time 传 list 时 `or ''` 仍得 list，再 .strip()
+    # 直接 AttributeError 500；note/milestone 传 list 也绑不进 sqlite。
+    ok_s, start, serr0 = as_text(data.get('start_time'), '开始时间', max_length=64)
+    if not ok_s:
+        return None, serr0
+    start = start.strip()
     if not start:
         return None, '请填写开始时间'
-    end = (data.get('end_time') or '').strip()
+    ok_e, end, eerr0 = as_text(data.get('end_time'), '结束时间', max_length=64)
+    if not ok_e:
+        return None, eerr0
+    end = end.strip()
     # 以前 start/end 是先把原值存下来、算时长时才 strptime('%Y-%m-%d %H:%M:%S') 解析：
     # 前端给 '2026-09-16T14:30' 时解析失败 ⇒ 整条记不了（报「日期格式错误」）；
     # 而用户不填时长就会走到这条分支，等于「填了开始和结束时间反而保存不了」。
@@ -342,22 +377,35 @@ def _parse_tummytime_payload(data):
         return None, eerr
 
     raw = data.get('duration_minutes', data.get('duration', 0))
-    try:
-        duration = int(float(raw or 0))
-    except (TypeError, ValueError):
-        duration = 0
+    duration = 0
+    if raw not in (None, ''):
+        # 显式填了时长就必须是 0-1440 的整数：以前 int(float('abc')) 被 except 吞成 0
+        # ⇒ 悄悄按起止时间重算（或记成 0 分钟），用户填的错值被静默改写。
+        ok_dur, duration, derr = validate_duration(raw, '训练时长')
+        if not ok_dur:
+            return None, derr
+        duration = duration or 0
 
     if not duration and end:
         t1 = datetime.datetime.strptime(start, '%Y-%m-%d %H:%M:%S')
         t2 = datetime.datetime.strptime(end, '%Y-%m-%d %H:%M:%S')
-        duration = max(0, int((t2 - t1).total_seconds() / 60))
+        if t2 < t1:
+            return None, '结束时间不能早于开始时间'
+        duration = int((t2 - t1).total_seconds() / 60)
+
+    ok_m, milestone, merr = as_text(data.get('milestone'), '里程碑', max_length=200)
+    if not ok_m:
+        return None, merr
+    ok_n, note, nerr = as_text(data.get('note'), '备注', max_length=NOTE_MAX_LENGTH)
+    if not ok_n:
+        return None, nerr
 
     return {
         'start_time': start,
         'end_time': end,
-        'duration_minutes': max(0, duration),
-        'milestone': data.get('milestone') or '',
-        'note': data.get('note') or '',
+        'duration_minutes': duration,
+        'milestone': milestone,
+        'note': note,
     }, None
 
 
@@ -495,7 +543,7 @@ def add_health_record(baby_id):
     medication/doctor/note，而该 URL 此前只有 GET 和 DELETE，提交直接 405。
     表里 title 是 NOT NULL，故由「记录类型 + 症状」推导出来。
     """
-    data = request.get_json(silent=True)
+    data = json_body()
     if not data:
         return jsonify({'success': False, 'message': '无效数据'}), 400
 
@@ -522,10 +570,20 @@ def add_health_record(baby_id):
             return jsonify({'success': False, 'message': '体温应在 30-45 °C 之间'}), 400
 
     def _txt(key, limit=500):
-        v = data.get(key)
-        return str(v).strip()[:limit] if v not in (None, '') else ''
+        # 以前 str(v) 会把 list/dict 变成 "['x']" / "{'x': 1}" 静默入库：
+        # 体检/看诊摘要里冒出一段 Python 字面量。容器类型必须 400。
+        ok_t, v, _ = as_text(data.get(key), key, max_length=limit)
+        if not ok_t:
+            return None
+        return v.strip()
 
     symptom = _txt('symptom', 200)
+    diagnosis = _txt('diagnosis')
+    medication = _txt('medication', 200)
+    doctor = _txt('doctor', 100)
+    note = _txt('note', 2000)
+    if None in (symptom, diagnosis, medication, doctor, note):
+        return jsonify({'success': False, 'message': '文本字段格式无效'}), 400
     # 标题：体检记录页与本页共用 health_records 表，给个体面且可检索的标题
     title = type_names[record_type] + (f' · {symptom[:40]}' if symptom else '')
 
@@ -536,7 +594,7 @@ def add_health_record(baby_id):
             diagnosis, medication, doctor, note)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
         (baby_id, record_date, record_type, title, temperature, symptom,
-         _txt('diagnosis'), _txt('medication', 200), _txt('doctor', 100), _txt('note', 2000)),
+         diagnosis, medication, doctor, note),
     )
     db.commit()
     return jsonify({'success': True, 'message': '记录已保存', 'id': cursor.lastrowid})
@@ -556,24 +614,82 @@ def delete_health_record(baby_id, record_id):
 # ==================== API: 辅食过敏测试 ====================
 # 使用 allergy_tests 表（含 day_number, has_reaction, reaction_detail, status 字段）
 
+_ALLERGY_STATUS = {'testing', 'passed', 'failed'}
+
+
+def _clean_allergy_payload(data, partial=False):
+    """校验过敏测试写入入参，返回 (clean, error)。POST 必填、PUT 只认传了的字段。
+
+    此前裸绑定 data.get(...)：food_name 传 list 直接 500；day_number='abc'、
+    status='香蕉'、has_reaction='x' 全 200 入库 —— 而列表按 status 分类、
+    day_number 参与「第几天」展示。
+    """
+    clean = {}
+    if not partial or 'food_name' in data:
+        ok, food, err = as_text(data.get('food_name'), '食物名称', max_length=NAME_MAX_LENGTH)
+        if not ok:
+            return None, err
+        food = food.strip()
+        if not food:
+            return None, '食物名称不能为空'
+        clean['food_name'] = food
+    if not partial or 'test_date' in data:
+        raw = data.get('test_date')
+        if partial and raw in (None, ''):
+            return None, '测试日期不能为空'
+        ok, test_date, terr = validate_date(raw, '测试日期', default_today=not partial)
+        if not ok:
+            return None, terr
+        clean['test_date'] = test_date
+    if not partial or 'day_number' in data:
+        raw = data.get('day_number', 1)
+        if raw in (None, ''):
+            raw = 1
+        try:
+            day_f = float(raw)
+        except (TypeError, ValueError):
+            return None, '测试天数必须为整数'
+        if not math.isfinite(day_f) or day_f != int(day_f):
+            return None, '测试天数必须为整数'
+        day = int(day_f)
+        if day < 1 or day > 3:
+            return None, '测试天数需在 1-3 之间'
+        clean['day_number'] = day
+    if not partial or 'has_reaction' in data:
+        # 旧写法 1 if data.get(...) else 0 会把字符串 'false' / ['x'] 当成「有反应」，
+        # 而 has_reaction 决定过敏测试结论方向，反转比报错危险得多。
+        ok, flag, ferr = as_flag(data.get('has_reaction'), '是否有反应')
+        if not ok:
+            return None, ferr
+        clean['has_reaction'] = flag
+    if not partial or 'status' in data:
+        ok, status, serr = validate_enum(data.get('status', 'testing'), _ALLERGY_STATUS, '测试状态')
+        if not ok:
+            return None, serr
+        clean['status'] = status or 'testing'
+    for key, limit, label in (('reaction_detail', 500, '反应详情'), ('note', NOTE_MAX_LENGTH, '备注')):
+        if not partial or key in data:
+            ok, txt, err = as_text(data.get(key), label, max_length=limit)
+            if not ok:
+                return None, err
+            clean[key] = txt
+    return clean, None
+
+
 @bp.route('/api/babies/<int:baby_id>/allergy-tests', methods=['POST'])
 def add_allergy_test(baby_id):
     """添加过敏测试记录"""
     data = json_body()
-    # 必填校验
-    if not data.get('food_name'):
-        return jsonify({'success': False, 'message': '食物名称不能为空'}), 400
-    ok, test_date, terr = validate_date(data.get('test_date'), '测试日期', default_today=True)
-    if not ok:
-        return jsonify({'success': False, 'message': terr}), 400
+    clean, err = _clean_allergy_payload(data)
+    if err:
+        return jsonify({'success': False, 'message': err}), 400
 
     db = get_db()
     db.execute(
         '''INSERT INTO allergy_tests (baby_id, food_name, test_date, day_number, has_reaction, reaction_detail, status, note)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?)''',
-        (baby_id, data['food_name'], test_date,
-         data.get('day_number', 1), data.get('has_reaction', 0),
-         data.get('reaction_detail', ''), data.get('status', 'testing'), data.get('note', ''))
+        (baby_id, clean['food_name'], clean['test_date'], clean['day_number'],
+         clean['has_reaction'], clean['reaction_detail'], clean['status'], clean['note'])
     )
     db.commit()
     return jsonify({'success': True})
@@ -602,29 +718,23 @@ def get_allergy_tests(baby_id):
 def update_allergy_test(test_id):
     """更新过敏测试记录"""
     db = get_db()
-    data = request.get_json()
+    data = json_body()
     if not data:
         return jsonify({'success': False, 'message': '无效数据'}), 400
-    fields = []
-    values = []
-    DATE_FIELDS = ('test_date',)
-    for key in ('food_name', 'test_date', 'day_number', 'has_reaction', 'reaction_detail', 'status', 'note'):
-        if key not in data:
-            continue
-        value = data[key]
-        if key in DATE_FIELDS and value not in (None, ''):
-            ok, value, derr = validate_date(value, '测试日期')
-            if not ok:
-                return jsonify({'success': False, 'message': derr}), 400
-        fields.append(f'{key} = ?')
-        values.append(value)
-    if not fields:
-        return jsonify({'success': False, 'message': '无更新字段'}), 400
-    values.append(test_id)
-    cur = db.execute(f'UPDATE allergy_tests SET {", ".join(fields)} WHERE id = ?', values)
-    db.commit()
-    if cur.rowcount == 0:
+    # 先判存在再校验字段：与疫苗/用药提醒 PUT 一致。此前先校验后 UPDATE，
+    # 不存在的 id 若带了非法字段会先返回 400 而不是 404，前端分不清「记录没了」还是「填错了」。
+    exists = db.execute('SELECT id FROM allergy_tests WHERE id = ?', (test_id,)).fetchone()
+    if not exists:
         return jsonify({'success': False, 'message': '过敏测试记录不存在'}), 404
+    clean, err = _clean_allergy_payload(data, partial=True)
+    if err:
+        return jsonify({'success': False, 'message': err}), 400
+    if not clean:
+        return jsonify({'success': False, 'message': '无更新字段'}), 400
+    fields = [f'{key} = ?' for key in clean]
+    values = list(clean.values()) + [test_id]
+    db.execute(f'UPDATE allergy_tests SET {", ".join(fields)} WHERE id = ?', values)
+    db.commit()
     return jsonify({'success': True, 'message': '过敏测试已更新'})
 
 
@@ -641,14 +751,30 @@ def update_allergy_test(test_id):
 def add_medication_reminder(baby_id):
     """添加用药提醒"""
     data = json_body()
-    # 必填校验
-    if not data.get('medication_name'):
+    # 必填校验（走 as_text：传 list/dict 判 400 而不是绑定 sqlite 时 500）
+    ok, medication_name, merr = as_text(data.get('medication_name'), '药品名称',
+                                        max_length=NAME_MAX_LENGTH)
+    if not ok:
+        return jsonify({'success': False, 'message': merr}), 400
+    medication_name = medication_name.strip()
+    if not medication_name:
         return jsonify({'success': False, 'message': '药品名称不能为空'}), 400
+    ok, dosage, derr = as_text(data.get('dosage'), '剂量', max_length=100)
+    if not ok:
+        return jsonify({'success': False, 'message': derr}), 400
+    ok, frequency, ferr = as_text(data.get('frequency'), '频次', max_length=100)
+    if not ok:
+        return jsonify({'success': False, 'message': ferr}), 400
+    ok, note, nerr = as_text(data.get('note'), '备注', max_length=NOTE_MAX_LENGTH)
+    if not ok:
+        return jsonify({'success': False, 'message': nerr}), 400
     # ⚠ 前端只提交 next_dose_time（submitMedReminder），reminder_time 是我们自己补的。
     # 两个都没填要保留原来的空串默认：validate_datetime 对空值返回的是 None，
     # 而 reminder_time 列是 NOT NULL，写 None 会被数据库拒掉
     # ⇒ 用户「不填时间反而保存不了」（2026-10-04 加归一化时踩过一次）。
     raw_reminder = data.get('reminder_time') or data.get('next_dose_time') or ''
+    if not isinstance(raw_reminder, (str, int, float)):
+        return jsonify({'success': False, 'message': '提醒时间格式无效'}), 400
     reminder_time = ''
     if raw_reminder:
         ok, reminder_time, terr = validate_datetime(raw_reminder, '提醒时间')
@@ -666,8 +792,7 @@ def add_medication_reminder(baby_id):
     db.execute(
         '''INSERT INTO medication_reminders (baby_id, medication_name, dosage, reminder_time, next_dose_time, frequency, note)
            VALUES (?, ?, ?, ?, ?, ?, ?)''',
-        (baby_id, data['medication_name'], data.get('dosage', ''),
-         reminder_time, next_dose_time, data.get('frequency', ''), data.get('note', ''))
+        (baby_id, medication_name, dosage, reminder_time, next_dose_time, frequency, note)
     )
     db.commit()
     return jsonify({'success': True})
@@ -687,10 +812,22 @@ def update_medication_reminder(baby_id, record_id):
         return jsonify({'success': False, 'message': '用药提醒不存在'}), 404
     existing = dict(row)
 
-    medication_name = data.get('medication_name') or existing['medication_name']
+    ok, medication_name, merr = as_text(data.get('medication_name') or existing['medication_name'],
+                                        '药品名称', max_length=NAME_MAX_LENGTH)
+    if not ok:
+        return jsonify({'success': False, 'message': merr}), 400
+    medication_name = medication_name.strip()
+    if not medication_name:
+        return jsonify({'success': False, 'message': '药品名称不能为空'}), 400
     dosage = data.get('dosage', existing['dosage'])
     frequency = data.get('frequency', existing['frequency'])
     next_dose_time = data.get('next_dose_time', existing['next_dose_time'])
+    ok, dosage, derr = as_text(dosage, '剂量', max_length=100)
+    if not ok:
+        return jsonify({'success': False, 'message': derr}), 400
+    ok, frequency, ferr = as_text(frequency, '频次', max_length=100)
+    if not ok:
+        return jsonify({'success': False, 'message': ferr}), 400
     if next_dose_time not in (None, ''):
         ok, next_dose_time, terr = validate_datetime(next_dose_time, '下次用药时间')
         if not ok:
@@ -699,14 +836,22 @@ def update_medication_reminder(baby_id, record_id):
     ok, note, nerr = validate_text_length(note, NOTE_MAX_LENGTH, '备注')
     if not ok:
         return jsonify({'success': False, 'message': nerr}), 400
-    is_active = data.get('is_active')
+    # is_active 以前裸绑：传字符串 'false' 会把 TEXT 写进 INTEGER 列，
+    # 前端 `if (!r.is_active)` 见非空字符串仍判为启用，停用开关肉眼失效；
+    # 传 list/dict 则在 SQLite 绑参阶段抛 InterfaceError。统一走 as_flag。
+    if 'is_active' in data and data.get('is_active') is not None:
+        ok_a, is_active, aerr = as_flag(data.get('is_active'), '启用状态')
+        if not ok_a:
+            return jsonify({'success': False, 'message': aerr}), 400
+    else:
+        is_active = 1
 
     db.execute(
         '''UPDATE medication_reminders
            SET medication_name=?, dosage=?, frequency=?, next_dose_time=?, note=?, is_active=?
            WHERE id=? AND baby_id=?''',
         (medication_name, dosage, frequency, next_dose_time, note,
-         is_active if is_active is not None else 1, record_id, baby_id)
+         is_active, record_id, baby_id)
     )
     db.commit()
     return jsonify({'success': True})

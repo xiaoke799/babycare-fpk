@@ -20,8 +20,8 @@ import math
 import re
 from flask import Blueprint, request, jsonify
 
-from utils import get_db, row_to_dict, rows_to_list, normalize_author
-from validators import validate_enum as _validate_enum
+from utils import get_db, row_to_dict, rows_to_list, normalize_author, json_body
+from validators import validate_enum as _validate_enum, as_text, NOTE_MAX_LENGTH
 from user_context import require_not_integration
 import growth_utils
 
@@ -47,13 +47,16 @@ def _validate_number(value, min_val=None, max_val=None, field_name="数值"):
         return None, None
     try:
         num = float(value)
-        if min_val is not None and num < min_val:
-            return None, f"{field_name}不能小于 {min_val}"
-        if max_val is not None and num > max_val:
-            return None, f"{field_name}不能大于 {max_val}"
-        return num, None
     except (ValueError, TypeError):
         return None, f"{field_name}格式无效"
+    # NaN 与任何数比较都是 False，不显式判会被区间判断放行（落库成 NULL）；inf 同
+    if not math.isfinite(num):
+        return None, f"{field_name}格式无效"
+    if min_val is not None and num < min_val:
+        return None, f"{field_name}不能小于 {min_val}"
+    if max_val is not None and num > max_val:
+        return None, f"{field_name}不能大于 {max_val}"
+    return num, None
 
 
 def _safe_execute(db, query, params=()):
@@ -177,6 +180,65 @@ def _check_enum(data, key, errs, enum_values, label=None):
 
 def _errs_to_response(errs):
     return jsonify({'success': False, 'message': '；'.join(errs)}), 400
+
+
+def _reject_container_fields(data, allowed=()):
+    """请求体标量字段收到 list/dict 时返回错误文案，否则 None。
+
+    这些字段最终都会直接绑 sqlite；对象/数组绑不进去 → InterfaceError → 500。
+    白名单只放该接口本来就收数组的字段（如 indicators）。
+    """
+    for key, val in data.items():
+        if key in allowed:
+            continue
+        if isinstance(val, (list, dict, tuple, set)):
+            return f'{key} 格式不正确'
+    return None
+
+
+def _check_texts(data, keys, errs, max_len=NOTE_MAX_LENGTH):
+    """文本字段必须为标量（list/dict 判 400 并将该字段摘掉）、不超长，校验后写回归一化字符串。"""
+    for key in keys:
+        if key not in data:
+            continue
+        raw = data.get(key)
+        if raw is None:
+            continue
+        if isinstance(raw, (list, dict, tuple, set)):
+            errs.append(f'{key} 格式不正确')
+            data.pop(key, None)
+            continue
+        txt = str(raw)
+        if len(txt) > max_len:
+            errs.append(f'{key} 超出最大长度 {max_len} 字符（当前 {len(txt)}）')
+            data.pop(key, None)
+            continue
+        data[key] = txt
+
+
+def _check_flag(data, key, errs):
+    """0/1 标志位归一化：bool / 0 / 1 / '0' / '1' / 'true' / 'false' 都收；
+    传 list/dict 或乱串记错误并摘掉字段（直接绑 sqlite 会 500；"false" 当 1 会反转语义）。
+    """
+    if key not in data:
+        return
+    raw = data.get(key)
+    if raw is None or raw == '':
+        data[key] = 0
+        return
+    if isinstance(raw, bool):
+        data[key] = 1 if raw else 0
+        return
+    if isinstance(raw, (int, float)) and raw in (0, 1):
+        data[key] = int(raw)
+        return
+    if isinstance(raw, str):
+        low = raw.strip().lower()
+        if low in ('0', '1', 'true', 'false'):
+            data[key] = 1 if low in ('1', 'true') else 0
+            return
+    errs.append(f'{key} 格式不正确')
+    data.pop(key, None)
 
 
 # 健康档案的医疗免责提示。前端不写死医学文案（跟 guidance_data.py / ASQ 一个规矩），
@@ -468,6 +530,9 @@ def health_record_create(baby_id):
     data = request.get_json(silent=True)
     if not isinstance(data, dict):
         return jsonify({'success': False, 'message': '无效数据'}), 400
+    bad = _reject_container_fields(data, allowed=('indicators',))
+    if bad:
+        return jsonify({'success': False, 'message': bad}), 400
     if not data.get('record_date') or not data.get('title'):
         return jsonify({'success': False, 'message': '请填写日期和标题'}), 400
 
@@ -483,6 +548,10 @@ def health_record_create(baby_id):
     _check_numbers(data, ('temperature', 'height', 'weight',
                           'head_circumference', 'bmi', 'age_months'), errs)
     _check_enum(data, 'record_type', errs, _E_RECORD_TYPES, '记录类型')
+    _check_texts(data, ('title', 'hospital', 'doctor', 'heart_result', 'lung_result',
+                        'abdomen_result', 'skin_result', 'bone_result', 'hearing_result',
+                        'vision_result', 'blood_result', 'urine_result', 'other_exam',
+                        'diagnosis', 'advice', 'note'), errs)
     if errs:
         return _errs_to_response(errs)
 
@@ -514,27 +583,42 @@ def health_record_create(baby_id):
 
     # 处理关联指标：指标值必须是数字、判定必须在白名单里（否则整条体检存进去也是脏数据）
     indicators = []
-    for ind in data.get('indicators', []) or []:
-        if not isinstance(ind, dict) or not ind.get('indicator_name'):
-            continue
+    raw_inds = data.get('indicators', []) or []
+    if not isinstance(raw_inds, list):
+        return jsonify({'success': False, 'message': '指标列表格式无效'}), 400
+    for ind in raw_inds:
+        # 每条指标都必须是带名称的对象：以前非 dict / 缺名的元素被静默 continue，
+        # 用户录的指标「看起来保存了」却整条消失。不合格一律 400。
+        if not isinstance(ind, dict) or not str(ind.get('indicator_name') or '').strip():
+            return jsonify({'success': False, 'message': '指标列表格式无效（每条需含指标名称）'}), 400
+        if any(isinstance(ind.get(k), (list, dict, tuple, set))
+               for k in ('indicator_name', 'indicator_code', 'unit',
+                         'reference_text', 'note')):
+            return jsonify({'success': False, 'message': '指标字段格式不正确'}), 400
         ind_val, ind_err = _validate_number(ind.get('value'), None, None, '指标值')
         if ind_err:
             return jsonify({'success': False, 'message': f"{ind['indicator_name']}：{ind_err}"}), 400
+        ref_low, ref_err = _validate_number(ind.get('reference_low'), None, None, '参考下限')
+        if ref_err:
+            return jsonify({'success': False, 'message': f"{ind['indicator_name']}：{ref_err}"}), 400
+        ref_high, ref_err = _validate_number(ind.get('reference_high'), None, None, '参考上限')
+        if ref_err:
+            return jsonify({'success': False, 'message': f"{ind['indicator_name']}：{ref_err}"}), 400
         ok_enum, _, ind_status_err = _validate_enum(
             ind.get('result_status') or 'normal', _E_INDICATOR_STATUS, '结果判定')
         if not ok_enum:
             return jsonify({'success': False, 'message':
                             f"{ind['indicator_name']}：{ind_status_err}"}), 400
-        indicators.append((ind, ind_val))
-    for ind, ind_val in indicators:
+        indicators.append((ind, ind_val, ref_low, ref_high))
+    for ind, ind_val, ref_low, ref_high in indicators:
         db.execute(
             """INSERT INTO health_indicators
                (record_id, baby_id, indicator_name, indicator_code, value, unit,
                 reference_low, reference_high, reference_text, result_status, record_date, note)
                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (record_id, baby_id, ind['indicator_name'], ind.get('indicator_code', ''),
-             ind_val, ind.get('unit', ''), ind.get('reference_low'),
-             ind.get('reference_high'), ind.get('reference_text', ''),
+             ind_val, ind.get('unit', ''), ref_low,
+             ref_high, ind.get('reference_text', ''),
              ind.get('result_status') or 'normal', data['record_date'], ind.get('note', ''))
         )
 
@@ -579,6 +663,12 @@ def health_record_update(record_id):
 
     # 改体检同样要过闸：此前 PUT 分支完全裸奔，把「2026-13-40」也能原样 UPDATE 进去，
     # 而且 record_date 改成空串会直接踩 NOT NULL 报 500。
+    bad = _reject_container_fields(data, allowed=('indicators',))
+    if bad:
+        return jsonify({'success': False, 'message': bad}), 400
+    if 'indicators' in data and data['indicators'] is not None \
+            and not isinstance(data['indicators'], list):
+        return jsonify({'success': False, 'message': '指标列表格式无效'}), 400
     errs = []
     if data.get('record_date') is not None:
         _check_field(data, 'record_date', errs, '体检日期')
@@ -586,6 +676,10 @@ def health_record_update(record_id):
     _check_numbers(data, ('temperature', 'height', 'weight',
                           'head_circumference', 'bmi', 'age_months'), errs)
     _check_enum(data, 'record_type', errs, _E_RECORD_TYPES, '记录类型')
+    _check_texts(data, ('title', 'hospital', 'doctor', 'heart_result', 'lung_result',
+                        'abdomen_result', 'skin_result', 'bone_result', 'hearing_result',
+                        'vision_result', 'blood_result', 'urine_result', 'other_exam',
+                        'diagnosis', 'advice', 'note'), errs)
     if errs:
         return _errs_to_response(errs)
 
@@ -616,20 +710,30 @@ def health_record_update(record_id):
         # 改指标同样校验，否则「指标值填abc」会在这里被 float() 顶出一个 500
         ind_records = []
         for ind in data['indicators'] or []:
-            if not isinstance(ind, dict) or not ind.get('indicator_name'):
-                continue
+            if not isinstance(ind, dict) or not str(ind.get('indicator_name') or '').strip():
+                return jsonify({'success': False, 'message': '指标列表格式无效（每条需含指标名称）'}), 400
+            if any(isinstance(ind.get(k), (list, dict, tuple, set))
+                   for k in ('indicator_name', 'indicator_code', 'unit',
+                             'reference_text', 'note')):
+                return jsonify({'success': False, 'message': '指标字段格式不正确'}), 400
             ind_val, ind_err = _validate_number(ind.get('value'), None, None, '指标值')
             if ind_err:
                 return jsonify({'success': False, 'message': f"{ind['indicator_name']}：{ind_err}"}), 400
+            ref_low, ref_err = _validate_number(ind.get('reference_low'), None, None, '参考下限')
+            if ref_err:
+                return jsonify({'success': False, 'message': f"{ind['indicator_name']}：{ref_err}"}), 400
+            ref_high, ref_err = _validate_number(ind.get('reference_high'), None, None, '参考上限')
+            if ref_err:
+                return jsonify({'success': False, 'message': f"{ind['indicator_name']}：{ref_err}"}), 400
             ok_enum, _, ind_status_err = _validate_enum(
                 ind.get('result_status') or 'normal', _E_INDICATOR_STATUS, '结果判定')
             if not ok_enum:
                 return jsonify({'success': False, 'message':
                                 f"{ind['indicator_name']}：{ind_status_err}"}), 400
-            ind_records.append((ind, ind_val))
+            ind_records.append((ind, ind_val, ref_low, ref_high))
         try:
             db.execute('DELETE FROM health_indicators WHERE record_id = ?', (record_id,))
-            for ind, ind_val in ind_records:
+            for ind, ind_val, ref_low, ref_high in ind_records:
                 db.execute(
                     """INSERT INTO health_indicators
                        (record_id, baby_id, indicator_name, indicator_code, value, unit,
@@ -637,8 +741,8 @@ def health_record_update(record_id):
                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     (record_id, rec_baby_id, ind['indicator_name'],
                      ind.get('indicator_code', ''), ind_val,
-                     ind.get('unit', ''), ind.get('reference_low'),
-                     ind.get('reference_high'), ind.get('reference_text', ''),
+                     ind.get('unit', ''), ref_low,
+                     ref_high, ind.get('reference_text', ''),
                      ind.get('result_status') or 'normal',
                      data.get('record_date', datetime.date.today().strftime('%Y-%m-%d')),
                      ind.get('note', ''))
@@ -736,6 +840,18 @@ def health_reminder_create(baby_id):
     data = request.get_json(silent=True)
     if not isinstance(data, dict) or not data.get('title'):
         return jsonify({'success': False, 'message': '请填写标题'}), 400
+    ok, title, terr = as_text(data.get('title'), '标题', max_length=200)
+    if not ok:
+        return jsonify({'success': False, 'message': terr}), 400
+    title = title.strip()
+    if not title:
+        return jsonify({'success': False, 'message': '请填写标题'}), 400
+    ok, description, derr = as_text(data.get('description'), '描述', max_length=500)
+    if not ok:
+        return jsonify({'success': False, 'message': derr}), 400
+    ok, note, nerr = as_text(data.get('note'), '备注', max_length=NOTE_MAX_LENGTH)
+    if not ok:
+        return jsonify({'success': False, 'message': nerr}), 400
 
     db = get_db()
     # due_date 是 NOT NULL 列：不校验的话，前端空着提交就是 IntegrityError（500）
@@ -747,13 +863,15 @@ def health_reminder_create(baby_id):
     _check_enum(data, 'reminder_type', errs, _E_REMINDER_TYPES, '提醒类型')
     if errs:
         return _errs_to_response(errs)
+    if not data.get('due_date'):
+        return jsonify({'success': False, 'message': '请填写到期日期'}), 400
 
     db.execute(
         """INSERT INTO health_reminders
            (baby_id, reminder_type, title, description, due_date, note)
            VALUES (?, ?, ?, ?, ?, ?)""",
-        (baby_id, data.get('reminder_type', 'custom'), data['title'],
-         data.get('description', ''), data.get('due_date'), data.get('note', ''))
+        (baby_id, data.get('reminder_type', 'custom'), title,
+         description, data.get('due_date'), note)
     )
     db.commit()
     return jsonify({'success': True, 'message': '提醒已添加'})
@@ -770,22 +888,43 @@ def health_reminder_update(reminder_id):
     errs = []
     _check_field(data, 'due_date', errs, '到期日期')
     _check_enum(data, 'reminder_type', errs, _E_REMINDER_TYPES, '提醒类型')
+    _check_flag(data, 'is_completed', errs)
     if errs:
         return _errs_to_response(errs)
 
+    clean = {}
+    for key, limit, label in (('title', 200, '标题'), ('description', 500, '描述'),
+                              ('note', NOTE_MAX_LENGTH, '备注')):
+        if key in data:
+            ok, txt, terr = as_text(data[key], label, max_length=limit)
+            if not ok:
+                return jsonify({'success': False, 'message': terr}), 400
+            if key == 'title':
+                txt = txt.strip()
+                if not txt:
+                    return jsonify({'success': False, 'message': '请填写标题'}), 400
+            clean[key] = txt
+    if 'due_date' in data:
+        if not data.get('due_date'):
+            return jsonify({'success': False, 'message': '请填写到期日期'}), 400
+        clean['due_date'] = data['due_date']
+    if 'reminder_type' in data:
+        clean['reminder_type'] = data['reminder_type']
+
     fields = []
     values = []
-    for key in ('reminder_type', 'title', 'description', 'due_date', 'note'):
-        if key in data:
-            fields.append(f'{key} = ?')
-            values.append(data[key])
+    for key, val in clean.items():
+        fields.append(f'{key} = ?')
+        values.append(val)
 
     if 'is_completed' in data:
         fields.append('is_completed = ?')
         values.append(1 if data['is_completed'] else 0)
-        if data['is_completed']:
-            fields.append('completed_date = ?')
-            values.append(datetime.date.today().strftime('%Y-%m-%d'))
+        # 取消完成时把完成日期一起清掉：旧代码只在不分叉里写 completed_date，
+        # 撤回完成状态后 completed_date 还留着旧日期，导出/时间线仍当「已完成」
+        fields.append('completed_date = ?')
+        values.append(datetime.date.today().strftime('%Y-%m-%d')
+                      if data['is_completed'] else None)
 
     if not fields:
         return jsonify({'success': False, 'message': '无更新字段'}), 400
@@ -835,9 +974,12 @@ def milestones_list(baby_id):
 @bp.route('/api/health/milestones/<int:baby_id>', methods=['POST'])
 def milestone_create(baby_id):
     """创建发育里程碑"""
-    data = request.get_json()
+    data = json_body()
     if not data or not data.get('milestone_name'):
         return jsonify({'success': False, 'message': '请填写里程碑名称'}), 400
+    bad = _reject_container_fields(data)
+    if bad:
+        return jsonify({'success': False, 'message': bad}), 400
 
     db = get_db()
     ok, msg = _check_baby_exists(db, baby_id)
@@ -848,8 +990,11 @@ def milestone_create(baby_id):
     _check_numbers(data, ('expected_age_months', 'actual_age_months'), errs)
     _check_enum(data, 'category', errs, _E_MILESTONE_CATEGORIES, '里程碑分类')
     _check_enum(data, 'status', errs, _E_MILESTONE_STATUS, '里程碑状态')
+    _check_texts(data, ('milestone_name', 'milestone_code', 'note'), errs)
     if errs:
         return _errs_to_response(errs)
+    if not str(data.get('milestone_name') or '').strip():
+        return jsonify({'success': False, 'message': '请填写里程碑名称'}), 400
     db.execute(
         """INSERT INTO milestone_details
            (baby_id, milestone_code, milestone_name, category, expected_age_months,
@@ -873,10 +1018,14 @@ def milestone_update(milestone_id):
         return jsonify({'success': False, 'message': '无效数据'}), 400
 
     errs = []
+    bad = _reject_container_fields(data)
+    if bad:
+        return jsonify({'success': False, 'message': bad}), 400
     _check_dates(data, ('achieved_date', 'expected_date'), errs)
     _check_numbers(data, ('expected_age_months', 'actual_age_months'), errs)
     _check_enum(data, 'category', errs, _E_MILESTONE_CATEGORIES, '里程碑分类')
     _check_enum(data, 'status', errs, _E_MILESTONE_STATUS, '里程碑状态')
+    _check_texts(data, ('milestone_name', 'milestone_code', 'note'), errs)
     if errs:
         return _errs_to_response(errs)
 
@@ -1011,9 +1160,12 @@ def screenings_list(baby_id):
 @bp.route('/api/health/screenings/<int:baby_id>', methods=['POST'])
 def screening_create(baby_id):
     """创建筛查记录"""
-    data = request.get_json()
+    data = json_body()
     if not data or not data.get('screening_type'):
         return jsonify({'success': False, 'message': '请选择筛查类型'}), 400
+    bad = _reject_container_fields(data)
+    if bad:
+        return jsonify({'success': False, 'message': bad}), 400
 
     db = get_db()
     ok, msg = _check_baby_exists(db, baby_id)
@@ -1027,8 +1179,14 @@ def screening_create(baby_id):
     _check_numbers(data, ('age_months',), errs)
     _check_enum(data, 'screening_type', errs, _E_SCREENING_TYPES, '筛查类型')
     _check_enum(data, 'result_status', errs, _E_SCREENING_STATUS, '结果判定')
+    _check_flag(data, 'referral_needed', errs)
+    _check_flag(data, 'referral_done', errs)
+    _check_texts(data, ('screening_type', 'screening_method', 'hospital', 'doctor',
+                        'result_summary', 'detail_left', 'detail_right', 'note'), errs)
     if errs:
         return _errs_to_response(errs)
+    if not data.get('screening_date'):
+        return jsonify({'success': False, 'message': '请填写筛查日期'}), 400
     db.execute(
         """INSERT INTO screenings
            (baby_id, screening_type, screening_date, age_months, screening_method,
@@ -1055,6 +1213,9 @@ def screening_update(screening_id):
     data = request.get_json(silent=True)
     if not isinstance(data, dict):
         return jsonify({'success': False, 'message': '无效数据'}), 400
+    bad = _reject_container_fields(data)
+    if bad:
+        return jsonify({'success': False, 'message': bad}), 400
 
     errs = []
     _check_field(data, 'screening_date', errs, '筛查日期')
@@ -1062,6 +1223,10 @@ def screening_update(screening_id):
     _check_numbers(data, ('age_months',), errs)
     _check_enum(data, 'screening_type', errs, _E_SCREENING_TYPES, '筛查类型')
     _check_enum(data, 'result_status', errs, _E_SCREENING_STATUS, '结果判定')
+    _check_flag(data, 'referral_needed', errs)
+    _check_flag(data, 'referral_done', errs)
+    _check_texts(data, ('screening_type', 'screening_method', 'hospital', 'doctor',
+                        'result_summary', 'detail_left', 'detail_right', 'note'), errs)
     if errs:
         return _errs_to_response(errs)
 
@@ -1123,9 +1288,12 @@ def allergies_list(baby_id):
 @bp.route('/api/health/allergies/<int:baby_id>', methods=['POST'])
 def allergy_create(baby_id):
     """创建过敏记录"""
-    data = request.get_json()
+    data = json_body()
     if not data or not data.get('allergen_name'):
         return jsonify({'success': False, 'message': '请填写过敏原名称'}), 400
+    bad = _reject_container_fields(data)
+    if bad:
+        return jsonify({'success': False, 'message': bad}), 400
 
     db = get_db()
     ok, msg = _check_baby_exists(db, baby_id)
@@ -1136,8 +1304,12 @@ def allergy_create(baby_id):
     _check_enum(data, 'allergen_type', errs, _E_ALLERGY_TYPES, '过敏原类型')
     _check_enum(data, 'severity_level', errs, _E_ALLERGY_SEVERITY, '严重程度')
     _check_enum(data, 'status', errs, _E_ALLERGY_STATUS, '过敏状态')
+    _check_texts(data, ('allergen_name', 'reaction_detail', 'diagnosis_method',
+                        'diagnosed_by', 'management', 'note'), errs)
     if errs:
         return _errs_to_response(errs)
+    if not str(data.get('allergen_name') or '').strip():
+        return jsonify({'success': False, 'message': '请填写过敏原名称'}), 400
     db.execute(
         """INSERT INTO allergy_history
            (baby_id, allergen_type, allergen_name, reaction_detail, severity_level,
@@ -1163,10 +1335,15 @@ def allergy_update(allergy_id):
         return jsonify({'success': False, 'message': '无效数据'}), 400
 
     errs = []
+    bad = _reject_container_fields(data)
+    if bad:
+        return jsonify({'success': False, 'message': bad}), 400
     _check_dates(data, ('first_occurrence_date', 'last_occurrence_date'), errs)
     _check_enum(data, 'allergen_type', errs, _E_ALLERGY_TYPES, '过敏原类型')
     _check_enum(data, 'severity_level', errs, _E_ALLERGY_SEVERITY, '严重程度')
     _check_enum(data, 'status', errs, _E_ALLERGY_STATUS, '过敏状态')
+    _check_texts(data, ('allergen_name', 'reaction_detail', 'diagnosis_method',
+                        'diagnosed_by', 'management', 'note'), errs)
     if errs:
         return _errs_to_response(errs)
 
@@ -1219,9 +1396,12 @@ def feeding_summary_list(baby_id):
 @bp.route('/api/health/feeding_summary/<int:baby_id>', methods=['POST'])
 def feeding_summary_create(baby_id):
     """创建喂养摘要"""
-    data = request.get_json()
+    data = json_body()
     if not data or not data.get('record_month'):
         return jsonify({'success': False, 'message': '请选择月份'}), 400
+    bad = _reject_container_fields(data)
+    if bad:
+        return jsonify({'success': False, 'message': bad}), 400
 
     db = get_db()
     ok, msg = _check_baby_exists(db, baby_id)
@@ -1234,6 +1414,7 @@ def feeding_summary_create(baby_id):
     _check_numbers(data, ('avg_daily_ml', 'feeding_frequency', 'solid_food_count',
                           'weight_gain_month', 'height_gain_month'), errs)
     _check_enum(data, 'feeding_type', errs, _E_FEEDING_TYPES, '喂养方式')
+    _check_texts(data, ('feeding_type', 'concerns', 'note'), errs)
     if errs:
         return _errs_to_response(errs)
     db.execute(
@@ -1259,10 +1440,14 @@ def feeding_summary_update(summary_id):
         return jsonify({'success': False, 'message': '无效数据'}), 400
 
     errs = []
+    bad = _reject_container_fields(data)
+    if bad:
+        return jsonify({'success': False, 'message': bad}), 400
     _check_field(data, 'record_month', errs, '月份', kind='month')
     _check_numbers(data, ('avg_daily_ml', 'feeding_frequency', 'solid_food_count',
                           'weight_gain_month', 'height_gain_month'), errs)
     _check_enum(data, 'feeding_type', errs, _E_FEEDING_TYPES, '喂养方式')
+    _check_texts(data, ('feeding_type', 'concerns', 'note'), errs)
     if errs:
         return _errs_to_response(errs)
 
@@ -1435,7 +1620,10 @@ def vaccine_schedule_get(baby_id):
         # 生成疫苗计划
         schedule = []
         for v in VACCINE_SCHEDULE:
-            scheduled_date = birth + datetime.timedelta(days=v['scheduled_days'])
+            try:
+                scheduled_date = birth + datetime.timedelta(days=v['scheduled_days'])
+            except (OverflowError, ValueError):
+                return jsonify({'success': False, 'message': '宝宝出生日期超出可计算范围'}), 400
             key = f"{v['name']}_{v['dose']}"
             completed_record = completed_map.get(key)
             status = 'completed' if completed_record else ('overdue' if scheduled_date < datetime.date.today() else 'pending')
@@ -1487,7 +1675,11 @@ def vaccine_schedule_init(baby_id):
 
         count = 0
         for v in VACCINE_SCHEDULE:
-            scheduled_date = birth + datetime.timedelta(days=v['scheduled_days'])
+            try:
+                scheduled_date = birth + datetime.timedelta(days=v['scheduled_days'])
+            except (OverflowError, ValueError):
+                db.rollback()
+                return jsonify({'success': False, 'message': '宝宝出生日期超出可计算范围'}), 400
             db.execute(
                 """INSERT INTO vaccine_details 
                    (baby_id, vaccine_name, vaccine_type, dose_number, scheduled_date, status)
@@ -1607,30 +1799,43 @@ def growth_velocity(baby_id):
             date2 = datetime.datetime.strptime(latest['record_date'][:10], '%Y-%m-%d')
             days_diff = (date2 - date1).days
         except (ValueError, TypeError):
-            days_diff = 30
+            return jsonify({'success': True, 'message': '记录日期格式有误，无法计算生长速度', 'velocity': None})
 
+        # 同一天的两条记录：间隔为 0。旧代码把 days_diff 悄悄改成 30，
+        # 「同一天长高 0.1cm」被摊成 0.1cm/月 → 误报「增长偏慢」。说清楚算不了。
         if days_diff <= 0:
-            days_diff = 30
+            return jsonify({'success': True, 'message': '两次记录日期相同，无法计算生长速度', 'velocity': None})
 
-        height_velocity = ((latest['height'] - previous['height']) / days_diff * 30) if previous['height'] else None
-        weight_velocity = ((latest['weight'] - previous['weight']) / days_diff * 30 * 1000) if previous['weight'] else None  # 转为g/月
+        height_velocity = ((latest['height'] - previous['height']) / days_diff * 30) if previous['height'] is not None and latest['height'] is not None else None
+        weight_velocity = ((latest['weight'] - previous['weight']) / days_diff * 30 * 1000) if previous['weight'] is not None and latest['weight'] is not None else None  # 转为g/月
 
-        # 生长速度评估
-        age_months = latest['age_months'] or 0
+        # 生长速度评估：分档阈值只对 <=12 月龄有定义
+        # 月龄：先用记录里填的 age_months；没填按生日+记录日期推算（纠正月龄口径）。
+        # 旧代码 `or 0` 把「没填」当 0 月龄 —— 2 岁孩子 0.5cm/月 会被套进
+        # 「0-3 月龄 <2cm/月」误报增长偏慢。算不出月龄就不下月龄相关结论。
+        age_months = latest['age_months']
+        if age_months is None:
+            try:
+                baby = db.execute('SELECT birthday, due_date FROM babies WHERE id = ?', (baby_id,)).fetchone()
+                if baby and baby['birthday']:
+                    age_months, _ = growth_utils.corrected_age_months(
+                        baby['birthday'], baby['due_date'], latest['record_date'])
+            except Exception:
+                age_months = None
         alerts = []
 
         if height_velocity is not None:
-            if age_months <= 3 and height_velocity < 2:
+            if age_months is not None and age_months <= 3 and height_velocity < 2:
                 alerts.append({'type': 'warning', 'message': '0-3月龄身高增长偏慢（<2cm/月），建议咨询医生'})
-            elif 3 < age_months <= 12 and height_velocity < 1:
+            elif age_months is not None and 3 < age_months <= 12 and height_velocity < 1:
                 alerts.append({'type': 'warning', 'message': '3-12月龄身高增长偏慢（<1cm/月），建议咨询医生'})
             elif height_velocity > 5:
                 alerts.append({'type': 'info', 'message': '身高增长较快'})
 
         if weight_velocity is not None:
-            if age_months <= 3 and weight_velocity < 400:
+            if age_months is not None and age_months <= 3 and weight_velocity < 400:
                 alerts.append({'type': 'warning', 'message': '0-3月龄体重增长偏慢（<400g/月），建议咨询医生'})
-            elif 3 < age_months <= 12 and weight_velocity < 200:
+            elif age_months is not None and 3 < age_months <= 12 and weight_velocity < 200:
                 alerts.append({'type': 'warning', 'message': '3-12月龄体重增长偏慢（<200g/月），建议咨询医生'})
             elif weight_velocity > 1500:
                 alerts.append({'type': 'warning', 'message': '体重增长过快，注意喂养量'})
@@ -1638,8 +1843,10 @@ def growth_velocity(baby_id):
         return jsonify({
             'success': True,
             'velocity': {
-                'height_cm_per_month': round(height_velocity, 2) if height_velocity else None,
-                'weight_g_per_month': round(weight_velocity, 0) if weight_velocity else None,
+                # 用 `is not None`：体重刚好没变（velocity == 0.0）是有效结论，
+                # 旧写法 `if height_velocity` 会把 0.0 当成「没算出来」返回 null
+                'height_cm_per_month': round(height_velocity, 2) if height_velocity is not None else None,
+                'weight_g_per_month': round(weight_velocity, 0) if weight_velocity is not None else None,
                 'period_days': days_diff,
                 'from_date': previous['record_date'],
                 'to_date': latest['record_date'],
@@ -1819,9 +2026,10 @@ def _followup_suggested_date(birthday, age_months):
     """建议日期 = 出生 + 月龄 × 30.44 天，四舍五入到日。生日无效返回 None。"""
     try:
         birth = datetime.datetime.strptime((birthday or '')[:10], '%Y-%m-%d').date()
-    except (ValueError, TypeError):
+        return birth + datetime.timedelta(days=round(age_months * 30.44))
+    except (ValueError, TypeError, OverflowError):
+        # OverflowError：历史脏生日 9999-12-31 + 月龄偏移超出 date 上限
         return None
-    return birth + datetime.timedelta(days=round(age_months * 30.44))
 
 
 def build_followup_items(db, baby):
@@ -1932,7 +2140,8 @@ def followup_plan_put(baby_id):
     if not isinstance(data, dict):
         return jsonify({'success': False, 'message': '无效数据'}), 400
     age_months = data.get('age_months')
-    if not isinstance(age_months, (int, float)) or age_months < 0 or age_months > 84:
+    if isinstance(age_months, bool) or not isinstance(age_months, (int, float)) \
+            or not math.isfinite(age_months) or age_months < 0 or age_months > 84:
         return jsonify({'success': False, 'message': '月龄档无效'}), 400
     known = {s['age_months'] for s in FOLLOWUP_SCHEDULE}
     if float(age_months) not in {float(k) for k in known}:
@@ -1947,9 +2156,13 @@ def followup_plan_put(baby_id):
         planned = planned_norm
 
     db = get_db()
-    if not _check_baby_exists(db, baby_id):
-        return jsonify({'success': False, 'message': '宝宝不存在'}), 404
-    note = (data.get('note') or '').strip()[:200]
+    ok_baby, baby_msg = _check_baby_exists(db, baby_id)
+    if not ok_baby:
+        return jsonify({'success': False, 'message': baby_msg}), 404
+    ok_note, note, nerr = as_text(data.get('note'), '备注', max_length=200)
+    if not ok_note:
+        return jsonify({'success': False, 'message': nerr}), 400
+    note = note.strip()[:200]
     db.execute(
         """INSERT INTO followup_plans (baby_id, age_months, planned_date, status, note)
            VALUES (?, ?, ?, 'planned', ?)
@@ -1971,8 +2184,11 @@ def followup_plan_delete(baby_id):
     if age_months is None:
         return jsonify({'success': False, 'message': '缺少月龄参数'}), 400
     db = get_db()
-    if not _check_baby_exists(db, baby_id):
-        return jsonify({'success': False, 'message': '宝宝不存在'}), 404
+    # ⚠ _check_baby_exists 返回 (ok, msg) 元组；元组恒为真，"if not _check_baby_exists(...)"
+    # 永远进不去 404 分支（已踩过：幽灵 baby_id 照样写入 followup_plans）。
+    ok_baby, baby_msg = _check_baby_exists(db, baby_id)
+    if not ok_baby:
+        return jsonify({'success': False, 'message': baby_msg}), 404
     cur = db.execute(
         'DELETE FROM followup_plans WHERE baby_id = ? AND age_months = ?',
         (baby_id, age_months),

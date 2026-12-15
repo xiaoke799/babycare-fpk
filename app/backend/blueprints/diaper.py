@@ -11,8 +11,8 @@ from flask import Blueprint, request, jsonify
 
 from utils import get_db, json_body, normalize_author
 from blueprints.analytics import _parse_datetime
-from validators import (validate_enum, validate_text_length, validate_datetime,
-                        VALID_DIAPER_TYPES, NOTE_MAX_LENGTH,
+from validators import (validate_enum, validate_text_length, validate_datetime, validate_date,
+                        VALID_DIAPER_TYPES, NOTE_MAX_LENGTH, NAME_MAX_LENGTH,
                         VALID_STOOL_TEXTURES, VALID_STOOL_AMOUNTS)
 
 bp = Blueprint("diaper", __name__)
@@ -69,9 +69,12 @@ def _validate_diaper_payload(data):
     ok, note, err = validate_text_length(data.get("note"), NOTE_MAX_LENGTH, "备注")
     if not ok:
         return None, (jsonify({"success": False, "message": err}), 400)
+    ok, brand, err = validate_text_length(data.get("brand"), NAME_MAX_LENGTH, "尿布品牌")
+    if not ok:
+        return None, (jsonify({"success": False, "message": err}), 400)
 
     return (change_time, diaper_type, color, skin_condition, texture, amount,
-            data.get("brand"), note), None
+            brand, note), None
 
 
 @bp.route("/api/babies/<int:baby_id>/diaper", methods=["POST"])
@@ -101,16 +104,22 @@ def add_diaper_record(baby_id):
 def list_diaper_records(baby_id):
     """获取换尿布记录列表"""
     db = get_db()
-    start = request.args.get("start", "")
-    end = request.args.get("end", "")
+    # 非法日期参数必须 400（否则 200 空数组像「记录没了」）
+    ok, start, err = validate_date(request.args.get("start"), "开始日期")
+    if not ok:
+        return jsonify({"success": False, "message": err}), 400
+    ok, end, err = validate_date(request.args.get("end"), "结束日期")
+    if not ok:
+        return jsonify({"success": False, "message": err}), 400
     query = "SELECT * FROM diaper_records WHERE baby_id = ?"
     params = [baby_id]
     if start:
         query += " AND change_time >= ?"
         params.append(start)
     if end:
-        query += " AND change_time <= ?"
-        params.append(end + " 23:59:59")
+        # end 已归一化成纯日期；上界用次日零点（兼容历史带 T 的时间，且不破索引）
+        query += " AND change_time < ?"
+        params.append((datetime.date.fromisoformat(end) + datetime.timedelta(days=1)).isoformat())
     # 分页：早期死写 LIMIT 100 —— 换尿布一天好几次，一周多就把列表占满，
     # 更早的记录在页面上直接"消失"，统计也跟着偏。现在默认取最近 500 条并返回 total，
     # 需要更早的可传 limit/offset 翻页。
@@ -126,7 +135,9 @@ def list_diaper_records(baby_id):
     except (TypeError, ValueError):
         limit = 500
     limit = max(1, min(limit, 2000))
-    offset = max(0, request.args.get("offset", type=int) or 0)
+    # 超大 offset（如 999999999999999999999）超过 SQLite INTEGER 上限，绑定即抛
+    # OverflowError/InterfaceError ⇒ 500。翻页偏移封顶（超过总量本来也只会返回空页）。
+    offset = min(max(request.args.get("offset", type=int) or 0, 0), 1_000_000)
     query += " LIMIT ? OFFSET ?"
     rows = db.execute(query, params + [limit, offset]).fetchall()
     return jsonify({

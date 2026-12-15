@@ -20,6 +20,7 @@ from flask import Blueprint, jsonify, request, url_for
 from logger import get_logger
 from user_context import require_admin
 from utils import get_db
+from validators import as_text, as_flag
 
 bp = Blueprint("consent", __name__, url_prefix="/api/consent")
 
@@ -91,19 +92,25 @@ def consent_required():
 def consent_grant():
     """记录一次同意。必须显式声明自己是监护人。"""
     _ensure_table()
-    data = request.get_json(silent=True) or {}
-    # 没勾选监护人确认就不给记 —— 不能让前端漏传就默认通过
-    if not data.get("is_guardian"):
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict):
+        data = {}
+    # 没勾选监护人确认就不给记 —— 不能让前端漏传就默认通过；
+    # 也不能让字符串 "false" 或非空数组蒙混成「已确认」（旧写法只判 truthy）
+    ok_g, guardian, gerr = as_flag(data.get("is_guardian"), "监护人确认")
+    if not ok_g or not guardian:
         return jsonify({"success": False,
                         "message": "请确认您是儿童的监护人"}), 400
+    ok_v, app_version, verr = as_text(data.get("app_version"), "版本号", max_length=32)
+    if not ok_v:
+        return jsonify({"success": False, "message": verr}), 400
     db = get_db()
     db.execute(
         "INSERT INTO consent_records"
         " (agreed_at, terms_version, privacy_version, is_guardian, app_version)"
         " VALUES (?,?,?,?,?)",
         (datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-         TERMS_VERSION, PRIVACY_VERSION, 1,
-         str(data.get("app_version") or "")[:32]),
+         TERMS_VERSION, PRIVACY_VERSION, 1, app_version),
     )
     db.commit()
     get_logger(__name__).info("记录用户同意：协议 %s / 隐私 %s", TERMS_VERSION, PRIVACY_VERSION)

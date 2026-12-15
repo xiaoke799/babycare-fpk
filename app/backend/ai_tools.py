@@ -48,6 +48,8 @@ from validators import (
     DURATION_MAX,
     NOTE_MAX_LENGTH,
     NAME_MAX_LENGTH,
+    as_flag,
+    as_text,
 )
 # 照护类型的中文标签真值源（与 CSV/时间线/前端同一份）。
 # 模型拿到 {"bath": 3, "track_card": 2} 只会照着念英文键，或者把 track_card
@@ -905,7 +907,11 @@ def _run_create_sleep_record(args: Dict[str, Any], db: sqlite3.Connection, baby_
     if is_nap in (None, ""):
         is_nap = None
     else:
-        is_nap = 1 if bool(is_nap) else 0
+        # bool("false")/bool(["x"]) 恒 True ⇒ 模型传字符串/数组也会被记成小憩。
+        # 显式标记必须按真值解析，乱值直接报错而不是静默猜一个。
+        ok_f, is_nap, ferr = as_flag(is_nap, "is_nap")
+        if not ok_f:
+            return {"success": False, "error": ferr}
 
     ok, note, err = validate_text_length(args.get("note"), NOTE_MAX_LENGTH, "备注")
     if not ok:
@@ -1059,10 +1065,16 @@ def _run_create_health_record(args: Dict[str, Any], db: sqlite3.Connection, baby
         return {"success": False, "error": f"record_type 无效: {record_type}，可选 {'/'.join(HEALTH_TYPE_LIST)}"}
 
     def _txt(key, limit):
-        v = args.get(key)
-        return str(v).strip()[:limit] if v not in (None, "") else ""
+        # 旧写法 str(v).strip()[:limit] 会把 list/dict 变成 "['x']" 静默入库。
+        ok_t, v, err_t = as_text(args.get(key), key, max_length=limit)
+        if not ok_t:
+            raise ValueError(err_t)
+        return (v or "").strip()[:limit]
 
-    symptom = _txt("symptom", 200)
+    try:
+        symptom = _txt("symptom", 200)
+    except ValueError as e:
+        return {"success": False, "error": str(e)}
     temperature = args.get("temperature")
     if temperature in (None, ""):
         temperature = None
@@ -1076,7 +1088,10 @@ def _run_create_health_record(args: Dict[str, Any], db: sqlite3.Connection, baby
             return {"success": False, "error": "temperature 应在 30-45 ℃ 之间"}
 
     # title 是 NOT NULL。没给就按「类型中文名 + 症状」推导，与 REST 接口同口径。
-    title = _txt("title", 200)
+    try:
+        title = _txt("title", 200)
+    except ValueError as e:
+        return {"success": False, "error": str(e)}
     if not title:
         title = HEALTH_TYPE_NAMES[record_type] + (f" · {symptom[:40]}" if symptom else "")
     if not title:
@@ -1102,7 +1117,10 @@ def _run_create_health_record(args: Dict[str, Any], db: sqlite3.Connection, baby
     if not ok:
         return {"success": False, "error": err}
 
-    medication = _txt("medication", 200)
+    try:
+        medication = _txt("medication", 200)
+    except ValueError as e:
+        return {"success": False, "error": str(e)}
 
     height = args.get("height")
     if height is not None:
@@ -1282,7 +1300,8 @@ def _convert_update_value(kind: str, value: Any, field_name: str) -> Tuple[bool,
             return False, None, f"{field_name}无效：{value!r}，应为 good/normal/poor"
         return True, v, None
     if kind == "bool_int":
-        return True, (1 if bool(value) else 0), None
+        # 同 REST 写入端 as_flag：'false'/'0'/容器不是 False，是「值不合法」
+        return as_flag(value, field_name)
     if kind == "temperature":
         try:
             t = float(value)
@@ -1292,7 +1311,10 @@ def _convert_update_value(kind: str, value: Any, field_name: str) -> Tuple[bool,
             return False, None, f"{field_name}应在 30-45 ℃ 之间"
         return True, t, None
     if kind == "title":
-        s = str(value or "").strip()[:200]
+        ok_t, s, err_t = as_text(value, field_name, max_length=200)
+        if not ok_t:
+            return False, None, err_t
+        s = s.strip()[:200]
         if not s:
             return False, None, f"{field_name}不能为空"
         return True, s, None
@@ -1435,7 +1457,11 @@ def _run_delete_record(args: Dict[str, Any], db: sqlite3.Connection, baby_id: in
     except (TypeError, ValueError):
         return {"success": False, "error": "record_id 必须为整数"}
 
-    confirm = bool(args.get("confirm"))
+    # bool("false")/bool(["x"]) 恒 True ⇒ 模型哪怕把 confirm 写成 "false"
+    # 也会真删。删除只认真布尔/0/1，其它一律拒掉并不执行。
+    ok_f, confirm, ferr = as_flag(args.get("confirm"), "confirm")
+    if not ok_f:
+        return {"success": False, "error": ferr or "confirm 需为布尔值"}
     if not confirm:
         return {"success": False, "error": "删除操作需显式传 confirm=True 确认，本次未执行。"}
 

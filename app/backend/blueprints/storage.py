@@ -550,8 +550,13 @@ def detect_orphan_photos():
 @require_admin
 def cleanup_orphan_photos():
     """清理孤立的照片文件。请求体可传 {"dry_run": true} 仅预览。"""
-    data = request.get_json(silent=True) or {}
-    dry_run = bool(data.get("dry_run", False))
+    raw = request.get_json(silent=True)
+    data = raw if isinstance(raw, dict) else {}
+    dry_raw = data.get("dry_run", False)
+    if isinstance(dry_raw, (list, dict, tuple, set)):
+        return jsonify({"success": False, "message": "dry_run 格式不正确"}), 400
+    # bool("false") == True：字符串别当成真，'0'/'false'/空都是不干跑
+    dry_run = dry_raw in (True, 1, "1", "true", "True")
 
     dirs = _ensure_dirs()
     photos_dir = dirs["photos"]
@@ -641,8 +646,11 @@ def log_files():
 @require_admin
 def cleanup_logs():
     """清理日志文件。可按天数清理旧的 error_tracker，或直接清空文件日志。"""
-    data = request.get_json(silent=True) or {}
+    raw = request.get_json(silent=True)
+    data = raw if isinstance(raw, dict) else {}
     action = data.get("action", "truncate")  # truncate | clear_error_db
+    if not isinstance(action, str):
+        return jsonify({"success": False, "message": "action 格式不正确"}), 400
     errors = []
     freed = 0
 
@@ -728,7 +736,13 @@ def set_auto_backup_config():
 
     with _auto_backup_lock:
         if "enabled" in data:
-            cfg["enabled"] = bool(data["enabled"])
+            # bool("false") == True ⇒ 前端传字符串/数组会被当成「开启」，
+            # 自动备份永远停不下来。同 as_flag 口径，乱值直接拒。
+            from validators import as_flag
+            ok_en, en, enerr = as_flag(data["enabled"], "enabled")
+            if not ok_en:
+                return jsonify({"success": False, "message": enerr}), 400
+            cfg["enabled"] = bool(en)
         if new_interval is not None:
             cfg["interval_hours"] = max(1, min(new_interval, 720))  # 1 小时 ~ 30 天
         if new_keep is not None:

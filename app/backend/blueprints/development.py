@@ -7,13 +7,14 @@
 """
 
 import datetime
+import math
 import json
 from flask import Blueprint, request, jsonify
 
 from utils import get_db, row_to_dict, rows_to_list, json_body, normalize_author
 from logger import get_logger
 from user_context import require_not_integration
-from validators import (validate_enum, validate_date, validate_text_length,
+from validators import (validate_enum, validate_date, validate_text_length, as_text, as_flag,
                         validate_height, validate_weight, validate_head_circumference,
                         NOTE_MAX_LENGTH, NAME_MAX_LENGTH,
                         TITLE_MAX_LENGTH, CONTENT_MAX_LENGTH)
@@ -86,6 +87,9 @@ def add_milestone(baby_id):
                                        VALID_MILESTONE_CATEGORIES, "分类")
     if not ok:
         return jsonify({"success": False, "message": cerr}), 400
+    ok, is_first, ferr = as_flag(data.get("is_first"), "首次标记")
+    if not ok:
+        return jsonify({"success": False, "message": ferr}), 400
 
     db = get_db()
     db.execute(
@@ -93,7 +97,7 @@ def add_milestone(baby_id):
            VALUES (?, ?, ?, ?, ?, ?, ?)""",
         (baby_id, title, desc or "",
          achieved_date, category or "other",
-         1 if data.get("is_first") else 0, normalize_author(data))
+         is_first, normalize_author(data))
     )
     db.commit()
     return jsonify({"success": True, "message": "里程碑已添加"})
@@ -132,8 +136,11 @@ def update_milestone(baby_id, record_id):
         fields.append(f"{key} = ?")
         values.append(value)
     if "is_first" in data:
+        ok, is_first, ferr = as_flag(data["is_first"], "首次标记")
+        if not ok:
+            return jsonify({"success": False, "message": ferr}), 400
         fields.append("is_first = ?")
-        values.append(1 if data["is_first"] else 0)
+        values.append(is_first)
     if not fields:
         return jsonify({"success": False, "message": "无更新字段"}), 400
     values.extend([record_id, baby_id])
@@ -245,9 +252,14 @@ def _asq_int(data, key, lo, hi, default=None):
     if isinstance(v, bool):
         raise ValueError("%s 必须是数字" % key)
     try:
-        n = int(v)
+        f = float(v)
     except (TypeError, ValueError):
         raise ValueError("%s 必须是数字" % key)
+    # 注释说「字符串、浮点一律判非法」，旧代码却 int("5")/int(5.7) 都放行；
+    # 且 int(float("inf")) 是 OverflowError（不在捕获列表里）→ 500
+    if not math.isfinite(f) or f != int(f):
+        raise ValueError("%s 必须是整数" % key)
+    n = int(f)
     if n < lo or n > hi:
         raise ValueError("%s 应在 %d~%d 之间" % (key, lo, hi))
     return n
@@ -260,16 +272,15 @@ def _validate_asq_payload(data):
     for col, label in ASQ_AREAS:
         scores.append(_asq_int(data, col, 0, ASQ_MAX_AREA_SCORE, default=0))
 
-    date_str = str(data.get("screening_date") or "").strip()
-    if not date_str:
-        date_str = datetime.date.today().strftime("%Y-%m-%d")
-    else:
-        try:
-            datetime.datetime.strptime(date_str[:10], "%Y-%m-%d")
-        except ValueError:
-            raise ValueError("筛查日期格式不正确")
+    ok, screening_date, derr = validate_date(data.get("screening_date"), "筛查日期",
+                                             default_today=True)
+    if not ok:
+        raise ValueError(derr)
+    date_str = screening_date
 
-    note = str(data.get("note") or "")[:500]
+    ok, note, nerr = as_text(data.get("note"), "备注", max_length=500)
+    if not ok:
+        raise ValueError(nerr)
     return months, scores, sum(scores), date_str, note
 
 
@@ -540,6 +551,8 @@ def add_checkup_record(baby_id):
             age_months = float(age_months)
         except (TypeError, ValueError):
             return jsonify({"success": False, "message": "月龄必须为数字"}), 400
+        if not math.isfinite(age_months):
+            return jsonify({"success": False, "message": "月龄必须为数字"}), 400
         if age_months < 0 or age_months > 72:
             return jsonify({"success": False, "message": "月龄需在 0-72 之间"}), 400
     else:
@@ -558,6 +571,10 @@ def add_checkup_record(baby_id):
     if not ok:
         return jsonify({"success": False, "message": nerr2}), 400
 
+    ok, result_txt, rerr = as_text(data.get("result"), "体检结果", max_length=50, default="normal")
+    if not ok:
+        return jsonify({"success": False, "message": rerr}), 400
+
     db = get_db()
 
     # 保存体检记录
@@ -567,7 +584,7 @@ def add_checkup_record(baby_id):
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
         (baby_id, checkup_date, age_months,
          height, weight, head_circumference,
-         doctor or "", hospital or "", data.get("result", "normal"),
+         doctor or "", hospital or "", result_txt,
          advice or "", next_checkup_date, note or "",
          normalize_author(data))
     )
@@ -659,15 +676,25 @@ def _validate_solid_food_payload(data):
     ok, note, err = validate_text_length(data.get("note"), NOTE_MAX_LENGTH, "备注")
     if not ok:
         return None, (jsonify({"success": False, "message": err}), 400)
+    ok, amount_txt, err = as_text(data.get("amount"), "食用量", max_length=50)
+    if not ok:
+        return None, (jsonify({"success": False, "message": err}), 400)
+    ok, reaction_detail, err = as_text(data.get("reaction_detail"), "过敏反应详情",
+                                       max_length=200)
+    if not ok:
+        return None, (jsonify({"success": False, "message": err}), 400)
+    ok, is_favorite, err = as_flag(data.get("is_favorite"), "喜爱标记")
+    if not ok:
+        return None, (jsonify({"success": False, "message": err}), 400)
 
     return (
         food_name,
         food_category or "vegetable",
         first_try_date,
-        str(data.get("amount") or "")[:50],
+        amount_txt,
         reaction or "none",
-        str(data.get("reaction_detail") or "")[:200],
-        1 if data.get("is_favorite") else 0,
+        reaction_detail,
+        is_favorite,
         note or "",
     ), None
 
@@ -808,9 +835,12 @@ def add_leap_record(baby_id):
     # 飞跃期数限定在 Wonder Weeks 的 1~10：早期不校验，填 99 也能入库，
     # 前端「第 N 次飞跃」和预测表就对不上了
     try:
-        leap_number = int(data["leap_number"])
+        leap_f = float(data["leap_number"])
     except (TypeError, ValueError):
         return jsonify({"success": False, "message": "飞跃期数需要是数字"}), 400
+    if not math.isfinite(leap_f) or leap_f != int(leap_f):
+        return jsonify({"success": False, "message": "飞跃期数需要是数字"}), 400
+    leap_number = int(leap_f)
     if not (LEAP_NUMBER_MIN <= leap_number <= LEAP_NUMBER_MAX):
         return jsonify({"success": False,
                         "message": "飞跃期数需在 %d~%d 之间" % (LEAP_NUMBER_MIN, LEAP_NUMBER_MAX)}), 400
@@ -830,13 +860,16 @@ def add_leap_record(baby_id):
     ok, note, err = validate_text_length(data.get("note"), NOTE_MAX_LENGTH, "备注")
     if not ok:
         return jsonify({"success": False, "message": err}), 400
+    ok, is_completed, err = as_flag(data.get("is_completed"), "完成标记")
+    if not ok:
+        return jsonify({"success": False, "message": err}), 400
 
     db = get_db()
     db.execute(
         """INSERT INTO leap_records (baby_id, leap_number, start_date, end_date, is_completed, note)
            VALUES (?, ?, ?, ?, ?, ?)""",
         (baby_id, leap_number, start_date, end_date,
-         1 if data.get("is_completed") else 0, note or "")
+         is_completed, note or "")
     )
     db.commit()
     return jsonify({"success": True, "message": "记录已添加"})
@@ -966,7 +999,10 @@ def countdowns_create(baby_id):
     data = json_body()
     if not isinstance(data, dict):
         return jsonify({"success": False, "message": "无效数据"}), 400
-    title = (data.get("title") or "").strip()
+    ok, raw_title, terr = as_text(data.get("title"), "事件名称", max_length=200)
+    if not ok:
+        return jsonify({"success": False, "message": terr}), 400
+    title = raw_title.strip()
     if not title or len(title) > 40:
         return jsonify({"success": False, "message": "请填写 40 字以内的事件名称"}), 400
     target = data.get("target_date") or ""
@@ -975,7 +1011,10 @@ def countdowns_create(baby_id):
     if not ok_d:
         return jsonify({"success": False, "message": derr}), 400
     target = target_norm
-    note = (data.get("note") or "").strip()[:200]
+    ok_n, raw_note, nerr = as_text(data.get("note"), "备注", max_length=200)
+    if not ok_n:
+        return jsonify({"success": False, "message": nerr}), 400
+    note = raw_note.strip()[:200]
 
     db = get_db()
     if not db.execute("SELECT 1 FROM babies WHERE id = ?", (baby_id,)).fetchone():
@@ -1003,16 +1042,25 @@ def countdowns_update(baby_id, item_id):
     if not existing:
         return jsonify({"success": False, "message": "倒计时不存在"}), 404
 
-    title = (data.get("title") or "").strip() or existing["title"]
+    ok_t, raw_title, terr = as_text(data.get("title"), "事件名称", max_length=200)
+    if not ok_t:
+        return jsonify({"success": False, "message": terr}), 400
+    title = raw_title.strip() or existing["title"]
     if len(title) > 40:
         return jsonify({"success": False, "message": "事件名称 40 字以内"}), 400
-    target = (data.get("target_date") or existing["target_date"])[:10]
+    raw_target = data.get("target_date") or existing["target_date"]
+    if not isinstance(raw_target, str):
+        return jsonify({"success": False, "message": "目标日期格式应为 YYYY-MM-DD"}), 400
+    target = raw_target[:10]
     # validate_date 返回 (ok, 归一化值, 错误)
     ok_d, target_norm, derr = validate_date(target, "目标日期")
     if not ok_d:
         return jsonify({"success": False, "message": derr}), 400
     target = target_norm
     note = (data.get("note") if data.get("note") is not None else existing["note"])
+    ok_n, note, nerr = as_text(note, "备注", max_length=200)
+    if not ok_n:
+        return jsonify({"success": False, "message": nerr}), 400
     note = (note or "").strip()[:200]
 
     db.execute(

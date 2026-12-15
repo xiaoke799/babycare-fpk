@@ -8,14 +8,16 @@
 
 import os
 import re
+import json as _json
 import uuid
 import shutil
+import math
 import datetime
 
 from flask import Blueprint, request, jsonify, send_file
 
 from utils import get_db, row_to_dict, rows_to_list, json_body, normalize_author
-from validators import validate_date
+from validators import validate_date, as_text, as_flag, CONTENT_MAX_LENGTH, NOTE_MAX_LENGTH
 # 🔴 照片的改/删一律用 require_not_integration（判来源）而不是 require_admin（判身份）。
 #require_admin 会把「家庭里的非管理员成员」当外人 ⇒ 他删不掉自家宝宝的照片，
 #    而他明明能在前端看到并编辑这些照片（这是 2026-10-06 打分时实测出来的：
@@ -115,22 +117,46 @@ bp = Blueprint("photos", __name__)
 def add_growth_photo(baby_id):
     """添加成长照片记录"""
     data = json_body()
-    if not data.get("photo_date") or not data.get("photo_path"):
+    ok, photo_date, derr = validate_date(data.get("photo_date"), "照片日期")
+    if not ok:
+        return jsonify({"success": False, "message": derr}), 400
+    ok, photo_path, perr = as_text(data.get("photo_path"), "照片路径", max_length=500)
+    if not ok:
+        return jsonify({"success": False, "message": perr}), 400
+    photo_path = photo_path.strip()
+    if not photo_date or not photo_path:
         return jsonify({"success": False, "message": "请填写日期和照片路径"}), 400
+
+    ok, caption, cerr = as_text(data.get("caption"), "照片说明", max_length=200)
+    if not ok:
+        return jsonify({"success": False, "message": cerr}), 400
+    ok, category, cat_err = as_text(data.get("category"), "照片分类", max_length=50,
+                                    default="monthly")
+    if not ok:
+        return jsonify({"success": False, "message": cat_err}), 400
+    category = (category or "monthly").strip() or "monthly"
+    raw_age = data.get("age_months")
+    age_months = None
+    if raw_age not in (None, ""):
+        try:
+            age_months = float(raw_age)
+        except (TypeError, ValueError):
+            return jsonify({"success": False, "message": "月龄必须为数字"}), 400
+        if not math.isfinite(age_months) or age_months < 0 or age_months > 360:
+            return jsonify({"success": False, "message": "月龄必须为 0-360 的数字"}), 400
 
     # 校验 photo_path 必须是 DATA_DIR 内的合法相对路径，防止写入越界值后被
     # serve_photo 读到任意文件。
-    is_safe, _full, _err = _resolve_photo_path(data["photo_path"])
+    is_safe, _full, _err = _resolve_photo_path(photo_path)
     if not is_safe:
-        logger.warning("成长照片路径非法，已拒绝: %s", data["photo_path"])
+        logger.warning("成长照片路径非法，已拒绝: %s", photo_path)
         return jsonify({"success": False, "message": "照片路径非法"}), 400
 
     db = get_db()
     db.execute(
         """INSERT INTO growth_photos (baby_id, photo_date, photo_path, age_months, caption, category)
            VALUES (?, ?, ?, ?, ?, ?)""",
-        (baby_id, data["photo_date"], data["photo_path"], data.get("age_months"),
-         data.get("caption", ""), data.get("category", "monthly")),
+        (baby_id, photo_date, photo_path, age_months, caption, category),
     )
     db.commit()
     return jsonify({"success": True, "message": "照片记录已添加"})
@@ -161,11 +187,45 @@ def get_growth_photos(baby_id):
 # ==================== API: 日记 ====================
 
 
+def _clean_diary_photos(raw):
+    """校验并归一化日记的照片 id 列表，返回 (json_str, 错误)。
+
+    列里只存照片 id 数组（前端 parseDiaryPhotos 直接拿元素拼缩略图 URL）。
+    旧实现 _json.dumps(raw) 原样入库：传 {"x":1} 会被前端 JSON.parse 后判非数组丢弃，
+    传 ["x"] 或 [{"x":1}] 会拼出 /api/photos/thumbnail/x 裂图，且 200 保存成功。
+    """
+    if raw is None:
+        return "[]", None
+    if not isinstance(raw, list):
+        return None, "照片列表格式无效"
+    if len(raw) > 50:
+        return None, "照片最多 50 张"
+    ids = []
+    for item in raw:
+        if isinstance(item, bool):
+            return None, "照片列表格式无效"
+        if isinstance(item, int):
+            pid = item
+        elif isinstance(item, str) and item.strip().isdigit():
+            pid = int(item.strip())
+        else:
+            return None, "照片列表格式无效"
+        if pid <= 0:
+            return None, "照片列表格式无效"
+        if pid not in ids:
+            ids.append(pid)
+    return _json.dumps(ids, ensure_ascii=False), None
+
+
 @bp.route("/api/babies/<int:baby_id>/diary", methods=["POST"])
 def add_diary_entry(baby_id):
     """添加日记"""
     data = json_body()
-    if not data.get("title") or not data.get("entry_date"):
+    ok, title, terr = as_text(data.get("title"), "标题", max_length=200)
+    if not ok:
+        return jsonify({"success": False, "message": terr}), 400
+    title = title.strip()
+    if not title or not data.get("entry_date"):
         return jsonify({"success": False, "message": "请填写标题和日期"}), 400
 
     import json as _json
@@ -176,14 +236,22 @@ def add_diary_entry(baby_id):
     if not ok:
         return jsonify({"success": False, "message": derr}), 400
 
-    photos = _json.dumps(data.get("photos", []), ensure_ascii=False)
+    ok, content, cerr = as_text(data.get("content"), "内容", max_length=CONTENT_MAX_LENGTH)
+    if not ok:
+        return jsonify({"success": False, "message": cerr}), 400
+    ok, mood, merr = as_text(data.get("mood"), "心情", max_length=50)
+    if not ok:
+        return jsonify({"success": False, "message": merr}), 400
+    photos, perr = _clean_diary_photos(data.get("photos", []))
+    if perr:
+        return jsonify({"success": False, "message": perr}), 400
 
     db = get_db()
     db.execute(
         """INSERT INTO diary_entries (baby_id, title, content, entry_date, mood, photos, author)
            VALUES (?, ?, ?, ?, ?, ?, ?)""",
-        (baby_id, data["title"], data.get("content", ""),
-         entry_date, data.get("mood"), photos, normalize_author(data)),
+        (baby_id, title, content or "",
+         entry_date, mood or None, photos, normalize_author(data)),
     )
     db.commit()
     return jsonify({"success": True, "message": "日记已添加"})
@@ -231,6 +299,19 @@ def update_diary_entry(baby_id, entry_id):
     if not data:
         return jsonify({"success": False, "message": "无效数据"}), 400
 
+    ok, title, terr = as_text(data.get("title"), "标题", max_length=200)
+    if not ok:
+        return jsonify({"success": False, "message": terr}), 400
+    title = title.strip()
+    if not title:
+        return jsonify({"success": False, "message": "请填写标题"}), 400
+    ok, content, cerr = as_text(data.get("content"), "内容", max_length=CONTENT_MAX_LENGTH)
+    if not ok:
+        return jsonify({"success": False, "message": cerr}), 400
+    ok, mood, merr = as_text(data.get("mood"), "心情", max_length=50)
+    if not ok:
+        return jsonify({"success": False, "message": merr}), 400
+
     db = get_db()
     # entry_date 是可选项：只有传了才改。传了就按统一格式收口，
     # 免得列表里同一天两种写法排不到一起。
@@ -239,21 +320,30 @@ def update_diary_entry(baby_id, entry_id):
         ok, entry_date, derr = validate_date(entry_date, "日记日期")
         if not ok:
             return jsonify({"success": False, "message": derr}), 400
-    # author 是可选的：只有传了才改（不传就保持原值，别把它抹成空）
-    if "author" in data:
-        cur = db.execute(
-            """UPDATE diary_entries SET title=?, content=?, entry_date=?, mood=?, author=?
-               WHERE id=? AND baby_id=?""",
-            (data.get("title"), data.get("content", ""), entry_date,
-             data.get("mood"), normalize_author(data), entry_id, baby_id)
-        )
     else:
-        cur = db.execute(
-            """UPDATE diary_entries SET title=?, content=?, entry_date=?, mood=?
-               WHERE id=? AND baby_id=?""",
-            (data.get("title"), data.get("content", ""), entry_date,
-             data.get("mood"), entry_id, baby_id)
-        )
+        # 不传日期就保持原值（旧代码会把 entry_date 写成 NULL 撞 NOT NULL → 400）
+        row = db.execute("SELECT entry_date FROM diary_entries WHERE id=? AND baby_id=?",
+                         (entry_id, baby_id)).fetchone()
+        if not row:
+            return jsonify({"success": False, "message": "日记不存在"}), 404
+        entry_date = row["entry_date"]
+    # author 是可选的：只有传了才改（不传就保持原值，别把它抹成空）
+    sets = ["title=?", "content=?", "entry_date=?", "mood=?"]
+    vals = [title, content or "", entry_date, mood or None]
+    if "photos" in data:
+        # 旧代码完全忽略 photos 列：编辑日记里增删的照片点了保存不生效（静默丢失）
+        photos, perr = _clean_diary_photos(data.get("photos"))
+        if perr:
+            return jsonify({"success": False, "message": perr}), 400
+        sets.append("photos=?")
+        vals.append(photos)
+    if "author" in data:
+        sets.append("author=?")
+        vals.append(normalize_author(data))
+    cur = db.execute(
+        f"UPDATE diary_entries SET {', '.join(sets)} WHERE id=? AND baby_id=?",
+        tuple(vals) + (entry_id, baby_id),
+    )
     db.commit()
     if cur.rowcount == 0:
         return jsonify({"success": False, "message": "日记不存在"}), 404
@@ -399,7 +489,8 @@ def list_photos(baby_id):
     except (TypeError, ValueError):
         offset = 0
     limit = max(1, min(limit, 200))
-    offset = max(0, offset)
+    # 超大 offset 超过 SQLite INTEGER 上限，绑定参数时会 500，封顶
+    offset = min(max(0, offset), 1_000_000)
 
     where = "WHERE baby_id = ?"
     params = [baby_id]
@@ -458,8 +549,12 @@ def update_photo(photo_id):
 
     sets, params = [], []
     if "description" in data:
+        # 文本字段拒容器：str(['x']) 会把 Python 字面量写进相册描述
+        ok_d, desc, derr2 = as_text(data.get("description"), "描述", max_length=MAX_DESCRIPTION_LEN)
+        if not ok_d:
+            return jsonify({"success": False, "message": derr2}), 400
         sets.append("description = ?")
-        params.append(str(data.get("description") or "")[:MAX_DESCRIPTION_LEN])
+        params.append(desc.strip())
     if "photo_date" in data:
         new_date = _normalize_photo_date(data.get("photo_date"), fallback_today=False)
         if new_date is None:
@@ -467,13 +562,18 @@ def update_photo(photo_id):
         sets.append("photo_date = ?")
         params.append(new_date)
     if "category" in data:
-        cat = str(data.get("category") or "").strip()
+        ok_c, cat, cerr2 = as_text(data.get("category"), "分类", max_length=30)
+        if not ok_c:
+            return jsonify({"success": False, "message": cerr2}), 400
+        cat = cat.strip()
         if cat and cat not in VALID_PHOTO_CATEGORIES:
             return jsonify({"success": False, "message": "分类无效"}), 400
         sets.append("category = ?")
         params.append(cat)
     if "is_cover" in data:
-        want_cover = bool(data.get("is_cover"))
+        ok_f, want_cover, ferr = as_flag(data.get("is_cover"), "封面标记")
+        if not ok_f:
+            return jsonify({"success": False, "message": ferr}), 400
         if want_cover:
             db.execute("UPDATE photos SET is_cover = 0 WHERE baby_id = ?", (photo["baby_id"],))
         sets.append("is_cover = ?")

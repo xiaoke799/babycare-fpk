@@ -17,7 +17,7 @@ import datetime
 from flask import Blueprint, request, jsonify
 
 from utils import get_db, json_body, normalize_author
-from validators import (validate_enum, validate_text_length, validate_datetime,
+from validators import (validate_enum, validate_date, validate_text_length, validate_datetime,
                         validate_duration, validate_amount,
                         VALID_CARE_EVENT_TYPES, VALID_DOSE_UNITS, NOTE_MAX_LENGTH,
                         VALID_SUPPLEMENT_SUBSTANCES)
@@ -179,8 +179,14 @@ def list_care_events(baby_id):
     db = get_db()
     event_type = (request.args.get("type") or "").strip()
     types_raw = (request.args.get("types") or "").strip()
-    start = (request.args.get("start") or "").strip()
-    end = (request.args.get("end") or "").strip()
+    # 日期过滤必须过闸：date(?) 遇到非法字符串返回 NULL，比较结果恒为假 →
+    # 200 + 空数组（看着像「一条都没记过」）。现在非法就 400 说清楚。
+    ok, start, err = validate_date(request.args.get("start"), "开始日期")
+    if not ok:
+        return jsonify({"success": False, "message": err}), 400
+    ok, end, err = validate_date(request.args.get("end"), "结束日期")
+    if not ok:
+        return jsonify({"success": False, "message": err}), 400
 
     where = ["baby_id = ?"]
     params = [baby_id]
@@ -219,17 +225,20 @@ def list_care_events(baby_id):
         where.append("event_type IN (%s)" % ",".join("?" * len(types)))
         params.extend(types)
     if start:
-        # 统一 date() 比较：库里可能混着 'YYYY-MM-DD' 与带时分秒两种写法
-        where.append("date(start_time) >= date(?)")
+        # 直接按时间列比较（走 (baby_id, start_time) 索引）：写入端统一
+        # 'YYYY-MM-DD HH:MM:SS'，纯日期 start 在字符串序上 ≤ 当天任意时刻
+        where.append("start_time >= ?")
         params.append(start)
     if end:
-        where.append("date(start_time) <= date(?)")
-        params.append(end)
+        # 次日零点上界：兼容历史带 T 的时间，且仍能走 (baby_id, start_time) 索引
+        where.append("start_time < ?")
+        params.append((datetime.date.fromisoformat(end) + datetime.timedelta(days=1)).isoformat())
 
     cond = " AND ".join(where)
     total = db.execute(f"SELECT COUNT(*) FROM care_events WHERE {cond}", params).fetchone()[0]
     limit = max(1, min(request.args.get("limit", type=int) or 500, 2000))
-    offset = max(0, request.args.get("offset", type=int) or 0)
+    # 同 diaper：超大 offset 绑定 SQLite 会 500，封顶
+    offset = min(max(request.args.get("offset", type=int) or 0, 0), 1_000_000)
     rows = db.execute(
         f"SELECT * FROM care_events WHERE {cond} ORDER BY start_time DESC, id DESC LIMIT ? OFFSET ?",
         params + [limit, offset],

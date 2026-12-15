@@ -11,6 +11,7 @@ import json
 from flask import Blueprint, request, jsonify
 
 from utils import get_db, row_to_dict, _get_app_setting, _set_app_setting, json_body
+from validators import as_flag
 from logger import get_logger
 from user_context import require_admin
 
@@ -250,7 +251,15 @@ def ai_chat():
         model_sel = str(data.get('model') or '').strip()
         if model_sel == '__rule__':
             model_sel = ''
-        enable_tools = bool(data.get('enable_tools', True))
+        # bool("false")/bool(["x"]) == True ⇒ 前端想关工具却越开越多。
+        # 缺省/空 = 开；显式传值必须是真布尔语义，乱值报错。
+        raw_tools = data.get('enable_tools', True)
+        if raw_tools in (None, ''):
+            raw_tools = True
+        ok_et, enable_tools, et_err = as_flag(raw_tools, 'enable_tools')
+        if not ok_et:
+            return jsonify({'success': False, 'message': et_err}), 400
+        enable_tools = bool(enable_tools)
         max_tool_rounds = _safe_max_tool_rounds(data.get('max_tool_rounds', 5))
         db = get_db() if baby_id else None
 
@@ -770,7 +779,7 @@ def ai_llm_test():
     import urllib.error
     import logging
 
-    data = request.get_json()
+    data = json_body()
     if not data:
         return jsonify({'success': False, 'message': '无效的配置'}), 400
 
@@ -786,7 +795,11 @@ def ai_llm_test():
     api_url = data.get('api_url') or template.get('api_url', '')
     model = data.get('model') or template.get('default_model', '')
     api_key = data.get('api_key', '')
-    timeout_val = min(int(data.get('timeout', 15)), 60)
+    try:
+        timeout_val = int(data.get('timeout', 15))
+    except (TypeError, ValueError, OverflowError):
+        return jsonify({'success': False, 'message': '超时时间必须为数字（秒）'}), 400
+    timeout_val = max(1, min(timeout_val, 60))
 
     if not api_url:
         return jsonify({'success': False, 'message': '请填写 API 地址'})
@@ -967,7 +980,7 @@ def ai_lmstudio_models():
 @require_admin
 def ai_llm_configure():
     """配置 LLM（含同意门控与地址白名单校验）"""
-    data = request.get_json()
+    data = json_body()
     if not data:
         return jsonify({'success': False, 'message': '无效的配置'}), 400
 
@@ -977,8 +990,12 @@ def ai_llm_configure():
     if provider != '' and provider not in PROVIDER_TEMPLATES:
         return jsonify({'success': False, 'message': '不支持的厂商'}), 400
 
-    # 云端厂商必须取得用户明确同意（儿童健康数据外发合规要求）；本地服务无需同意
-    consent_cloud = bool(data.get('consent_cloud'))
+    # 云端厂商必须取得用户明确同意（儿童健康数据外发合规要求）；本地服务无需同意。
+    # bool("false") == True 会把「不同意」当成「同意」放行 —— 法律留痕语义绝不能反转。
+    ok_cc, consent_cloud, cc_err = as_flag(data.get('consent_cloud'), 'consent_cloud')
+    if not ok_cc:
+        return jsonify({'success': False, 'message': cc_err}), 400
+    consent_cloud = bool(consent_cloud)
     if provider not in ('', 'ollama', 'lmstudio') and not consent_cloud:
         return jsonify({'success': False, 'message': '需先同意数据外发条款'}), 403
 
@@ -1027,7 +1044,10 @@ def ai_llm_configure():
 
     # 处理视觉模型字段
     if 'vision_enabled' in data:
-        data['vision_enabled'] = bool(data.get('vision_enabled'))
+        ok_ve, vision_enabled, ve_err = as_flag(data.get('vision_enabled'), 'vision_enabled')
+        if not ok_ve:
+            return jsonify({'success': False, 'message': ve_err}), 400
+        data['vision_enabled'] = bool(vision_enabled)
     if 'vision_model' not in data:
         data['vision_model'] = ''
 
@@ -1121,7 +1141,7 @@ def _get_baby_context(db, baby_id):
 @bp.route('/api/ai/write/diary', methods=['POST'])
 def ai_write_diary():
     """AI 生成育儿日记草稿"""
-    data = request.get_json()
+    data = json_body()
     if not data:
         return jsonify({'success': False, 'message': '无效的请求'}), 400
 
@@ -1154,7 +1174,7 @@ def ai_write_diary():
 @bp.route('/api/ai/write/photo-description', methods=['POST'])
 def ai_write_photo_description():
     """AI 生成照片描述"""
-    data = request.get_json()
+    data = json_body()
     if not data:
         return jsonify({'success': False, 'message': '无效的请求'}), 400
 
@@ -1187,7 +1207,7 @@ def ai_write_photo_description():
 @bp.route('/api/ai/write/extract-feeding', methods=['POST'])
 def ai_extract_feeding():
     """AI 从自然语言提取喂养记录"""
-    data = request.get_json()
+    data = json_body()
     if not data:
         return jsonify({'success': False, 'message': '无效的请求'}), 400
 
@@ -1216,7 +1236,7 @@ def ai_extract_feeding():
 @bp.route('/api/ai/write/extract-sleep', methods=['POST'])
 def ai_extract_sleep():
     """AI 从自然语言提取睡眠记录"""
-    data = request.get_json()
+    data = json_body()
     if not data:
         return jsonify({'success': False, 'message': '无效的请求'}), 400
 
@@ -1245,7 +1265,7 @@ def ai_extract_sleep():
 @bp.route('/api/ai/write/suggest-milestones', methods=['POST'])
 def ai_suggest_milestones():
     """AI 建议发育里程碑"""
-    data = request.get_json()
+    data = json_body()
     if not data:
         return jsonify({'success': False, 'message': '无效的请求'}), 400
 
@@ -1276,7 +1296,7 @@ def ai_suggest_milestones():
 @bp.route('/api/ai/write/weekly-summary', methods=['POST'])
 def ai_write_weekly_summary():
     """AI 生成周报文字总结"""
-    data = request.get_json()
+    data = json_body()
     if not data:
         return jsonify({'success': False, 'message': '无效的请求'}), 400
 
@@ -1319,7 +1339,7 @@ def _check_llm_available():
 @bp.route('/api/ai/write/extract-diaper', methods=['POST'])
 def ai_extract_diaper():
     """AI 提取换尿布记录"""
-    data = request.get_json()
+    data = json_body()
     if not data or not data.get('input'):
         return jsonify({'success': False, 'message': '请输入描述'}), 400
     if not _check_llm_available():
@@ -1335,7 +1355,7 @@ def ai_extract_diaper():
 @bp.route('/api/ai/write/extract-care', methods=['POST'])
 def ai_extract_care():
     """AI 提取日常照护 / 早教打卡记录（洗澡/抚触/喝水/补剂/早教练习…）"""
-    data = request.get_json()
+    data = json_body()
     if not data or not data.get('input'):
         return jsonify({'success': False, 'message': '请输入描述'}), 400
     if not _check_llm_available():
@@ -1351,7 +1371,7 @@ def ai_extract_care():
 @bp.route('/api/ai/write/extract-growth', methods=['POST'])
 def ai_extract_growth():
     """AI 提取成长记录"""
-    data = request.get_json()
+    data = json_body()
     if not data or not data.get('input'):
         return jsonify({'success': False, 'message': '请输入描述'}), 400
     if not _check_llm_available():
@@ -1367,7 +1387,7 @@ def ai_extract_growth():
 @bp.route('/api/ai/write/extract-temperature', methods=['POST'])
 def ai_extract_temperature():
     """AI 提取体温记录"""
-    data = request.get_json()
+    data = json_body()
     if not data or not data.get('input'):
         return jsonify({'success': False, 'message': '请输入描述'}), 400
     if not _check_llm_available():
@@ -1383,7 +1403,7 @@ def ai_extract_temperature():
 @bp.route('/api/ai/write/extract-medication', methods=['POST'])
 def ai_extract_medication():
     """AI 提取用药记录"""
-    data = request.get_json()
+    data = json_body()
     if not data or not data.get('input'):
         return jsonify({'success': False, 'message': '请输入描述'}), 400
     if not _check_llm_available():
@@ -1399,7 +1419,7 @@ def ai_extract_medication():
 @bp.route('/api/ai/write/extract-vaccine', methods=['POST'])
 def ai_extract_vaccine():
     """AI 提取疫苗记录"""
-    data = request.get_json()
+    data = json_body()
     if not data or not data.get('input'):
         return jsonify({'success': False, 'message': '请输入描述'}), 400
     if not _check_llm_available():
@@ -1415,7 +1435,7 @@ def ai_extract_vaccine():
 @bp.route('/api/ai/write/extract-pumping', methods=['POST'])
 def ai_extract_pumping():
     """AI 提取吸奶记录"""
-    data = request.get_json()
+    data = json_body()
     if not data or not data.get('input'):
         return jsonify({'success': False, 'message': '请输入描述'}), 400
     if not _check_llm_available():
@@ -1431,7 +1451,7 @@ def ai_extract_pumping():
 @bp.route('/api/ai/write/extract-milestone', methods=['POST'])
 def ai_extract_milestone():
     """AI 提取里程碑记录"""
-    data = request.get_json()
+    data = json_body()
     if not data or not data.get('input'):
         return jsonify({'success': False, 'message': '请输入描述'}), 400
     if not _check_llm_available():
@@ -1447,7 +1467,7 @@ def ai_extract_milestone():
 @bp.route('/api/ai/write/extract-teething', methods=['POST'])
 def ai_extract_teething():
     """AI 提取出牙记录"""
-    data = request.get_json()
+    data = json_body()
     if not data or not data.get('input'):
         return jsonify({'success': False, 'message': '请输入描述'}), 400
     if not _check_llm_available():
@@ -1463,7 +1483,7 @@ def ai_extract_teething():
 @bp.route('/api/ai/write/extract-allergy-test', methods=['POST'])
 def ai_extract_allergy_test():
     """AI 提取过敏测试记录"""
-    data = request.get_json()
+    data = json_body()
     if not data or not data.get('input'):
         return jsonify({'success': False, 'message': '请输入描述'}), 400
     if not _check_llm_available():
@@ -1485,7 +1505,7 @@ def ai_extract_auto():
     关掉时这里必须真的拒绝：只靠前端不弹框等于没有授权，
     前端状态是可以被绕过的（直接 POST 这个端点就行）。
     """
-    data = request.get_json()
+    data = json_body()
     if not data or not data.get('input'):
         return jsonify({'success': False, 'message': '请输入描述'}), 400
     if not _check_llm_available():
@@ -1519,7 +1539,7 @@ def ai_extract_auto():
 @bp.route('/api/ai/write/full-diary', methods=['POST'])
 def ai_write_full_diary():
     """AI 生成完整日记（含标题和正文）"""
-    data = request.get_json()
+    data = json_body()
     if not data:
         return jsonify({'success': False, 'message': '无效的请求'}), 400
     if not _check_llm_available():

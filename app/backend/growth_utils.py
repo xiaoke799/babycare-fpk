@@ -240,8 +240,12 @@ def build_leap_schedule(birthday, due_date=None) -> list[dict] | None:
         return None
     schedule = []
     for i, weeks in enumerate(LEAP_WEEKS, 1):
-        start = base + _dt.timedelta(weeks=weeks - 1)
-        end = base + _dt.timedelta(weeks=weeks + 1)
+        try:
+            start = base + _dt.timedelta(weeks=weeks - 1)
+            end = base + _dt.timedelta(weeks=weeks + 1)
+        except (OverflowError, ValueError):
+            # 历史脏生日（如 9999-12-31）加上 80 周会溢出年份上限 → 500
+            return None
         schedule.append({
             'leap_number': i,
             'start_date': start.strftime('%Y-%m-%d'),

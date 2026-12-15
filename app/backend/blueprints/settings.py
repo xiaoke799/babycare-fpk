@@ -7,6 +7,7 @@
 
 import datetime
 import json
+import math
 import os
 from flask import Blueprint, request, jsonify, current_app
 
@@ -15,7 +16,7 @@ from logger import get_logger, get_recent_logs, get_log_stats, clear_logs
 from user_context import require_admin
 # 写入端一律过收口函数：前端 datetime-local 给的是不带秒/带 T 的写法，
 # 直接 strptime('%Y-%m-%d %H:%M:%S') 会让批量记录整条静默失败（2026-10-06 实测）
-from validators import validate_datetime, validate_date, parse_datetime
+from validators import validate_datetime, validate_date, parse_datetime, as_text, as_flag
 import safety_code
 # 导出表清单与备份蓝图共用一份（constants.py），避免两处各写一份走岔
 from constants import EXPORT_TABLES, BABY_SCOPED_TABLES as _BABY_SCOPED_TABLES
@@ -23,6 +24,10 @@ from constants import EXPORT_TABLES, BABY_SCOPED_TABLES as _BABY_SCOPED_TABLES
 logger = get_logger("settings")
 
 bp = Blueprint("settings", __name__)
+
+# 计时器类型单一真值源：stop_timer 的四个写入分支按它走，start_timer 也只收这些值。
+# 之前 /timers 什么串都收（'foo'），停下时什么都不写、也不提示，用户白计一场。
+VALID_TIMER_TYPES = {"feeding", "sleep", "pumping", "solid", "tummy"}
 
 
 # ==================== API: 计时器 ====================
@@ -47,8 +52,18 @@ def get_timers(baby_id):
 def start_timer(baby_id):
     """启动计时器"""
     data = json_body()
-    timer_type = data.get('timer_type', 'feeding')
-    name = data.get('name', '')
+    # 类型与名称都走白名单/文本归一化：传 list 时 sqlite 绑定直接 500；
+    # 野类型（'foo'）停下时既不会生成记录也不会提示，用户白计一场。
+    ok_t, timer_type, terr = as_text(data.get('timer_type'), '计时器类型', max_length=30,
+                                     default='feeding')
+    if not ok_t:
+        return jsonify({'success': False, 'message': terr}), 400
+    timer_type = (timer_type or 'feeding').strip().lower()
+    if timer_type not in VALID_TIMER_TYPES:
+        return jsonify({'success': False, 'message': '计时器类型无效'}), 400
+    ok_n, name, nerr = as_text(data.get('name'), '计时器名称', max_length=100)
+    if not ok_n:
+        return jsonify({'success': False, 'message': nerr}), 400
     now = datetime.datetime.now().strftime('%Y-%m-%dT%H:%M:%S')
 
     db = get_db()
@@ -73,46 +88,92 @@ def stop_timer(timer_id):
     db.execute('UPDATE timers SET end_time = ?, is_active = 0 WHERE id = ?', (now, timer_id))
 
     created = None
+    skipped = ''
     data = json_body()
     if data.get('create_record') and timer['is_active'] in (1, True, '1'):
         start = (timer['start_time'] or now)[:19].replace('T', ' ')
         end = now[:19].replace('T', ' ')
         baby_id = timer['baby_id']
         ttype = (timer['timer_type'] or '').lower()
+        note = f'计时器#{timer_id}'
+
+        def _span_minutes(s_txt, e_txt):
+            """起止（本地字符串）→ 分钟数；解析失败返回 None。跨零点按 +1 天。"""
+            try:
+                s0 = datetime.datetime.strptime(s_txt[:19], '%Y-%m-%d %H:%M:%S')
+                e0 = datetime.datetime.strptime(e_txt[:19], '%Y-%m-%d %H:%M:%S')
+            except (ValueError, TypeError):
+                return None
+            if e0 < s0:
+                e0 += datetime.timedelta(days=1)
+            return int((e0 - s0).total_seconds() // 60)
+
         try:
             if ttype == 'sleep':
-                try:
-                    s0 = datetime.datetime.strptime(start[:19], '%Y-%m-%d %H:%M:%S')
-                    e0 = datetime.datetime.strptime(end[:19], '%Y-%m-%d %H:%M:%S')
-                    if e0 < s0:
-                        e0 += datetime.timedelta(days=1)
-                    duration = int((e0 - s0).total_seconds() // 60)
-                except Exception:
-                    duration = 0
+                duration = _span_minutes(start, end)
+                # 忘了关的计时器可能挂一两天：写睡眠记录前必须守与手填同一条上限
+                #（单次 <= 24 小时，verify 也把 sleep 的 1440 上限钉死了），
+                # 否则「忘了关」会静默塞进一条 2 天睡眠，把日均直接拉爆。
+                if duration is None or duration < 0 or duration > 24 * 60:
+                    skipped = '计时超过 24 小时或时间异常，未自动生成睡眠记录'
+                else:
+                    # is_nap 按入睡钟点猜（与手填路径 _guess_is_nap 同一口径）：
+                    # 旧代码不写这一列（NULL），前端节律图把它算夜间、统计又不计，
+                    # 两边对不上，得等下次重启回填才一致。
+                    from blueprints.sleep import _guess_is_nap
+                    cur = db.execute(
+                        '''INSERT INTO sleep_records
+                           (baby_id, start_time, end_time, duration_minutes, is_nap, note)
+                           VALUES (?, ?, ?, ?, ?, ?)''',
+                        (baby_id, start, end, duration, _guess_is_nap(start), note),
+                    )
+                    created = {'table': 'sleep_records', 'id': cur.lastrowid}
+            elif ttype == 'pumping':
+                # 吸奶有独立表 pumping_records。旧代码把 pumping 直接当成 feeding_type
+                # 写进 feeding_records —— 'pumping' 不在 VALID_FEEDING_TYPES 里，
+                # 喂奶次数与「按类型分组」会多出一个野类型，奶量/间隔统计也被带歪。
+                duration = _span_minutes(start, end)
                 cur = db.execute(
-                    '''INSERT INTO sleep_records
-                       (baby_id, start_time, end_time, duration_minutes, note)
-                       VALUES (?, ?, ?, ?, ?)''',
-                    (baby_id, start, end, duration, f'计时器#{timer_id}'),
+                    '''INSERT INTO pumping_records
+                       (baby_id, pump_time, duration_minutes, note)
+                       VALUES (?, ?, ?, ?)''',
+                    (baby_id, start, duration, note),
                 )
-                created = {'table': 'sleep_records', 'id': cur.lastrowid}
-            elif ttype in ('feeding', 'pumping', 'solid'):
-                feed_type = 'bottle' if ttype == 'feeding' else ttype
+                created = {'table': 'pumping_records', 'id': cur.lastrowid}
+            elif ttype in ('feeding', 'solid'):
+                feed_type = 'bottle' if ttype == 'feeding' else 'solid'
                 cur = db.execute(
                     '''INSERT INTO feeding_records
                        (baby_id, start_time, end_time, feeding_type, note)
                        VALUES (?, ?, ?, ?, ?)''',
-                    (baby_id, start, end, feed_type, f'计时器#{timer_id}'),
+                    (baby_id, start, end, feed_type, note),
                 )
                 created = {'table': 'feeding_records', 'id': cur.lastrowid}
+            elif ttype == 'tummy':
+                # 俯卧计时此前 stop 后什么都不写：/timers 接受 tummy 类型、
+                # 前端也把它当计时器显示，停下却「记录已生成」都没有 —— 静默丢记录
+                duration = _span_minutes(start, end)
+                cur = db.execute(
+                    '''INSERT INTO tummy_time_records
+                       (baby_id, start_time, end_time, duration_minutes, note)
+                       VALUES (?, ?, ?, ?, ?)''',
+                    (baby_id, start, end, duration or 0, note),
+                )
+                created = {'table': 'tummy_time_records', 'id': cur.lastrowid}
         except Exception as e:
             db.rollback()
             return jsonify({'success': False, 'message': f'计时器已停止，但写入记录失败: {e}'}), 500
 
     db.commit()
+    if created:
+        msg = '计时器已停止，记录已生成'
+    elif skipped:
+        msg = '计时器已停止，' + skipped
+    else:
+        msg = '计时器已停止'
     return jsonify({
         'success': True,
-        'message': '计时器已停止' + ('，记录已生成' if created else ''),
+        'message': msg,
         'record': created,
     })
 
@@ -232,12 +293,20 @@ def list_family_members():
 @require_admin
 def add_family_member():
     data = json_body()
-    name = str(data.get('name', '')).strip()
+    ok_n, name, nerr = as_text(data.get('name'), '称呼', max_length=FAMILY_MEMBER_NAME_MAX + 20)
+    if not ok_n:
+        return jsonify({'success': False, 'message': nerr}), 400
+    name = name.strip()
     if not name:
         return jsonify({'success': False, 'message': '请输入称呼'}), 400
     if len(name) > FAMILY_MEMBER_NAME_MAX:
         return jsonify({'success': False,
                         'message': '称呼最多 %d 个字' % FAMILY_MEMBER_NAME_MAX}), 400
+    raw_sort = data.get('sort_order', 0)
+    try:
+        sort_order = int(raw_sort or 0)
+    except (TypeError, ValueError, OverflowError):
+        return jsonify({'success': False, 'message': '排序值必须为整数'}), 400
 
     db = get_db()
     dup = db.execute(
@@ -247,7 +316,7 @@ def add_family_member():
 
     cur = db.execute(
         "INSERT INTO family_members (name, sort_order) VALUES (?, ?)",
-        (name, data.get('sort_order', 0) or 0),
+        (name, sort_order),
     )
     db.commit()
     row = db.execute(
@@ -267,7 +336,10 @@ def update_family_member(member_id):
 
     name = data.get('name')
     if name is not None:
-        name = str(name).strip()
+        ok_n, name, nerr = as_text(name, '称呼', max_length=FAMILY_MEMBER_NAME_MAX + 20)
+        if not ok_n:
+            return jsonify({'success': False, 'message': nerr}), 400
+        name = name.strip()
         if not name or len(name) > FAMILY_MEMBER_NAME_MAX:
             return jsonify({'success': False,
                             'message': '称呼为空或超过 %d 个字' % FAMILY_MEMBER_NAME_MAX}), 400
@@ -279,10 +351,21 @@ def update_family_member(member_id):
 
     # 部分更新：传了才算数（别用 `data.get(k) or 原值`，那样清不掉 0/False）
     name = name if name is not None else row['name']
-    is_active = data.get('is_active')
-    is_active = 1 if is_active is None else (1 if is_active else 0)
-    sort_order = data.get('sort_order')
-    sort_order = row['sort_order'] if sort_order is None else (sort_order or 0)
+    raw_active = data.get('is_active')
+    if raw_active is None:
+        is_active = 1
+    else:
+        ok_f, is_active, ferr = as_flag(raw_active, '启用状态')
+        if not ok_f:
+            return jsonify({'success': False, 'message': ferr}), 400
+    raw_sort = data.get('sort_order')
+    if raw_sort is None:
+        sort_order = row['sort_order']
+    else:
+        try:
+            sort_order = int(raw_sort or 0)
+        except (TypeError, ValueError, OverflowError):
+            return jsonify({'success': False, 'message': '排序值必须为整数'}), 400
 
     db.execute(
         "UPDATE family_members SET name = ?, is_active = ?, sort_order = ? WHERE id = ?",
@@ -343,6 +426,24 @@ def import_baby_data(baby_id):
         ('diary_entries', 'entry_date'),
         ('vaccines', 'scheduled_date'),
     ]
+
+    # 结构先校验再进循环：此前 xxx_records 传成字符串/数字时 `for row in rows`
+    # 对字符逐个弹属性，或 row 不是对象时 .pop() 抛 AttributeError —— 都是 400
+    # 就能说清楚的事，旧代码一律 500「服务器内部错误」。
+    for table, _ in tables:
+        rows = data.get(table, [])
+        if not rows:
+            continue
+        if not isinstance(rows, list) or any(not isinstance(r, dict) for r in rows):
+            return jsonify({'success': False,
+                            'message': f'导入数据格式错误：{table} 应为对象数组'}), 400
+        # NaN / Infinity 不是合法 JSON 数值（Python json 默认放行）。放进来会
+        # 在导出/读取接口里吐字面量 Infinity，整页 JSON.parse 失败，先挡在门外。
+        for row in rows:
+            for col, val in row.items():
+                if isinstance(val, float) and not math.isfinite(val):
+                    return jsonify({'success': False,
+                                    'message': f'导入数据含无效数值（NaN/Infinity）：{table}.{col}'}), 400
 
     imported = {}
     import_failed = {}
@@ -633,11 +734,13 @@ def get_logs_stats():
 @require_admin
 def clear_logs_api():
     """清空日志文件"""
-    data = request.get_json(silent=True) or {}
+    raw = request.get_json(silent=True)
+    data = raw if isinstance(raw, dict) else {}
     log_type = data.get('type', 'all')  # main/error/access/sql/all
 
     valid_types = {'main', 'error', 'access', 'sql', 'all'}
-    if log_type not in valid_types:
+    # log_type 要进集合判等：list/dict 传进来是 unhashable → TypeError 500
+    if not isinstance(log_type, str) or log_type not in valid_types:
         return jsonify({'success': False, 'message': f'无效类型，可选: {valid_types}'}), 400
 
     results = clear_logs(log_type=log_type)

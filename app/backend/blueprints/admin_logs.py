@@ -60,6 +60,7 @@ def admin_log_errors():
         days = request.args.get("days", 7, type=int)
 
         limit = min(max(limit, 1), 200)
+        offset = min(max(offset, 0), 1_000_000)
         days = min(max(days, 1), 90)
 
         result = get_recent_errors(
@@ -106,14 +107,18 @@ def admin_log_detail(error_id):
 def admin_log_clear():
     """清理过期错误记录"""
     try:
-        data = request.get_json(silent=True) or {}
+        raw = request.get_json(silent=True)
+        if raw is not None and not isinstance(raw, dict):
+            # 垃圾 body（数组/数字/字符串）不能当「没传」走默认清理，直接拒
+            return jsonify({"success": False, "message": "无效数据"}), 400
+        data = raw if isinstance(raw, dict) else {}
         # days 必须收敛成 int：此前直接把请求体的值拿进 min/max，
         # 传 "30"（字符串）会 TypeError → 500，且 str(e) 把
         # "'>' not supported between instances of 'int' and 'str'"
         # 这种内部报错原文吐给前端。
         try:
             days = int(data.get("days", 30))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return jsonify({"success": False, "message": "days 必须为整数"}), 400
         days = min(max(days, 1), 365)
         count = clear_old_errors(days=days)
@@ -172,8 +177,15 @@ def admin_log_files_content():
 def admin_log_files_clear():
     """清空文件日志"""
     try:
-        data = request.get_json(silent=True) or {}
+        raw = request.get_json(silent=True)
+        if raw is not None and not isinstance(raw, dict):
+            return jsonify({"success": False, "message": "无效数据"}), 400
+        data = raw if isinstance(raw, dict) else {}
         log_type = data.get("type", "all")
+        # type 是 dict 查找键：传 list/dict 会 TypeError(unhashable) → 500；
+        # 传乱串则静默回退去清 main 日志（用户以为清的是别的）。白名单收口。
+        if not isinstance(log_type, str) or log_type not in ("all", "main", "error", "access", "sql"):
+            return jsonify({"success": False, "message": "日志类型无效"}), 400
         results = clear_logs(log_type=log_type)
         logger.info("管理员清空了日志: %s", log_type)
         return jsonify({"success": True, "results": results})
@@ -199,7 +211,8 @@ def admin_log_webhooks():
         from utils import get_db, row_to_dict, rows_to_list
 
         limit = min(max(request.args.get("limit", 50, type=int), 1), 200)
-        offset = max(request.args.get("offset", 0, type=int), 0)
+        # 超大 offset 超出 SQLite INTEGER 上限 → 500，封顶到 100 万
+        offset = min(max(request.args.get("offset", 0, type=int), 0), 1_000_000)
         days = min(max(request.args.get("days", 7, type=int), 1), 90)
         only_failed = request.args.get("failed") == "1"
 
@@ -244,7 +257,18 @@ def admin_log_webhooks_clear():
     try:
         from utils import get_db
 
-        days = min(max((request.get_json(silent=True) or {}).get("days", 30) or 30, 1), 365)
+        raw = request.get_json(silent=True)
+        if raw is not None and not isinstance(raw, dict):
+            return jsonify({"success": False, "message": "无效数据"}), 400
+        data = raw if isinstance(raw, dict) else {}
+        raw_days = data.get("days", 30)
+        if raw_days in (None, ""):
+            raw_days = 30
+        try:
+            days = int(raw_days)
+        except (TypeError, ValueError, OverflowError):
+            return jsonify({"success": False, "message": "days 必须为整数"}), 400
+        days = min(max(days, 1), 365)
         db = get_db()
         cur = db.execute(
             "DELETE FROM webhook_logs WHERE created_at < datetime('now','localtime',?)",

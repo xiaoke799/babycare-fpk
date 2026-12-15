@@ -12,12 +12,14 @@
 """
 
 import datetime
+import math
 from flask import Blueprint, request, jsonify
 
 from utils import get_db, json_body, normalize_author
 from validators import (
     validate_enum, validate_text_length, validate_datetime, parse_datetime,
-    VALID_SLEEP_QUALITY, NOTE_MAX_LENGTH,
+    validate_date,
+    as_flag, VALID_SLEEP_QUALITY, NOTE_MAX_LENGTH,
 )
 
 bp = Blueprint("sleep", __name__)
@@ -98,8 +100,13 @@ def _clean_sleep_payload(data, existing=None):
         if computed is not None:
             duration = computed
     if duration is not None:
+        # float("inf") 走 round()/int() 抛的是 OverflowError（不在旧捕获列表里）→ 500；
+        # NaN/±inf 都必须当成非法数字拒掉，不能靠区间判断（NaN 比较恒 False 会漏过）
         try:
-            duration = int(round(float(duration)))
+            duration_f = float(duration)
+            if not math.isfinite(duration_f):
+                return None, "睡眠时长必须为数字"
+            duration = int(round(duration_f))
         except (TypeError, ValueError):
             return None, "睡眠时长必须为数字"
         if duration < 0:
@@ -113,15 +120,16 @@ def _clean_sleep_payload(data, existing=None):
         return None, err
     out["sleep_quality"] = quality
 
-    # is_nap：显式给就用（0/1），没给按入睡时间猜
+    # is_nap：显式给就用（0/1），没给按入睡时间猜。
+    # 乱值必须拒绝而不是静默退回猜测：以前 int(['x']) 被 except 吞掉 ⇒ 用户显式
+    # 标的「小憩/夜觉」被猜成另一个值，200 保存成功但统计口径变了。
     is_nap = pick("is_nap")
     if is_nap is None:
         is_nap = _guess_is_nap(start_time)
     else:
-        try:
-            is_nap = 1 if int(is_nap) else 0
-        except (TypeError, ValueError):
-            is_nap = _guess_is_nap(start_time)
+        ok, is_nap, err = as_flag(is_nap, "白天小憩标记")
+        if not ok:
+            return None, err
     out["is_nap"] = is_nap
 
     ok, note, err = validate_text_length(data.get("note", src.get("note")), NOTE_MAX_LENGTH, "备注")
@@ -155,17 +163,23 @@ def add_sleep_record(baby_id):
 def list_sleep_records(baby_id):
     """获取睡眠记录列表（支持 start/end 按日期筛选）"""
     db = get_db()
-    start = (request.args.get("start") or "").strip()
-    end = (request.args.get("end") or "").strip()
+    # 同 feeding：非法日期参数必须 400，不能 200 空数组冒充「没有记录」
+    ok, start, err = validate_date(request.args.get("start"), "开始日期")
+    if not ok:
+        return jsonify({"success": False, "message": err}), 400
+    ok, end, err = validate_date(request.args.get("end"), "结束日期")
+    if not ok:
+        return jsonify({"success": False, "message": err}), 400
 
     query = "SELECT * FROM sleep_records WHERE baby_id = ?"
     params = [baby_id]
     if start:
-        query += " AND substr(start_time, 1, 10) >= ?"
-        params.append(start[:10])
+        query += " AND start_time >= ?"
+        params.append(start)
     if end:
-        query += " AND substr(start_time, 1, 10) <= ?"
-        params.append(end[:10])
+        # 同 feeding：用「次日零点」上界，兼容历史带 T 的脏时间且不破索引
+        query += " AND start_time < ?"
+        params.append((datetime.date.fromisoformat(end) + datetime.timedelta(days=1)).isoformat())
 
     # 排序直接按时间列：库内格式由写入端统一成 'YYYY-MM-DD HH:MM:SS'
     # （启动清洗 + verify_time_normalization 门禁盯着），再套 replace() 会让

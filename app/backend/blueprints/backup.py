@@ -675,6 +675,62 @@ def delete_backup(filename):
         return jsonify({'success': False, 'message': f'删除失败: {str(e)}'}), 500
 
 
+def _validate_restore_structure(backup_data):
+    """恢复前结构校验，返回错误信息或 None。
+
+    旧实现直接进 _restore_from_data：babies 传对象/字符串、records 的值不是
+    对象数组、字段值是 list/dict 时，会在「已经 DELETE 掉同名宝宝旧记录之后」
+    才抛 AttributeError / InterfaceError ⇒ 500（虽然 rollback 兜底，但用户只看到
+    服务器内部错误，不知道数据有没有丢）。先把结构说清楚，一律 400。
+    """
+    if not isinstance(backup_data, dict):
+        return '无效的备份格式'
+    babies = backup_data.get('babies')
+    if not isinstance(babies, list):
+        return '无效的备份格式：babies 应为数组'
+    for i, bd in enumerate(babies):
+        if not isinstance(bd, dict):
+            return f'无效的备份格式：第 {i + 1} 个宝宝条目不是对象'
+        baby = bd.get('baby')
+        if not isinstance(baby, dict):
+            return f'无效的备份格式：第 {i + 1} 个宝宝缺少档案对象'
+        for key in ('name', 'birthday', 'gender', 'due_date', 'avatar'):
+            val = baby.get(key)
+            if val is not None and isinstance(val, (list, dict, tuple, set)):
+                return f'无效的备份格式：宝宝档案字段 {key} 应为文本'
+        records = bd.get('records', {})
+        if not isinstance(records, dict):
+            return f'无效的备份格式：第 {i + 1} 个宝宝的 records 应为对象'
+        for tbl, rows in records.items():
+            if not isinstance(tbl, str):
+                return '无效的备份格式：表名无效'
+            if rows is None:
+                continue
+            if not isinstance(rows, list) or any(not isinstance(r, dict) for r in rows):
+                return f'无效的备份格式：{tbl} 应为对象数组'
+            for row in rows:
+                for k, v in row.items():
+                    if not isinstance(k, str) or isinstance(v, (list, dict, tuple, set)):
+                        return f'无效的备份格式：{tbl}.{k} 字段类型不正确'
+    glob = backup_data.get('global')
+    if glob is None:
+        glob = {}
+    if not isinstance(glob, dict):
+        return '无效的备份格式：global 应为对象'
+    for tbl, rows in glob.items():
+        if not isinstance(tbl, str):
+            return '无效的备份格式：表名无效'
+        if rows is None:
+            continue
+        if not isinstance(rows, list) or any(not isinstance(r, dict) for r in rows):
+            return f'无效的备份格式：{tbl} 应为对象数组'
+        for row in rows:
+            for k, v in row.items():
+                if not isinstance(k, str) or isinstance(v, (list, dict, tuple, set)):
+                    return f'无效的备份格式：{tbl}.{k} 字段类型不正确'
+    return None
+
+
 def _restore_from_data(db, backup_data, source='restore'):
     """从备份数据恢复（替换式：先清除同名宝宝旧记录再写入，避免重复恢复导致数据翻倍）。
 
@@ -826,6 +882,11 @@ def restore_backup():
         if zf:
             zf.close()
         return jsonify({'success': False, 'message': '无效的备份格式'}), 400
+    struct_err = _validate_restore_structure(backup_data)
+    if struct_err:
+        if zf:
+            zf.close()
+        return jsonify({'success': False, 'message': struct_err}), 400
 
     restored = {}
     failed = {}
@@ -932,6 +993,9 @@ def upload_restore():
 
         if 'babies' not in backup_data:
             return jsonify({'success': False, 'message': '无效的备份格式'}), 400
+        struct_err = _validate_restore_structure(backup_data)
+        if struct_err:
+            return jsonify({'success': False, 'message': struct_err}), 400
 
         db = get_db()
         restored, failed = _restore_from_data(db, backup_data, source='上传恢复')

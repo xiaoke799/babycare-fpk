@@ -10,8 +10,24 @@ from flask import Blueprint, request, jsonify
 
 from utils import get_db, get_baby_age_months, row_to_dict, rows_to_list, json_body
 from user_context import require_admin
+from validators import as_text, TITLE_MAX_LENGTH, CONTENT_MAX_LENGTH, NAME_MAX_LENGTH, NOTE_MAX_LENGTH
 
 bp = Blueprint("knowledge", __name__)
+
+
+def _clean_texts(data, specs):
+    """批量归一化文本字段：specs=[(key, max_len, label, default)]。
+
+    返回 (clean_dict, error)。传 list/dict 的字段直接判 400——
+    否则 title 上的 .strip() 会 AttributeError 500，其余字段绑 sqlite 也会 500。
+    """
+    clean = {}
+    for key, max_len, label, default in specs:
+        ok, val, err = as_text(data.get(key), label, max_length=max_len, default=default)
+        if not ok:
+            return None, err
+        clean[key] = val
+    return clean, None
 
 
 # ==================== API: 育儿知识 ====================
@@ -60,15 +76,22 @@ def create_knowledge_article():
     data = json_body()
     if not data or not data.get('title'):
         return jsonify({'success': False, 'message': '请填写文章标题'}), 400
-    title = data.get('title', '').strip()
+    clean, err = _clean_texts(data, [
+        ('title', TITLE_MAX_LENGTH, '文章标题', ''),
+        ('category', NAME_MAX_LENGTH, '分类', 'general'),
+        ('age_range', 100, '年龄范围', ''),
+        ('content', CONTENT_MAX_LENGTH, '内容', ''),
+    ])
+    if err:
+        return jsonify({'success': False, 'message': err}), 400
+    title = clean['title'].strip()
     if not title:
         return jsonify({'success': False, 'message': '请填写文章标题'}), 400
     db = get_db()
     cursor = db.execute(
         "INSERT INTO knowledge_articles (category, title, age_range, content, created_at) "
         "VALUES (?, ?, ?, ?, ?)",
-        (data.get('category', 'general'), title, data.get('age_range', ''),
-         data.get('content', ''),
+        (clean['category'] or 'general', title, clean['age_range'], clean['content'],
          datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S'))
     )
     db.commit()
@@ -86,13 +109,20 @@ def update_knowledge_article(article_id):
     row = db.execute('SELECT * FROM knowledge_articles WHERE id = ?', (article_id,)).fetchone()
     if not row:
         return jsonify({'success': False, 'message': '文章不存在'}), 404
-    title = data.get('title', '').strip()
+    clean, err = _clean_texts(data, [
+        ('title', TITLE_MAX_LENGTH, '文章标题', ''),
+        ('category', NAME_MAX_LENGTH, '分类', 'general'),
+        ('age_range', 100, '年龄范围', ''),
+        ('content', CONTENT_MAX_LENGTH, '内容', ''),
+    ])
+    if err:
+        return jsonify({'success': False, 'message': err}), 400
+    title = clean['title'].strip()
     if not title:
         return jsonify({'success': False, 'message': '请填写文章标题'}), 400
     db.execute(
         "UPDATE knowledge_articles SET category=?, title=?, age_range=?, content=? WHERE id=?",
-        (data.get('category', 'general'), title, data.get('age_range', ''),
-         data.get('content', ''), article_id)
+        (clean['category'] or 'general', title, clean['age_range'], clean['content'], article_id)
     )
     db.commit()
     return jsonify({'success': True, 'message': '文章已更新'})
@@ -156,15 +186,22 @@ def create_wiki():
     data = json_body()
     if not data or not data.get('title'):
         return jsonify({'success': False, 'message': '请填写标题'}), 400
-    title = data.get('title', '').strip()
+    clean, err = _clean_texts(data, [
+        ('title', TITLE_MAX_LENGTH, '标题', ''),
+        ('category', NAME_MAX_LENGTH, '分类', 'general'),
+        ('content', CONTENT_MAX_LENGTH, '内容', ''),
+        ('symptoms', NOTE_MAX_LENGTH, '症状说明', ''),
+    ])
+    if err:
+        return jsonify({'success': False, 'message': err}), 400
+    title = clean['title'].strip()
     if not title:
         return jsonify({'success': False, 'message': '请填写标题'}), 400
     db = get_db()
     cursor = db.execute(
         "INSERT INTO baby_wiki (category, title, content, symptoms, created_at) "
         "VALUES (?, ?, ?, ?, ?)",
-        (data.get('category', 'general'), title, data.get('content', ''),
-         data.get('symptoms', ''),
+        (clean['category'] or 'general', title, clean['content'], clean['symptoms'],
          datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S'))
     )
     db.commit()
@@ -182,13 +219,20 @@ def update_wiki(wiki_id):
     row = db.execute('SELECT * FROM baby_wiki WHERE id = ?', (wiki_id,)).fetchone()
     if not row:
         return jsonify({'success': False, 'message': '条目不存在'}), 404
-    title = data.get('title', '').strip()
+    clean, err = _clean_texts(data, [
+        ('title', TITLE_MAX_LENGTH, '标题', ''),
+        ('category', NAME_MAX_LENGTH, '分类', 'general'),
+        ('content', CONTENT_MAX_LENGTH, '内容', ''),
+        ('symptoms', NOTE_MAX_LENGTH, '症状说明', ''),
+    ])
+    if err:
+        return jsonify({'success': False, 'message': err}), 400
+    title = clean['title'].strip()
     if not title:
         return jsonify({'success': False, 'message': '请填写标题'}), 400
     db.execute(
         "UPDATE baby_wiki SET category=?, title=?, content=?, symptoms=? WHERE id=?",
-        (data.get('category', 'general'), title, data.get('content', ''),
-         data.get('symptoms', ''), wiki_id)
+        (clean['category'] or 'general', title, clean['content'], clean['symptoms'], wiki_id)
     )
     db.commit()
     return jsonify({'success': True, 'message': '百科条目已更新'})
@@ -322,30 +366,37 @@ def get_recipe_detail(recipe_id):
     return jsonify({'success': True, 'data': recipe})
 
 
+_RECIPE_SPECS = [
+    ('title', TITLE_MAX_LENGTH, '食谱名称', ''),
+    ('icon', 50, '图标', ''),
+    ('age_group', 50, '适用月龄', '6月+'),
+    ('category', 50, '分类', '其他'),
+    ('ingredients', NOTE_MAX_LENGTH, '食材', ''),
+    ('instructions', CONTENT_MAX_LENGTH, '做法', ''),
+    ('allergens', 200, '过敏原', '无'),
+    ('prep_time', 50, '准备时间', ''),
+    ('cook_time', 50, '烹饪时间', ''),
+    ('servings', 50, '份量', ''),
+    ('nutrition', NOTE_MAX_LENGTH, '营养', ''),
+    ('tips', NOTE_MAX_LENGTH, '小贴士', ''),
+    ('difficulty', 50, '难度', '简单'),
+]
+
+
 @bp.route('/api/recipes', methods=['POST'])
 @require_admin
 def create_recipe():
     """新增食谱（仅管理员）"""
-    data = request.get_json()
+    data = json_body()
     if not data or not data.get('title'):
         return jsonify({'success': False, 'message': '请填写食谱名称'}), 400
-
-    title = data.get('title', '').strip()
+    clean, err = _clean_texts(data, _RECIPE_SPECS)
+    if err:
+        return jsonify({'success': False, 'message': err}), 400
+    title = clean['title'].strip()
     if not title:
         return jsonify({'success': False, 'message': '请填写食谱名称'}), 400
-
-    icon = data.get('icon', '')
-    age_group = data.get('age_group', '6月+')
-    category = data.get('category', '其他')
-    ingredients = data.get('ingredients', '')
-    instructions = data.get('instructions', '')
-    allergens = data.get('allergens', '无')
-    prep_time = data.get('prep_time', '')
-    cook_time = data.get('cook_time', '')
-    servings = data.get('servings', '')
-    nutrition = data.get('nutrition', '')
-    tips = data.get('tips', '')
-    difficulty = data.get('difficulty', '简单')
+    clean['title'] = title
 
     db = get_db()
     cursor = db.execute(
@@ -353,8 +404,10 @@ def create_recipe():
            (title, icon, age_group, category, ingredients, instructions, allergens,
             prep_time, cook_time, servings, nutrition, tips, difficulty, created_at)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-        (title, icon, age_group, category, ingredients, instructions, allergens,
-         prep_time, cook_time, servings, nutrition, tips, difficulty,
+        (clean['title'], clean['icon'], clean['age_group'], clean['category'],
+         clean['ingredients'], clean['instructions'], clean['allergens'],
+         clean['prep_time'], clean['cook_time'], clean['servings'],
+         clean['nutrition'], clean['tips'], clean['difficulty'],
          datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S'))
     )
     db.commit()
@@ -365,7 +418,7 @@ def create_recipe():
 @require_admin
 def update_recipe(recipe_id):
     """更新食谱（仅管理员）"""
-    data = request.get_json()
+    data = json_body()
     if not data:
         return jsonify({'success': False, 'message': '无效数据'}), 400
 
@@ -374,9 +427,13 @@ def update_recipe(recipe_id):
     if not row:
         return jsonify({'success': False, 'message': '食谱不存在'}), 404
 
-    title = data.get('title', '').strip()
+    clean, err = _clean_texts(data, _RECIPE_SPECS)
+    if err:
+        return jsonify({'success': False, 'message': err}), 400
+    title = clean['title'].strip()
     if not title:
         return jsonify({'success': False, 'message': '请填写食谱名称'}), 400
+    clean['title'] = title
 
     db.execute(
         """UPDATE baby_recipes SET
@@ -384,12 +441,10 @@ def update_recipe(recipe_id):
            instructions=?, allergens=?, prep_time=?, cook_time=?,
            servings=?, nutrition=?, tips=?, difficulty=?
            WHERE id=?""",
-        (title, data.get('icon', ''), data.get('age_group', '6月+'),
-         data.get('category', '其他'), data.get('ingredients', ''),
-         data.get('instructions', ''), data.get('allergens', '无'),
-         data.get('prep_time', ''), data.get('cook_time', ''),
-         data.get('servings', ''), data.get('nutrition', ''),
-         data.get('tips', ''), data.get('difficulty', '简单'), recipe_id)
+        (clean['title'], clean['icon'], clean['age_group'], clean['category'],
+         clean['ingredients'], clean['instructions'], clean['allergens'],
+         clean['prep_time'], clean['cook_time'], clean['servings'],
+         clean['nutrition'], clean['tips'], clean['difficulty'], recipe_id)
     )
     db.commit()
     return jsonify({'success': True, 'message': '食谱已更新'})

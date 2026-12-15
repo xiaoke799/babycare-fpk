@@ -19,10 +19,14 @@ from utils import get_db, json_body, normalize_author
 from validators import (
     validate_amount, validate_duration, validate_enum,
     validate_text_length, validate_datetime, validate_seconds, parse_datetime,
+    validate_date,
     VALID_FEEDING_TYPES, VALID_FEEDING_SIDES, NOTE_MAX_LENGTH,
 )
 
 bp = Blueprint("feeding", __name__)
+
+# 吸奶方式：与前端吸奶编辑弹窗的 option value 对齐（manual / electric / double）
+VALID_PUMP_TYPES = {"manual", "electric", "double"}
 
 # 平均间隔只统计 12 小时内的相邻记录，隔夜的空档不算进「喂奶节奏」
 _MAX_GAP_MINUTES = 12 * 60
@@ -90,7 +94,6 @@ def _clean_feeding_payload(data, existing=None):
     ok, side, err = validate_enum(pick("side"), VALID_FEEDING_SIDES, "哺乳侧")
     if not ok:
         return None, err
-    out["side"] = side or None                          # 空串 → NULL
 
     # 备注允许主动清空，所以不能用 pick（空串会被当成「没传」）
     ok, note, err = validate_text_length(data.get("note", src.get("note")), NOTE_MAX_LENGTH, "备注")
@@ -104,6 +107,16 @@ def _clean_feeding_payload(data, existing=None):
     ok, right_dur, err = validate_seconds(pick("right_duration"), "右侧哺乳时长")
     if not ok:
         return None, err
+    # 哺乳侧与左右侧时长只属于亲喂（breast/mixed）。编辑表单是整份回传的：
+    # 把「母乳（左 5 分钟）」改成「配方奶」后，隐藏掉的旧侧别/旧计时值仍会提交上来；
+    # 不按新类型归一化，列表会显示「配方奶（左 5分钟）」，前端统计还会把这段
+    # 算进「亲喂时长」。与照护改类型同一条规则：类型决定字段，残留清空。
+    # （bottle_breast 按约定也「无哺乳侧/亲喂时长」，同样清）
+    if feeding_type not in ("breast", "mixed"):
+        side = None
+        left_dur = None
+        right_dur = None
+    out["side"] = side or None                          # 空串 → NULL
     out["left_duration"] = left_dur
     out["right_duration"] = right_dur
 
@@ -140,17 +153,30 @@ def add_feeding_record(baby_id):
 def list_feeding_records(baby_id):
     """获取喂奶记录列表（支持 start/end 按日期筛选，limit 控制条数）"""
     db = get_db()
-    start = (request.args.get("start") or "").strip()
-    end = (request.args.get("end") or "").strip()
+    # start/end 是日期过滤：必须过 validate_date 归一化。
+    # 以前直接 start[:10] 字符串比较：传 start=zzz 不报错，只是「什么都比不过」
+    # → 200 + 空数组，界面显示「暂无记录」——家长会以为自己记的东西丢了。
+    ok, start, err = validate_date(request.args.get("start"), "开始日期")
+    if not ok:
+        return jsonify({"success": False, "message": err}), 400
+    ok, end, err = validate_date(request.args.get("end"), "结束日期")
+    if not ok:
+        return jsonify({"success": False, "message": err}), 400
 
     query = "SELECT * FROM feeding_records WHERE baby_id = ?"
     params = [baby_id]
     if start:
-        query += " AND substr(start_time, 1, 10) >= ?"
-        params.append(start[:10])
+        # 直接按时间列比较（走 (baby_id, start_time) 索引）：start 是纯日期，
+        # 字符串上 'YYYY-MM-DD' <= 'YYYY-MM-DD HH:MM:SS' 恒成立，当天不会漏
+        query += " AND start_time >= ?"
+        params.append(start)
     if end:
-        query += " AND substr(start_time, 1, 10) <= ?"
-        params.append(end[:10])
+        # 上界用「次日零点」而不是 'YYYY-MM-DD 23:59:59'：历史脏数据里带 T 的
+        # 当天下午记录（'2026-06-01T15:30'）按字符串比 '2026-06-01 23:59:59' 更大，
+        # 会被上界漏掉（verify_feeding_fixes 第 7 节真踩过）。
+        # '< 次日' 同时对空格/带 T 两种写法成立，且仍可走 (baby_id, start_time) 索引。
+        query += " AND start_time < ?"
+        params.append((datetime.date.fromisoformat(end) + datetime.timedelta(days=1)).isoformat())
 
     # 排序直接按时间列：库内格式由写入端统一成 'YYYY-MM-DD HH:MM:SS'
     # （启动清洗 + verify_time_normalization 门禁盯着），再套 replace() 会让
@@ -376,14 +402,20 @@ def add_pumping_record(baby_id):
     if not ok:
         return jsonify({"success": False, "message": err}), 400
 
-    side = data.get("side") or None
+    # 侧别/吸奶方式走枚举：传 list 直接绑 sqlite 会 500，野串会让统计分组出现新类型
+    ok, side, err = validate_enum(data.get("side"), VALID_FEEDING_SIDES, "吸奶侧别")
+    if not ok:
+        return jsonify({"success": False, "message": err}), 400
+    ok, pump_type, err = validate_enum(data.get("pump_type"), VALID_PUMP_TYPES, "吸奶方式")
+    if not ok:
+        return jsonify({"success": False, "message": err}), 400
 
     db = get_db()
     db.execute(
         """INSERT INTO pumping_records (baby_id, pump_time, duration_minutes, left_amount, right_amount, total_amount, pump_type, side, left_duration, right_duration, note)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
         (baby_id, pump_time, duration,
-         left, right, total, data.get("pump_type"), side,
+         left, right, total, pump_type, side,
          left_dur, right_dur, note),
     )
     db.commit()
@@ -470,14 +502,20 @@ def update_pumping_record(baby_id, record_id):
     ok, note, err = validate_text_length(data.get("note", old.get("note")), NOTE_MAX_LENGTH, "备注")
     if not ok:
         return jsonify({"success": False, "message": err}), 400
+    ok, side, err = validate_enum(data.get("side", old.get("side")), VALID_FEEDING_SIDES, "吸奶侧别")
+    if not ok:
+        return jsonify({"success": False, "message": err}), 400
+    ok, pump_type, err = validate_enum(data.get("pump_type", old.get("pump_type")),
+                                       VALID_PUMP_TYPES, "吸奶方式")
+    if not ok:
+        return jsonify({"success": False, "message": err}), 400
 
     db.execute(
         """UPDATE pumping_records
            SET pump_time=?, pump_type=?, side=?, duration_minutes=?, left_amount=?, right_amount=?,
                total_amount=?, left_duration=?, right_duration=?, note=?
            WHERE id=? AND baby_id=?""",
-        (pump_time, data.get("pump_type", old.get("pump_type")),
-         data.get("side", old.get("side")) or None, duration,
+        (pump_time, pump_type, side or None, duration,
          left, right, total, left_dur, right_dur, note, record_id, baby_id),
     )
     db.commit()

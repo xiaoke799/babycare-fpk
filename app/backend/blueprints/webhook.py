@@ -191,7 +191,9 @@ def webhook_log():
         # 不区分「token 不存在」和「token 不对」，不给探测者反馈
         return jsonify({"success": False, "message": "Unauthorized"}), 401
 
-    data = request.get_json(silent=True) or {}
+    raw = request.get_json(silent=True)
+    # 非对象 body（数组/字符串/数字）以前 truthy 直接当 dict 用 .get → 500。
+    data = raw if isinstance(raw, dict) else {}
     event = str(data.get("event") or "").strip().lower()
     spec = _EVENTS.get(event)
     if not spec:
@@ -244,6 +246,10 @@ def webhook_log():
                 norm = norm2 if ok2 else str(raw)[:32]
             raw = norm
         else:
+            if isinstance(raw, (list, dict, tuple, set)):
+                _log_attempt(event, baby_id, False, f"{ext} 格式不合法", ip)
+                return jsonify({"success": False,
+                                "message": f"{ext} 格式不正确"}), 400
             raw = str(raw)[:200]              # 文本一律截断，别让调用方塞长文本
         if ext not in data:
             unknown.append(ext)                # 只是记录，不影响（默认值路径）

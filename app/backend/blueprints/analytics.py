@@ -12,7 +12,7 @@ from flask import Blueprint, request, jsonify
 
 from utils import get_db, row_to_dict, rows_to_list, _get_int_arg
 from logger import get_logger
-from validators import MILK_FEEDING_TYPES, VALID_EARLY_LEARN_TYPES
+from validators import MILK_FEEDING_TYPES, VALID_EARLY_LEARN_TYPES, validate_date
 import growth_utils
 import vaccine_utils
 # 睡眠达标判定复用 ai_engine 的一套口径（SLEEP_GUIDELINES + ±2 小时容差），
@@ -821,8 +821,14 @@ _TIMELINE_SOURCES = [
 def get_timeline(baby_id):
     """获取宝宝时间线（聚合所有事件按时间倒序）"""
     db = get_db()
-    date_from = request.args.get("from", "")
-    date_to = request.args.get("to", "")
+    # 非法日期必须 400：此前 from=zzz 直接进 date(col) >= 'zzz' 恒假，
+    # 返回 200 空时间线，看起来像「记录的都没了」。
+    ok_from, date_from, ferr = validate_date(request.args.get("from"), "开始日期")
+    if not ok_from:
+        return jsonify({"success": False, "message": ferr}), 400
+    ok_to, date_to, terr = validate_date(request.args.get("to"), "结束日期")
+    if not ok_to:
+        return jsonify({"success": False, "message": terr}), 400
     # 服务端按类型筛：前端以前是「拉回来再本地筛」，而 limit 是在服务端截断的，
     # 于是高频类型（喂奶）会把低频类型挤出 limit 之外，选「出牙」结果是空的。
     # 现在把类型下推到 SQL 之前，只有被选中的表参与查询和 limit 竞争。
@@ -1113,16 +1119,28 @@ def get_percentiles(baby_id):
     sex = baby_d["gender"] if baby_d["gender"] in ("boy", "girl") else "boy"
     today = datetime.date.today()
 
-    age_in_days_actual = growth_utils.calc_age_days(baby_d["birthday"], today)
-    basis_date, is_corrected = growth_utils.effective_age_basis(
-        baby_d["birthday"], baby_d.get("due_date"), age_in_days_actual,
-    )
-    age_in_days = max((today - basis_date).days, 0)
-
     latest = db.execute(
         "SELECT * FROM growth_records WHERE baby_id = ? ORDER BY record_date DESC LIMIT 1",
         (baby_id,),
     ).fetchone()
+
+    # 参考年龄要按「这次测量的日期」算，不是今天：最新一条是三个月前的记录时，
+    # 用今天的月龄去套那次的体重会把百分位系统性算偏（孩子越大偏得越多）。
+    # 记录日期解析不了（历史脏数据）才退回今天。
+    ref_date = today
+    if latest and latest["record_date"]:
+        try:
+            from datetime import date as _date
+            ref_date = _date.fromisoformat(str(latest["record_date"])[:10])
+        except ValueError:
+            ref_date = today
+
+    age_in_days_actual = growth_utils.calc_age_days(baby_d["birthday"], ref_date)
+    basis_date, is_corrected = growth_utils.effective_age_basis(
+        baby_d["birthday"], baby_d.get("due_date"), age_in_days_actual,
+    )
+    # 生日为空/脏数据时 basis_date 是 None（旧代码直接相减会 TypeError → 500）
+    age_in_days = max((ref_date - basis_date).days, 0) if basis_date else 0
 
     result = {"age_in_days": age_in_days, "age_corrected": is_corrected, "sex": sex, "percentiles": {}}
 
@@ -1224,7 +1242,7 @@ def get_sleep_analysis(baby_id):
     rows = db.execute(
         """SELECT date(start_time) as date, SUM(duration_minutes) as total,
                   SUM(CASE WHEN is_nap = 1 THEN duration_minutes ELSE 0 END) as nap_total,
-                  SUM(CASE WHEN is_nap = 0 THEN duration_minutes ELSE 0 END) as night_total,
+                  SUM(CASE WHEN COALESCE(is_nap, 0) = 0 THEN duration_minutes ELSE 0 END) as night_total,
                   COUNT(*) as sessions,
                   AVG(CASE sleep_quality WHEN 'good' THEN 3
                                          WHEN 'normal' THEN 2
@@ -1240,7 +1258,7 @@ def get_sleep_analysis(baby_id):
     stats = db.execute(
         """SELECT AVG(duration_minutes) as avg_duration,
                   AVG(CASE WHEN is_nap = 1 THEN duration_minutes ELSE NULL END) as avg_nap,
-                  AVG(CASE WHEN is_nap = 0 THEN duration_minutes ELSE NULL END) as avg_night,
+                  AVG(CASE WHEN COALESCE(is_nap, 0) = 0 THEN duration_minutes ELSE NULL END) as avg_night,
                   SUM(duration_minutes) as sum_total,
                   COUNT(*) as total_sessions
            FROM sleep_records WHERE baby_id = ? AND date(start_time) >= ?""",
@@ -1260,7 +1278,7 @@ def get_sleep_analysis(baby_id):
     bedtime_stats = db.execute(
         """SELECT AVG(CAST(strftime('%H', start_time) AS INTEGER) * 60 + CAST(strftime('%M', start_time) AS INTEGER)) as avg_bedtime_minutes
            FROM sleep_records
-           WHERE baby_id = ? AND date(start_time) >= ? AND is_nap = 0 AND start_time IS NOT NULL""",
+           WHERE baby_id = ? AND date(start_time) >= ? AND COALESCE(is_nap, 0) = 0 AND start_time IS NOT NULL""",
         (baby_id, start_date),
     ).fetchone()
 
@@ -1270,7 +1288,7 @@ def get_sleep_analysis(baby_id):
         bedtime_rows = db.execute(
             """SELECT CAST(strftime('%H', start_time) AS INTEGER) * 60 + CAST(strftime('%M', start_time) AS INTEGER) as bedtime_minutes
                FROM sleep_records
-               WHERE baby_id = ? AND date(start_time) >= ? AND is_nap = 0 AND start_time IS NOT NULL""",
+               WHERE baby_id = ? AND date(start_time) >= ? AND COALESCE(is_nap, 0) = 0 AND start_time IS NOT NULL""",
             (baby_id, start_date),
         ).fetchall()
         if bedtime_rows and len(bedtime_rows) > 1:
@@ -1332,10 +1350,15 @@ def get_pattern_data(baby_id, pattern_type):
     db = get_db()
 
     if pattern_type == "feeding":
-        start_date = (datetime.date.today() - datetime.timedelta(days=days)).strftime("%Y-%m-%d")
+        # 窗口是「今天在内往前数 days 天」（与 sleep-analysis 同口径）。
+        # 旧写法 today - days 会多含一天（days+1 个自然日）却仍除以 days，
+        # 日均直接被摊薄 ~1/(days+1)。睡眠分支同改。
+        start_date = (datetime.date.today() - datetime.timedelta(days=days - 1)).strftime("%Y-%m-%d")
         records = db.execute(
-            """SELECT start_time, feeding_type, amount FROM feeding_records
-               WHERE baby_id = ? AND date(start_time) >= ?""",
+            f"""SELECT start_time, feeding_type,
+                       CASE WHEN feeding_type IN {MILK_TYPES_SQL} THEN amount ELSE 0 END AS amount
+                FROM feeding_records
+                WHERE baby_id = ? AND start_time >= ?""",
             (baby_id, start_date),
         ).fetchall()
         hourly = {h: {"count": 0, "total_amount": 0} for h in range(24)}
@@ -1345,6 +1368,8 @@ def get_pattern_data(baby_id, pattern_type):
                 continue
             hour = dt.hour
             hourly[hour]["count"] += 1
+            # 只把按毫升记的类型计入奶量：solid 的 amount 是克，混进「每小时 ml」
+            # 会虚高（与周报 feeding_ml / 首页今日奶量同一真值源 MILK_FEEDING_TYPES）
             hourly[hour]["total_amount"] += (r["amount"] or 0)
         data = []
         for h in range(24):
@@ -1356,10 +1381,10 @@ def get_pattern_data(baby_id, pattern_type):
         return jsonify({"success": True, "data": data, "type": "feeding"})
 
     elif pattern_type == "sleep":
-        start_date = (datetime.date.today() - datetime.timedelta(days=days)).strftime("%Y-%m-%d")
+        start_date = (datetime.date.today() - datetime.timedelta(days=days - 1)).strftime("%Y-%m-%d")
         records = db.execute(
             """SELECT start_time, end_time, duration_minutes, is_nap FROM sleep_records
-               WHERE baby_id = ? AND date(start_time) >= ?""",
+               WHERE baby_id = ? AND start_time >= ?""",
             (baby_id, start_date),
         ).fetchall()
         hourly = {h: {"nap": 0, "night": 0, "count": 0} for h in range(24)}
@@ -1369,8 +1394,9 @@ def get_pattern_data(baby_id, pattern_type):
                 continue
             start_hour = dt.hour
             duration = r["duration_minutes"] or 0
-            is_nap = r["is_nap"]
-            if is_nap:
+            # 未判定（NULL）归夜间：下面 total = nap + night 才能对所有记录成立
+            #（sleep-analysis 的 night 统计同步改成 COALESCE(is_nap,0)=0）
+            if r["is_nap"] == 1:
                 hourly[start_hour]["nap"] += duration
             else:
                 hourly[start_hour]["night"] += duration

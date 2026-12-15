@@ -201,10 +201,17 @@ def handle_500_error(error) -> Tuple[Dict[str, Any], int]:
 
 def handle_sqlite_error(error) -> Tuple[Dict[str, Any], int]:
     """处理 SQLite 异常"""
-    from sqlite3 import OperationalError, IntegrityError
+    from sqlite3 import OperationalError, IntegrityError, InterfaceError
     if isinstance(error, IntegrityError):
         logger.warning("数据库完整性错误: %s", error)
         return _error_body("数据冲突，请检查输入"), HTTP_BAD_REQUEST
+    if isinstance(error, InterfaceError):
+        # 绑定参数类型不支持（list/dict 被塞进标量字段）：这是请求数据的问题，
+        # 不该回 500「数据库错误」并把客户端错误写进 error_logs 当服务端故障。
+        msg = str(error)
+        if "binding parameter" in msg or "unsupported type" in msg or "parameters are of" in msg:
+            logger.warning("数据库参数类型错误: %s", error)
+            return _error_body("请求参数类型不正确"), HTTP_BAD_REQUEST
     if isinstance(error, OperationalError):
         logger.error("数据库操作错误: %s", error)
         # 记录数据库操作错误

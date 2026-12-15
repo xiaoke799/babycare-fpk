@@ -9,11 +9,12 @@
 - 支出记录增删查 + 月度汇总 / 分类统计 / 近 6 个月趋势
 """
 
+import math
 import datetime
 from flask import Blueprint, request, jsonify
 
 from utils import get_db, json_body
-from validators import validate_date
+from validators import validate_date, as_text
 
 bp = Blueprint("shopping", __name__)
 
@@ -44,16 +45,50 @@ VALID_EXPENSE_CATEGORIES = {
 def _to_float(value, default=0.0):
     try:
         result = float(value)
-        return result if result == result else default  # 过滤 NaN
+        # 过滤 NaN 与 ±inf：「inf」而不是数字时，金额/单价会以 Infinity 落库，
+        # 列表接口的 JSON 随即变成 `"amount":Infinity`，浏览器 JSON.parse 整页报错
+        return result if math.isfinite(result) else default
     except (TypeError, ValueError):
         return default
 
 
+def _parse_package_size(value):
+    """包装量：空 = 0（未填，不参与比价）；非空必须是有限非负数。
+
+    旧实现走 _to_float 兜底：传 ['x'] / 'abc' / nan 都静默变 0，
+    接口 200 保存成功但单价恒为 None、比价里永远沉底 —— 用户看不出为什么记录不比价。
+    返回 (ok, 数值, 错误)。
+    """
+    if value in (None, ""):
+        return True, 0.0, None
+    if isinstance(value, (list, dict, tuple, set, bool)):
+        return False, None, "包装量必须为数字"
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return False, None, "包装量必须为数字"
+    if not math.isfinite(num):
+        return False, None, "包装量必须为数字"
+    if num < 0:
+        return False, None, "包装量不能为负数"
+    return True, num, None
+
+
 def _validate_category(category, valid_set, label):
+    if isinstance(category, (list, dict, tuple, set)):
+        return None, f"{label}无效"
     category = str(category or "").strip()
     if category not in valid_set:
         return None, f"{label}无效"
     return category, None
+
+
+def _clean_text(data, key, label, limit, default=""):
+    """文本字段归一化（拒绝 list/dict）。返回 (值, 错误)。"""
+    ok, val, err = as_text(data.get(key), label, max_length=limit, default=default)
+    if not ok:
+        return None, err
+    return val.strip(), None
 
 
 def _group_key(item):
@@ -146,11 +181,11 @@ def add_product_price():
     """添加用品价格记录"""
     data = json_body()
 
-    brand = str(data.get("brand") or "").strip()
+    brand, err = _clean_text(data, "brand", "品牌", 50)
+    if err:
+        return jsonify({"success": False, "message": err}), 400
     if not brand:
         return jsonify({"success": False, "message": "请填写品牌"}), 400
-    if len(brand) > 50:
-        return jsonify({"success": False, "message": "品牌名称过长"}), 400
 
     category, err = _validate_category(data.get("category"), VALID_CATEGORIES, "品类")
     if err:
@@ -160,9 +195,28 @@ def add_product_price():
     if price <= 0:
         return jsonify({"success": False, "message": "请填写正确的价格"}), 400
 
-    package_size = _to_float(data.get("package_size"))
-    if package_size < 0:
-        return jsonify({"success": False, "message": "包装量不能为负数"}), 400
+    ok_ps, package_size, pserr = _parse_package_size(data.get("package_size"))
+    if not ok_ps:
+        return jsonify({"success": False, "message": pserr}), 400
+
+    series, err = _clean_text(data, "series", "系列", 50)
+    if err:
+        return jsonify({"success": False, "message": err}), 400
+    spec, err = _clean_text(data, "spec", "规格", 30)
+    if err:
+        return jsonify({"success": False, "message": err}), 400
+    unit, err = _clean_text(data, "unit", "单位", 6, default="件")
+    if err:
+        return jsonify({"success": False, "message": err}), 400
+    channel, err = _clean_text(data, "purchase_channel", "购买渠道", 50)
+    if err:
+        return jsonify({"success": False, "message": err}), 400
+    ok_pd, purchase_date, pderr = validate_date(data.get("purchase_date"), "购买日期")
+    if not ok_pd:
+        return jsonify({"success": False, "message": pderr}), 400
+    note, err = _clean_text(data, "note", "备注", 200)
+    if err:
+        return jsonify({"success": False, "message": err}), 400
 
     db = get_db()
     db.execute(
@@ -172,14 +226,14 @@ def add_product_price():
         (
             category,
             brand,
-            str(data.get("series") or "").strip()[:50],
-            str(data.get("spec") or "").strip()[:30],
+            series,
+            spec,
             package_size,
-            str(data.get("unit") or "件").strip()[:6],
+            unit or "件",
             round(price, 2),
-            str(data.get("purchase_channel") or "").strip()[:50],
-            str(data.get("purchase_date") or "").strip()[:10],
-            str(data.get("note") or "").strip()[:200],
+            channel,
+            purchase_date or "",
+            note,
         ),
     )
     db.commit()
@@ -191,7 +245,9 @@ def update_product_price(record_id):
     """修改用品价格记录"""
     data = json_body()
 
-    brand = str(data.get("brand") or "").strip()
+    brand, err = _clean_text(data, "brand", "品牌", 50)
+    if err:
+        return jsonify({"success": False, "message": err}), 400
     if not brand:
         return jsonify({"success": False, "message": "请填写品牌"}), 400
 
@@ -205,9 +261,28 @@ def update_product_price(record_id):
 
     # 与 POST 保持同一套校验：旧版 PUT 漏了包装量校验，
     # 编辑时能把包装量改成负数（负数包装量算不出单价，记录会静默失去比价能力）
-    package_size = _to_float(data.get("package_size"))
-    if package_size < 0:
-        return jsonify({"success": False, "message": "包装量不能为负数"}), 400
+    ok_ps, package_size, pserr = _parse_package_size(data.get("package_size"))
+    if not ok_ps:
+        return jsonify({"success": False, "message": pserr}), 400
+
+    series, err = _clean_text(data, "series", "系列", 50)
+    if err:
+        return jsonify({"success": False, "message": err}), 400
+    spec, err = _clean_text(data, "spec", "规格", 30)
+    if err:
+        return jsonify({"success": False, "message": err}), 400
+    unit, err = _clean_text(data, "unit", "单位", 6, default="件")
+    if err:
+        return jsonify({"success": False, "message": err}), 400
+    channel, err = _clean_text(data, "purchase_channel", "购买渠道", 50)
+    if err:
+        return jsonify({"success": False, "message": err}), 400
+    ok_pd, purchase_date, pderr = validate_date(data.get("purchase_date"), "购买日期")
+    if not ok_pd:
+        return jsonify({"success": False, "message": pderr}), 400
+    note, err = _clean_text(data, "note", "备注", 200)
+    if err:
+        return jsonify({"success": False, "message": err}), 400
 
     db = get_db()
     cur = db.execute(
@@ -219,14 +294,14 @@ def update_product_price(record_id):
         (
             category,
             brand,
-            str(data.get("series") or "").strip()[:50],
-            str(data.get("spec") or "").strip()[:30],
+            series,
+            spec,
             package_size,
-            str(data.get("unit") or "件").strip()[:6],
+            unit or "件",
             round(price, 2),
-            str(data.get("purchase_channel") or "").strip()[:50],
-            str(data.get("purchase_date") or "").strip()[:10],
-            str(data.get("note") or "").strip()[:200],
+            channel,
+            purchase_date or "",
+            note,
             record_id,
         ),
     )
@@ -289,6 +364,16 @@ def add_expense():
     if not ok:
         return jsonify({"success": False, "message": derr}), 400
 
+    item_name, err = _clean_text(data, "item_name", "项目名称", 100)
+    if err:
+        return jsonify({"success": False, "message": err}), 400
+    channel, err = _clean_text(data, "purchase_channel", "购买渠道", 50)
+    if err:
+        return jsonify({"success": False, "message": err}), 400
+    note, err = _clean_text(data, "note", "备注", 200)
+    if err:
+        return jsonify({"success": False, "message": err}), 400
+
     db = get_db()
     db.execute(
         """INSERT INTO expense_records (category, amount, item_name, purchase_channel, expense_date, note)
@@ -296,10 +381,10 @@ def add_expense():
         (
             category,
             round(amount, 2),
-            str(data.get("item_name") or "").strip()[:100],
-            str(data.get("purchase_channel") or "").strip()[:50],
+            item_name,
+            channel,
             expense_date,
-            str(data.get("note") or "").strip()[:200],
+            note,
         ),
     )
     db.commit()
@@ -323,6 +408,16 @@ def update_expense(record_id):
     if not ok:
         return jsonify({"success": False, "message": derr}), 400
 
+    item_name, err = _clean_text(data, "item_name", "项目名称", 100)
+    if err:
+        return jsonify({"success": False, "message": err}), 400
+    channel, err = _clean_text(data, "purchase_channel", "购买渠道", 50)
+    if err:
+        return jsonify({"success": False, "message": err}), 400
+    note, err = _clean_text(data, "note", "备注", 200)
+    if err:
+        return jsonify({"success": False, "message": err}), 400
+
     db = get_db()
     cur = db.execute(
         """UPDATE expense_records
@@ -331,10 +426,10 @@ def update_expense(record_id):
         (
             category,
             round(amount, 2),
-            str(data.get("item_name") or "").strip()[:100],
-            str(data.get("purchase_channel") or "").strip()[:50],
+            item_name,
+            channel,
             expense_date,
-            str(data.get("note") or "").strip()[:200],
+            note,
             record_id,
         ),
     )
