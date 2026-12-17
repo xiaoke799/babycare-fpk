@@ -26,6 +26,7 @@ import concurrent.futures
 import os
 import subprocess
 import sys
+import tempfile
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -38,6 +39,40 @@ SLOW_GATES = {
     'verify_ai_launch_readiness': 600,
 }
 SKIP_CODE = 77
+
+
+def is_writable(path):
+    try:
+        os.makedirs(path, exist_ok=True)
+        probe = os.path.join(path, '.write_probe')
+        with open(probe, 'w', encoding='utf-8') as fh:
+            fh.write('ok')
+        os.remove(probe)
+        return True
+    except OSError:
+        return False
+
+
+def gate_env():
+    """给每条门禁准备一份干净的运行环境。
+
+    为什么要管：应用默认把数据/配置放在 /var/apps/babycare-fpk 下（飞牛 NAS 的
+    目录约定），非 root 的机器（开发机、CI 容器、云主机）根本建不了这个目录，
+    于是所有走 init_db 的门禁在 Linux 上一律 PermissionError 全红——红的不是
+    代码，是没权限。门禁本来就该自带数据目录，不依赖机器上恰好有什么。
+    """
+    env = dict(os.environ)
+    env.setdefault('PYTHONIOENCODING', 'utf-8')
+    if not (env.get('BABYCARE_DATA_DIR') and is_writable(env['BABYCARE_DATA_DIR'])):
+        sandbox = os.path.join(tempfile.gettempdir(), 'babycare-gates',
+                               str(os.getpid()))
+        os.makedirs(sandbox, exist_ok=True)
+        env['BABYCARE_DATA_DIR'] = os.path.join(sandbox, 'var')
+        env['BABYCARE_CONFIG_DIR'] = os.path.join(sandbox, 'etc')
+        env['BABYCARE_DB_PATH'] = os.path.join(sandbox, 'var', 'babycare.db')
+        os.makedirs(env['BABYCARE_DATA_DIR'], exist_ok=True)
+        os.makedirs(env['BABYCARE_CONFIG_DIR'], exist_ok=True)
+    return env
 
 
 def discover():
@@ -60,6 +95,7 @@ def run_one(name, timeout):
             timeout=timeout,
             encoding='utf-8',
             errors='replace',
+            env=gate_env(),
         )
         return name, proc.returncode, (proc.stdout or '') + (proc.stderr or ''), time.time() - started
     except subprocess.TimeoutExpired:

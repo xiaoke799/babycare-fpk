@@ -52,6 +52,7 @@ PRIVATE_DIRS = [
 ]
 
 FAILURES = []
+SKIPPED_NOTES = []
 
 
 def check(ok, name, detail=''):
@@ -247,7 +248,11 @@ def rule_c5():
 
 # -------------------------------------- C6 版本号 ↔ 交付包一致性
 def rule_c6():
-    """manifest 版本必须与仓库里的交付包对得上。依据：改了版本却忘重新打包，用户装到旧包。"""
+    """manifest 版本必须与仓库里的交付包对得上。依据：改了版本却忘重新打包，用户装到旧包。
+
+    交付包不进版本库（.gitignore 排除了 *.fpk），所以在干净 clone / CI 上这两个
+    文件本来就不存在——那是「没东西可查」，不是「查了不对」，记 SKIP 不记红。
+    """
     hits = []
     manifest = os.path.join(ROOT, 'manifest')
     if not os.path.isfile(manifest):
@@ -262,6 +267,9 @@ def rule_c6():
 
     stamped = os.path.join(ROOT, 'babycare-fpk-%s.fpk' % version)
     stable = os.path.join(ROOT, 'babycare-fpk.fpk')
+    if not os.path.isfile(stamped) and not os.path.isfile(stable):
+        SKIPPED_NOTES.append('C6 交付包不在版本库里（本机没打包），打包机上才会校验')
+        return []
     if not os.path.isfile(stamped):
         hits.append('manifest=%s 但缺少交付包 babycare-fpk-%s.fpk' % (version, version))
     if not os.path.isfile(stable):
@@ -313,6 +321,9 @@ def main():
             if len(hits) > 40:
                 print('        ... 其余 %d 处省略' % (len(hits) - 40))
 
+    print()
+    for note in SKIPPED_NOTES:
+        print('  [skip] ' + note)
     print()
     if FAILURES:
         print('结论：有 %d 类问题命中，先修点，再确认同类已清零' % len(FAILURES))

@@ -108,8 +108,10 @@ NOT_MARKS = [
 def main():
     fpk = sys.argv[1] if len(sys.argv) > 1 else os.path.join(REPO, "babycare-fpk.fpk")
     if not os.path.exists(fpk):
-        print("找不到 fpk：%s" % fpk)
-        return 2
+        # 交付包不入版本库（.gitignore 排除 *.fpk），CI 的干净 clone 里必然没有：
+        # 这是「没东西可查」，记 SKIP(77)，不要伪装成包有问题。
+        print("SKIP: 本机没有交付包 %s（未打包），跳过包内容校验" % fpk)
+        return 77
 
     raw = open(fpk, "rb").read()
     print("包文件：%s" % fpk)
