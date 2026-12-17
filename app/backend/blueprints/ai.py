@@ -676,9 +676,27 @@ def _llm_fail_reason(provider_now, consent_cloud, api_key_set, breaker_state='',
     # 400 {"error":{"type":"invalid_request_error","message":"Model Not Exist"}} ——
     # 于是「模型名写错」被读成「Key 无效」，家长按提示去换 Key，换几把都没用。
     # 真机就是这么配的（库里存的是已退役的 deepseek-v4-flash），这条几乎必然会撞上。
+    # 2026-12-18：方舟 ModelNotOpen 是「账号没开通这个模型」，不是 Key/网络/开发故障。
+    # 单列在普通模型名错误之前，文案直接给出「开通管理」和「从厂商获取」两条可走的路。
+    _not_open_keys = ('modelnotopen', 'not activated the model', 'has not activated',
+                      'activate the model service', 'model_not_open', '未开通', '模型未开通',
+                      '没有在你这个火山方舟账号开通', '还没有在当前账号开通')
+    if not detail and any(h in err_low for h in _not_open_keys):
+        name = ('「%s」' % model_now) if (model_now or '').strip() else '当前所选模型'
+        is_ark = (provider_now == 'doubao' or '火山方舟' in (last_error or '')
+                  or 'volces' in err_low)
+        if is_ark:
+            return ('火山方舟提示：模型 %s 还没有在你这个火山方舟账号开通（%s）：'
+                    '请到火山方舟控制台 →「开通管理」开通该模型，或到 设置 → AI 大模型 '
+                    '点「从厂商获取」改选本账号已开通的模型；这不是应用故障。'
+                    % (name, ('HTTP %s ModelNotOpen' % code) if code else '账号未开通'))
+        return ('模型 %s 还没有在当前账号开通（%s）：请到厂商控制台开通该模型，'
+                '或到 设置 → AI 大模型 改选已开通的模型；这不是应用故障。'
+                % (name, ('HTTP %s' % code) if code else '账号未开通'))
     _model_errs = ('model_not_found', 'model not exist', 'model does not exist',
                    'no such model', 'invalid model', 'unsupported model', 'unknown model',
-                   '模型不存在', '模型未找到', '无效的模型')
+                   'invalidendpointormodel',
+                   '模型不存在', '模型未找到', '无效的模型', '找不到模型')
     if not detail and any(h in err_low for h in _model_errs):
         name = ('「%s」' % model_now) if (model_now or '').strip() else '当前模型'
         tag = ('HTTP %s 模型名错误' % code) if code else '厂商回的是模型名错误'
@@ -1000,7 +1018,7 @@ def _probe_chat_model(api_url, headers, model, timeout):
     import json as _json3
     import urllib.error as _ue
     import urllib.request as _ur
-    from ai_engine import _adjust_chat_payload_for_provider
+    from ai_engine import _adjust_chat_payload_for_provider, format_llm_http_error
 
     payload = {
         'model': model,
@@ -1023,6 +1041,9 @@ def _probe_chat_model(api_url, headers, model, timeout):
                 if adjusted is not None:
                     payload = adjusted
                     continue
+            _friendly = format_llm_http_error(e.code, b, model=model, api_url=api_url)
+            if _friendly:
+                return False, _friendly['message']
             return False, 'HTTP %s: %s' % (e.code, b[:120])
         except _ue.URLError as e:
             return False, '连接失败: %s' % (e.reason,)
@@ -1234,7 +1255,8 @@ def ai_llm_test():
         return jsonify({'success': False, 'message': '请选择提供商'}), 400
 
     from ai_engine import (PROVIDER_TEMPLATES, filter_chat_models,
-                           remember_discovered_models, configure_llm as _configure_llm)
+                           remember_discovered_models, configure_llm as _configure_llm,
+                           format_llm_http_error)
     if provider not in PROVIDER_TEMPLATES:
         return jsonify({'success': False, 'message': '不支持的提供商'}), 400
 
@@ -1334,9 +1356,9 @@ def ai_llm_test():
         if available and _is_ark_endpoint(provider, api_url):
             _ark_active, _ark_inactive, _ark_unknown = _probe_chat_model_availability(
                 api_url, headers, available, timeout=min(timeout_val, 8))
-            if _ark_active:
-                _ark_active_set = set(_ark_active)
-                available = [m for m in available if m in _ark_active_set]
+            # 方舟 /models 含未开通模型：只把**确认已开通**的留给界面，
+            # 未知（超时等）也不冒充可用，避免再把没开通的列成「该账号可用模型」。
+            available = list(_ark_active)
 
         req = urllib.request.Request(
             api_url,
@@ -1347,13 +1369,26 @@ def ai_llm_test():
             with urllib.request.urlopen(req, timeout=timeout_val) as resp:
                 result = _json.loads(resp.read().decode('utf-8'))
         except urllib.error.HTTPError as e:
-            body = e.read().decode('utf-8', errors='replace')[:200] if hasattr(e, 'read') else ''
-            msg = f'HTTP {e.code}: {body}'
-            if available:
-                msg += '｜该账号可用模型：' + ', '.join(available[:12])
+            body = e.read().decode('utf-8', errors='replace')[:300] if hasattr(e, 'read') else ''
+            technical = f'HTTP {e.code}: {body}'
+            info = format_llm_http_error(
+                e.code, body, model=model, provider=provider, api_url=api_url)
+            if info:
+                msg = info['message']
+            else:
+                msg = technical
+                if available:
+                    msg += '｜该账号可用模型：' + ', '.join(available[:12])
             # 401/403 是凭据问题，备用模型共用同一把 Key，再测一遍只是同一句错误×3
             fail_obj = {'success': False, 'message': msg,
+                        'technical_detail': technical,
                         'available_models': available[:50]}
+            if info:
+                fail_obj.update({
+                    'error_code': info.get('code', ''),
+                    'error_title': info.get('title', ''),
+                    'model_error': bool(info.get('model_error')),
+                })
             if e.code in (401, 403):
                 return jsonify(fail_obj)
             return jsonify(_with_fallbacks(fail_obj))
@@ -1412,8 +1447,15 @@ def ai_llm_test():
         else:
             return jsonify(_with_fallbacks({'success': False, 'message': '响应格式异常'}))
     except urllib.error.HTTPError as e:
-        body = e.read().decode('utf-8', errors='replace')[:200] if hasattr(e, 'read') else ''
-        return jsonify({'success': False, 'message': f'HTTP {e.code}: {body}'})
+        body = e.read().decode('utf-8', errors='replace')[:300] if hasattr(e, 'read') else ''
+        info = format_llm_http_error(
+            e.code, body, model=model, provider=provider, api_url=api_url)
+        return jsonify({'success': False,
+                        'message': info['message'] if info else f'HTTP {e.code}: {body}',
+                        'technical_detail': f'HTTP {e.code}: {body}',
+                        **({'error_code': info.get('code', ''),
+                            'error_title': info.get('title', ''),
+                            'model_error': bool(info.get('model_error'))} if info else {})})
     except urllib.error.URLError as e:
         return jsonify({'success': False, 'message': f'连接失败: {str(e.reason)}'})
     except Exception as e:

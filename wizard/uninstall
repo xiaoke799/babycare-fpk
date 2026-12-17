@@ -4,7 +4,7 @@
     "items": [
       {
         "type": "tips",
-        "helpText": "卸载育儿宝时，您可以选择：\n\n1) 保留数据 — 数据库和配置文件将保留在数据目录中，重新安装后可继续使用\n2) 删除数据 — 所有数据（包括宝宝记录、成长数据）将被永久删除\n\n请确保您已备份重要数据。\n\n---\n\nWhen uninstalling BabyCare, you can choose:\n\n1) Keep Data — Database and config files will remain in the data directory for future reinstallation\n2) Delete Data — All data (including baby records and growth data) will be permanently deleted\n\nPlease ensure you have backed up important data."
+        "helpText": "卸载育儿宝时，您可以选择：\n\n1) 保留数据（推荐）— 宝宝记录、照片、备份，以及 AI 大模型的 API 配置和密钥都会保留在数据目录中；之后重新安装或覆盖安装，直接继续使用，不用重新填 API Key\n2) 删除数据 — 永久清空所有内容，包括宝宝记录和已保存的 AI/API 配置与密钥；重新安装后需要重新配置 API\n\n请确保您已备份重要数据。\n\n---\n\nWhen uninstalling BabyCare, you can choose:\n\n1) Keep Data (recommended) — baby records, photos, backups, and your AI/API configuration & encryption key are all kept; reinstall and continue without re-entering the API key\n2) Delete Data — permanently removes everything, including saved AI/API configuration and keys; you will need to configure the API again after reinstalling\n\nPlease ensure you have backed up important data."
       },
       {
         "type": "radio",
@@ -12,8 +12,8 @@
         "label": "数据处理方式 / Data Handling",
         "initValue": "keep",
         "options": [
-          {"value": "keep", "label": "保留数据 (Keep Data) — 重新安装后可恢复"},
-          {"value": "delete", "label": "删除数据 (Delete Data) — 永久删除所有记录"}
+          {"value": "keep", "label": "保留数据 (Keep Data) — 宝宝记录和 API 配置都保留，重装免重新配置"},
+          {"value": "delete", "label": "删除数据 (Delete Data) — 清空记录和 API 配置/密钥，重装需重新配置"}
         ],
         "rules": [
           {"required": true, "message": "请选择数据处理方式"}

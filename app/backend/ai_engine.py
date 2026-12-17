@@ -3028,7 +3028,7 @@ PROVIDER_TEMPLATES = {
                           'doubao-seed-2-1-lite-260915', 'doubao-seed-evolving'],
         'default_vision_model': 'doubao-seed-2-2-turbo-261215',
         'max_output_tokens': 32768,
-        'model_hint': '火山方舟如要求使用推理接入点，请填写控制台中的 ep-... 接入点 ID',
+        'model_hint': '火山方舟模型需先在控制台「开通管理」开通才能调用；点「从厂商获取」会自动实测本账号已开通模型（推理接入点也可填 ep-... ID）',
         'auth_header': 'Authorization',
         'auth_format': 'Bearer {api_key}',
     },
@@ -3518,8 +3518,107 @@ def call_llm(question, baby_context=None, history=None, model_override=None, tra
 _LAST_LLM_ERROR = ''
 
 
+def format_llm_http_error(status, body='', model='', provider='', api_url=''):
+    """把厂商的 HTTP 错误翻译成家长能看懂、知道下一步怎么做的一句话。
+
+    背景（2026-12-18）：火山方舟对「未开通模型」返回 HTTP 404 + 一大段英文 JSON
+    （ModelNotOpen / Your account ... has not activated the model ...）。直接摊在
+    「测试连接」和对话里，家长会以为应用/开发有故障；实际是账号在厂商控制台还没
+    开通该模型，属于账号配置问题。认不出的错误返回 None，由调用方保留原始信息。
+    """
+    raw = str(body or '').strip()
+    err_code, err_msg = '', ''
+    if raw:
+        try:
+            j = json.loads(raw)
+            if isinstance(j, dict):
+                e = j.get('error') if isinstance(j.get('error'), dict) else j
+                err_code = str(e.get('code') or e.get('type') or '')
+                err_msg = str(e.get('message') or e.get('msg') or '')
+        except Exception:
+            pass
+    status_s = str(status or '').strip()
+    hay = ' '.join([status_s, err_code, err_msg, raw]).lower()
+    host = ''
+    try:
+        host = (urllib.parse.urlparse(str(api_url or '')).hostname or '').lower()
+    except Exception:
+        host = ''
+    is_ark = (provider == 'doubao' or host == 'volces.com' or host.endswith('.volces.com')
+              or 'ark.cn-' in str(api_url or '') or '火山方舟' in raw or 'ark console' in hay)
+    provider_label = '火山方舟' if is_ark else '厂商'
+    if not is_ark:
+        try:
+            tpls = globals().get('PROVIDER_TEMPLATES') or {}
+            provider_label = (tpls.get(provider) or {}).get('name') or '厂商'
+        except Exception:
+            provider_label = '厂商'
+    model_name = str(model or '').strip()
+    if not model_name:
+        for pat in (r'activated the model\s+([A-Za-z0-9][\w.:/\-]*)',
+                    r'model\s+["\'“]([^"\'”]+)',
+                    r'模型\s*[「"“]?([A-Za-z0-9][\w.:/\-]*)'):
+            mm = re.search(pat, err_msg or raw, re.IGNORECASE)
+            if mm:
+                model_name = mm.group(1).rstrip('.,;:')
+                break
+    model_disp = ('「%s」' % model_name) if model_name else '当前所选模型'
+
+    _not_open_keys = ('modelnotopen', 'not activated the model', 'has not activated',
+                      'activate the model service', 'model_not_open', '模型未开通', '未开通该模型')
+    _not_found_keys = ('invalidendpointormodel', 'model_not_found', 'model not exist',
+                       'model does not exist', 'no such model', 'unsupported model')
+    if any(k in hay for k in _not_open_keys):
+        if is_ark:
+            msg = ('火山方舟提示：模型%s未开通（你这个火山方舟账号还没有开通它，HTTP %s ModelNotOpen）。'
+                   '请到火山方舟控制台 →「开通管理」开通该模型，或在下方改选本账号已开通的模型；'
+                   '这不是应用或网络故障。' % (model_disp, status_s or '404'))
+        else:
+            msg = ('%s提示：模型%s未开通（还没有在当前账号开通，HTTP %s ModelNotOpen）。'
+                   '请到厂商控制台开通该模型，或在 AI 配置里改选已开通的模型；这不是应用或网络故障。'
+                   % (provider_label, model_disp, status_s or '404'))
+        return {'message': msg, 'title': '该模型未在账号开通', 'code': 'model_not_open',
+                'model_error': True, 'model': model_name}
+    if any(k in hay for k in _not_found_keys):
+        if is_ark:
+            msg = ('火山方舟提示：找不到模型%s（HTTP %s InvalidEndpointOrModel.NotFound）。'
+                   '可能是模型名写错或已下线，请点「从厂商获取」从本账号可用清单里重新选择；'
+                   '这不是应用故障。' % (model_disp, status_s or '404'))
+        else:
+            msg = ('%s提示：找不到模型%s（HTTP %s）。模型名可能写错或已下线，'
+                   '请点「从厂商获取」重新选择；这不是应用故障。'
+                   % (provider_label, model_disp, status_s or '404'))
+        return {'message': msg, 'title': '找不到该模型', 'code': 'model_not_found',
+                'model_error': True, 'model': model_name}
+    if status_s in ('401', '403'):
+        msg = ('API Key 无效、已过期或没有权限（HTTP %s）。请重新复制密钥，保存后再点「测试连接」确认；'
+               '这跟模型名和网络无关。' % status_s)
+        return {'message': msg, 'title': 'API Key 无效或没有权限', 'code': 'auth_error',
+                'model_error': False}
+    if status_s == '429':
+        msg = ('厂商返回限流或额度不足（HTTP 429）。请检查%s账号余额/调用配额，或稍后再试；'
+               '这不是应用故障。' % provider_label)
+        return {'message': msg, 'title': '厂商限流或额度不足', 'code': 'rate_limit',
+                'model_error': False}
+    if status_s.isdigit() and int(status_s) >= 500:
+        msg = ('%s服务暂时不可用（HTTP %s），通常是厂商侧波动，不是你的配置或应用故障。请稍后重试。'
+               % (provider_label, status_s))
+        return {'message': msg, 'title': '厂商服务暂时异常', 'code': 'provider_error',
+                'model_error': False}
+    if status_s == '404':
+        msg = ('接口返回 404（HTTP 404）：请先检查 API 地址是否填写正确；'
+               '如果地址无误，也可能是模型未开通或不存在，请点「从厂商获取」重新选择模型。')
+        return {'message': msg, 'title': '接口地址或模型可能不对', 'code': 'endpoint_not_found',
+                'model_error': False}
+    return None
+
+
 def _sanitize_llm_error(msg) -> str:
-    """脱敏 + 压成一行：厂商回显里若带上了凭据，绝不能进界面。"""
+    """脱敏 + 压成一行：厂商回显里若带上了凭据，绝不能进界面。
+
+    已知的账号/模型类错误（如方舟 ModelNotOpen）在这里再兜底翻译一次：
+    即使调用方只把原始 HTTP 文本传给 _set_last_llm_error，界面也不会出现英文 JSON。
+    """
     text = str(msg or '').replace('\n', ' ').replace('\r', ' ').strip()
     try:
         secret = decrypt_api_key(LLM.get('api_key') or '')
@@ -3527,7 +3626,18 @@ def _sanitize_llm_error(msg) -> str:
         secret = ''
     if secret and secret in text:
         text = text.replace(secret, '***')
-    return text[:160]
+    low = text.lower()
+    if any(k in low for k in ('modelnotopen', 'invalidendpointormodel', 'not activated the model')):
+        try:
+            mm = re.match(r'^HTTP\s+(\d{3})\s*[:：]?\s*(.*)$', text, re.IGNORECASE | re.DOTALL)
+            st = mm.group(1) if mm else ''
+            body_t = mm.group(2) if mm else text
+            info = format_llm_http_error(st, body_t)
+            if info:
+                text = info['message']
+        except Exception:
+            pass
+    return text[:240]
 
 
 def _set_last_llm_error(msg) -> None:
@@ -3676,7 +3786,11 @@ def _post_chat_json(url, payload, headers, trace_id=None, tag=''):
                                   % prefix)
                     attempt_payload = adjusted
                     continue
-            _set_last_llm_error('HTTP %s: %s' % (he.code, body))
+            _friendly = format_llm_http_error(
+                he.code, body, model=attempt_payload.get('model'),
+                provider=LLM.get('provider', ''), api_url=url)
+            _set_last_llm_error(_friendly['message'] if _friendly
+                                else ('HTTP %s: %s' % (he.code, body)))
             if trace_id:
                 llm_trace(trace_id, '⑥', '%sHTTP 错误 status=%s 耗时=%dms body=%s'
                           % (prefix, he.code, (time.time() - _t0) * 1000, body))

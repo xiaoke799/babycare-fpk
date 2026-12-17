@@ -10029,15 +10029,33 @@ function testLLMConnection() {
                 testResultDetail.textContent = detail;
             }
         } else {
+            // 2026-12-18：方舟对未开通模型回 HTTP 404 ModelNotOpen。用户看到原始英文
+            // JSON 会以为应用坏了；后端已翻成人话，这里用「提醒」样式而非红色故障，
+            // 并把实测已开通的模型灌进下拉框，用户改选后可直接重测。
+            const modelErr = res.model_error === true;
+            const failAvail = Array.isArray(res.available_models) ? res.available_models : [];
+            if (modelErr && failAvail.length) {
+                llmDiscoveredModels = failAvail.slice();
+                rebuildModelOptions(provider, failAvail[0]);
+                const mh = document.getElementById('llmModelHint');
+                if (mh) mh.textContent = `已实测本账号已开通 ${failAvail.length} 个模型，已自动改选 ${failAvail[0]}`;
+            }
             if (tip) {
                 tip.textContent = res.message || '连接失败';
-                tip.style.color = 'var(--error-color, #dc3545)';
+                tip.style.color = modelErr ? 'var(--warning-color, #f0ad4e)'
+                                           : 'var(--error-color, #dc3545)';
             }
             if (testResult) {
-                testResult.className = 'llm-test-result error';
-                testResultIcon.textContent = '✕';
-                testResultText.textContent = '连接失败';
-                testResultDetail.textContent = res.message || '未知错误';
+                testResult.className = 'llm-test-result ' + (modelErr ? 'warning' : 'error');
+                testResultIcon.textContent = modelErr ? '⚠' : '✕';
+                testResultText.textContent = res.error_title || (modelErr ? '该模型未在账号开通' : '连接失败');
+                let detail = res.message || '未知错误';
+                if (modelErr && failAvail.length) {
+                    detail += ` | 本账号已开通可用: ${failAvail.slice(0, 5).join(', ')}`;
+                    if (failAvail.length > 5) detail += ` 等${failAvail.length}个`;
+                    detail += '（下拉框已更新，可直接改选后重测）';
+                }
+                testResultDetail.textContent = detail;
             }
         }
     }).catch(err => {

@@ -84,6 +84,15 @@ fi
 # 设置权限
 set_permissions
 
+# ==================== 覆盖安装 / 保留数据时的提示 ====================
+# 安装/覆盖安装不碰已有业务数据：宝宝记录在 babycare.db，AI/API 配置存在
+# app_settings.llm_config，API Key 密文在库里、解密密钥在 secrets/api-key.key。
+# 卸载时选「保留数据」或直接覆盖安装，这些文件都在原数据目录里，继续可用。
+VAR_DIR="${TRIM_PKGVAR:-/var/apps/babycare-fpk/var}"
+if [ -f "$VAR_DIR/babycare.db" ] || [ -f "$VAR_DIR/secrets/api-key.key" ]; then
+    echo "Existing data detected in $VAR_DIR: keeping baby records and AI/API configuration (no reconfiguration needed)."
+fi
+
 # ==================== 记录安装向导中的监护人同意 ====================
 # 向导勾选结果以环境变量 wizard_agreement 传给**安装阶段**脚本，
 # 而 cmd/main 启动后端时并不继承这些变量 —— 所以这里落成一个文件，

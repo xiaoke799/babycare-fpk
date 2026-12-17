@@ -2,19 +2,26 @@
 
 echo "Preparing to uninstall 育儿宝 ..."
 
+# 与 cmd/main、cmd/uninstall_callback 使用同一个数据目录；
+# 这里只写停止标记、停进程，绝不删除数据库/密钥（保留还是删除由 wizard 选择后在 callback 处理）。
+DATA_DIR="${TRIM_PKGVAR:-/var/apps/babycare-fpk/var}"
+if [ -z "$TRIM_PKGVAR" ] && [ -L /var/apps/babycare-fpk/var ]; then
+    DATA_DIR="$(readlink -f /var/apps/babycare-fpk/var 2>/dev/null || echo "$DATA_DIR")"
+fi
+
 # 设置停止标志，防止 watchdog 自动重启服务
-mkdir -p "${TRIM_PKGVAR}" 2>/dev/null
-touch "${TRIM_PKGVAR}/.stop_requested" 2>/dev/null
+mkdir -p "${DATA_DIR}" 2>/dev/null
+touch "${DATA_DIR}/.stop_requested" 2>/dev/null
 
 # Stop the app
-if [ -f "${TRIM_PKGVAR}/babycare-fpk.pid" ]; then
-    PID=$(cat "${TRIM_PKGVAR}/babycare-fpk.pid")
+if [ -f "${DATA_DIR}/babycare-fpk.pid" ]; then
+    PID=$(cat "${DATA_DIR}/babycare-fpk.pid")
     if kill -0 "$PID" 2>/dev/null; then
         kill "$PID" 2>/dev/null
         sleep 1
         kill -9 "$PID" 2>/dev/null
     fi
-    rm -f "${TRIM_PKGVAR}/babycare-fpk.pid"
+    rm -f "${DATA_DIR}/babycare-fpk.pid"
 fi
 
-echo "Application stopped."
+echo "Application stopped (data untouched; keep/delete decided by uninstall wizard)."

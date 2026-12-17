@@ -1,47 +1,58 @@
 #!/bin/bash
 
-# 获取用户选择的数据处理方式
-# fnOS向导会以环境变量形式传入表单数据
+# 卸载后数据处理回调（fnOS 在卸载清理后调用）
+# 约定：
+#   - 默认 / 选「保留数据」(data_action=keep)：
+#       宝宝记录、照片、备份，以及 AI 大模型的 API 配置与加密密钥全部原样保留，
+#       重新安装后直接继续用，不需要重新填 API Key。
+#   - 选「删除数据」(data_action=delete)：
+#       清空整个应用数据目录（含 babycare.db、secrets/api-key.key、secret_key、
+#       照片、备份、日志、向导同意标记等），重装后是全新状态，需要重新配置 API。
+# 注意：AI 配置存在 ${DATA_DIR}/babycare.db 的 app_settings 表；API Key 密文在库里，
+#       解密密钥在同目录 secrets/api-key.key。两者必须一起保留或一起清除，
+#       只留一个会导致「显示已配置但解密失败」。
+
 DATA_ACTION="${data_action:-keep}"
-
-echo "育儿宝 has been uninstalled."
-
-# 与 server.py / constants.py / cmd/main 保持一致：
-#   主库  ${TRIM_PKGVAR}/babycare.db
-#   会话密钥 ${TRIM_PKGVAR}/secret_key
-#   LLM 加密密钥/密文 ${TRIM_PKGVAR}/secrets/
-#   照片 ${TRIM_PKGVAR}/photos
-#   备份 ${TRIM_PKGVAR}/backups
-if [ "$DATA_ACTION" = "delete" ]; then
-    echo "正在删除所有数据..."
-    # 主库及 WAL/SHM 附属文件
-    rm -f "${TRIM_PKGVAR}/babycare.db" \
-          "${TRIM_PKGVAR}/babycare.db-wal" \
-          "${TRIM_PKGVAR}/babycare.db-shm" 2>/dev/null
-    # 历史错误命名的库（旧版本可能写过）
-    rm -f "${TRIM_PKGVAR}/babycare-fpk.db" 2>/dev/null
-    # 推送历史
-    rm -f "${TRIM_PKGVAR}/push_history.db" 2>/dev/null
-    # 上传的照片
-    rm -rf "${TRIM_PKGVAR}/photos" 2>/dev/null
-    # 备份
-    rm -rf "${TRIM_PKGVAR}/backups" 2>/dev/null
-    # 配置文件
-    rm -f "${TRIM_PKGVAR}/config.json" 2>/dev/null
-    # 会话密钥（实际文件名是 secret_key，不是 secret.key）
-    rm -f "${TRIM_PKGVAR}/secret_key" \
-          "${TRIM_PKGVAR}/.secret_key.lock" 2>/dev/null
-    rm -f "${TRIM_PKGVAR}/secret.key" 2>/dev/null
-    # LLM API Key 加密材料
-    rm -rf "${TRIM_PKGVAR}/secrets" 2>/dev/null
-    # 日志
-    rm -rf "${TRIM_PKGVAR}/logs" 2>/dev/null
-    echo "所有数据已永久删除。"
-else
-    echo "数据已保留在: ${TRIM_PKGVAR}"
-    echo "重新安装后数据可继续使用。"
+DATA_DIR="${TRIM_PKGVAR:-/var/apps/babycare-fpk/var}"
+# 兼容 TRIM_PKGVAR 未传入的情况：/var/apps/<app>/var 是指向 @appdata 的软链
+if [ -z "$TRIM_PKGVAR" ] && [ -L /var/apps/babycare-fpk/var ]; then
+    DATA_DIR="$(readlink -f /var/apps/babycare-fpk/var 2>/dev/null || echo "$DATA_DIR")"
 fi
+APP_USER="${TRIM_USERNAME:-babycare-fpk}"
+APP_GROUP="${TRIM_GROUPNAME:-babycare-fpk}"
 
-# 清理运行时文件
-rm -f "${TRIM_PKGVAR}/babycare-fpk.pid" 2>/dev/null
-rm -f "${TRIM_PKGVAR}/.stop_requested" 2>/dev/null
+echo "育儿宝 has been uninstalled. data_action=${DATA_ACTION}, data_dir=${DATA_DIR}"
+
+case "$(printf '%s' "$DATA_ACTION" | tr 'A-Z' 'a-z')" in
+    delete|remove|clear|purge)
+        echo "正在删除所有数据（含 AI/API 配置与加密密钥）..."
+        # 安全护栏：绝不操作空路径、根目录或明显过短的路径
+        if [ -n "$DATA_DIR" ] && [ "$DATA_DIR" != "/" ] && [ "${#DATA_DIR}" -gt 12 ] && [ -d "$DATA_DIR" ]; then
+            # 清空目录内所有内容（包括隐藏文件、未知的新版数据文件），保留目录本身给平台管理
+            for _item in "$DATA_DIR"/* "$DATA_DIR"/.[!.]* "$DATA_DIR"/..?*; do
+                [ -e "$_item" ] || [ -L "$_item" ] || continue
+                rm -rf -- "$_item" 2>/dev/null
+            done
+            echo "所有数据已永久删除（宝宝记录 + AI/API 配置与密钥）；重新安装后需要重新配置。"
+        else
+            echo "错误：数据目录无效，已中止删除以避免误删。DATA_DIR=${DATA_DIR}" >&2
+            exit 1
+        fi
+        ;;
+    *)
+        # keep（默认）：不改动任何数据文件，只清理运行时 pid/停止标记
+        if [ -d "$DATA_DIR" ]; then
+            # 确保文件属主正确，避免重装后新进程读不了旧库/旧密钥
+            chown -R "${APP_USER}:${APP_GROUP}" "$DATA_DIR" 2>/dev/null || true
+            echo "数据已保留在: ${DATA_DIR}"
+            echo "已保留宝宝记录、照片、备份和 AI/API 配置（含加密密钥）；重新安装后无需重新配置 API。"
+        else
+            echo "数据目录不存在，无需保留: ${DATA_DIR}"
+        fi
+        ;;
+esac
+
+# 清理运行时文件（不影响业务数据与 API 配置）
+rm -f "${DATA_DIR}/babycare-fpk.pid" 2>/dev/null
+rm -f "${DATA_DIR}/.stop_requested" 2>/dev/null
+exit 0
