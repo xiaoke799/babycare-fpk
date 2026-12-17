@@ -8793,7 +8793,7 @@ const LLM_MODELS_FEATURED = {
     qwen: ['qwen-turbo', 'qwen-plus'],
     glm: ['glm-4-flash'],
     openai: [],                                // 回落 gpt-5.4-mini
-    doubao: [],                                // 回落 doubao-1.5-pro-32k
+    doubao: [],                                // 回落 doubao-seed-2-2-turbo-261215（2026-12-17 方舟清单换血）
     ollama: ['qwen2.5:7b', 'qwen3:8b'],
     lmstudio: ['qwen2.5-7b-instruct']
 };

@@ -2737,10 +2737,28 @@ PROVIDER_TEMPLATES = {
         'group': 'china',
         'base_url': 'https://ark.cn-beijing.volces.com/api/v3',
         'api_url': 'https://ark.cn-beijing.volces.com/api/v3/chat/completions',
-        'models': ['doubao-1.5-pro-256k', 'doubao-1.5-pro-32k', 'doubao-1.5-lite-32k', 'doubao-1.5-lite-128k', 'doubao-seed-1-8-251228', 'doubao-1.5-character-32k'],
-        'default_model': 'doubao-1.5-pro-32k',
-        'vision_models': ['doubao-1.5-vision-32k', 'doubao-seed-1-6-vision-250815'],
-        'default_vision_model': 'doubao-1.5-vision-32k',
+        # ⚠ 2026-12-17 更新：旧清单（doubao-1.5-pro-256k / doubao-1.5-pro-32k / doubao-1.5-lite-32k /
+        #    doubao-1.5-lite-128k / doubao-seed-1-8-251228 / doubao-1.5-character-32k）在火山方舟
+        #    当前 /models 清单里一个都找不到了（用户「测试连接」直接报「内置模型清单可能已过期」）。
+        #    新名取自火山方舟官方「模型列表」文档
+        #    （docs.volcengine.com/docs/ark/model-list，2026-12-16 更新）的文本生成推荐模型；
+        #    其中 doubao-seed-2-2-turbo-261215 / coze-2-2-turbo-261215 / deepseek-v4-1-flash-* /
+        #    glm-5-4-261123 / kimi-k3-1-pro-261024 也在该账号 /models 返回的 50 个里。
+        #    厂商上新/退役后，设置页点「从厂商获取」可拉当前清单；但默认值必须跟着改，否则
+        #    新用户一装上就是已下线的模型名（2026-10-05 deepseek 事故同型）。
+        # ⚠ doubao-seed-evolving 是「快速迭代模型」别名（周级更新），放列表里可选，但
+        #    不设为默认 —— 默认要钉在带版本号的具体模型上，行为才可预期。
+        'models': ['doubao-seed-2-2-turbo-261215', 'doubao-seed-2-1-pro-260915',
+                   'doubao-seed-2-1-lite-260915', 'doubao-seed-2-1-turbo-260628',
+                   'doubao-seed-evolving', 'doubao-seed-character-260628',
+                   'coze-2-2-turbo-261215', 'deepseek-v4-1-flash-261214',
+                   'glm-5-4-261123', 'kimi-k3-1-pro-261024'],
+        'default_model': 'doubao-seed-2-2-turbo-261215',
+        # 方舟现在的「多模态理解」是文本模型的标配能力（官方没有单独的 vision 型号了），
+        # 旧 doubao-1.5-vision-32k / doubao-seed-1-6-vision-250815 已不在清单里。
+        'vision_models': ['doubao-seed-2-2-turbo-261215', 'doubao-seed-2-1-pro-260915',
+                          'doubao-seed-2-1-lite-260915', 'doubao-seed-evolving'],
+        'default_vision_model': 'doubao-seed-2-2-turbo-261215',
         'max_output_tokens': 32768,
         'model_hint': '火山方舟如要求使用推理接入点，请填写控制台中的 ep-... 接入点 ID',
         'auth_header': 'Authorization',
@@ -2888,6 +2906,10 @@ _NON_CHAT_MODEL_HINTS = (
     'whisper', 'transcribe', 'tts', '-audio', 'audio-', 'speech', 'voice',
     'dall-e', 'image', 'stable-diffusion', 'flux', 'midjourney', 'video',
     'moderation', 'rerank', 'guard', 'ocr',
+    # 2026-12-17 补火山方舟系专用模型：方舟 /models 会把生图/生视频/3D/翻译一起列出来
+    # （用户账号 50 个里混着 doubao-seedream-5-5-* / doubao-seedance-2-5-* 等），
+    # 不剔掉的话「从厂商获取」出的下拉框一半是根本不能聊天的模型。
+    'seedream', 'seedance', 'seed3d', 'seed-world', 'translation',
 )
 
 

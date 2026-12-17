@@ -108,6 +108,20 @@ chk("B4 清单上限 80（不能让几百个名字进配置文件）",
     len(filter_chat_models(["m%d" % i for i in range(300)])) == 80)
 chk("B5 空/脏输入不炸", filter_chat_models([None, "", "  ", 3]) == ["3"],
     filter_chat_models([None, "", "  ", 3]))
+# 2026-12-17：方舟 /models 实际返回（用户手机截图里 50 个的头部）混着生图/生视频/3D/翻译，
+# 「从厂商获取」的下拉框必须只留能聊天的（否则家长要在一屏 seedream/seedance 里找模型）。
+ark_raw = ["deepseek-v4-1-flash-economy-261214", "deepseek-v4-1-flash-261214",
+           "coze-2-2-turbo-261215", "doubao-seed-2-2-turbo-261215", "glm-5-4-261123",
+           "doubao-seed-audio-1-5-261128", "doubao-seedance-2-5-flash-261115",
+           "kimi-k3-1-pro-261024", "doubao-seedream-5-5-261028",
+           "deepseek-v4-1-flash-economy-261017", "doubao-seed3d-2-0-260328",
+           "doubao-seed-world-1-0-preview-261215", "doubao-embedding-vision-251215",
+           "doubao-seed-translation-250915"]
+ark_chat = filter_chat_models(ark_raw)
+chk("B8 方舟清单只留聊天模型（生图/生视频/3D/世界/向量/翻译被剔）",
+    ark_chat == ["deepseek-v4-1-flash-economy-261214", "deepseek-v4-1-flash-261214",
+                 "coze-2-2-turbo-261215", "doubao-seed-2-2-turbo-261215", "glm-5-4-261123",
+                 "kimi-k3-1-pro-261024", "deepseek-v4-1-flash-economy-261017"], ark_chat)
 norm, changed, _why = _normalize_discovered_models({"openai": raw, "不存在的厂商": ["x"]})
 chk("B6 归一：未知厂商被丢掉、当前厂商被过滤保存",
     list(norm.keys()) == ["openai"] and "text-embedding-3-large" not in norm["openai"], norm)
