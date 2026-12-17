@@ -29,7 +29,7 @@
      前端跳转行后，对应静态判据必须转红（判据非恒真、非注释命中）。
 
 跑法（必须 venv）：
-  C:\\Users\\X\\.workbuddy\\binaries\\python\\envs\\babycare\\Scripts\\python.exe \\
+  python \\
       app/backend/verify_care_ai_search.py
 """
 from __future__ import annotations

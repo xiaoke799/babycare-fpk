@@ -126,7 +126,7 @@ def find_node():
     node = shutil.which("node")
     if node:
         return node
-    for cand in (r"C:\Users\X\.workbuddy\binaries\node\versions\22.22.2-3\node.exe",
+    for cand in (r"C:\Program Files\nodejs\node.exe",
                  r"C:\Program Files\nodejs\node.exe",
                  "/usr/local/bin/node", "/usr/bin/node"):
         if os.path.exists(cand):

@@ -15,7 +15,7 @@
   ④ 负向对照：若把 warnings 逻辑删掉，③ 必须转红（证明判据不是空气）
 
 跑法（必须 venv）：
-  C:\\Users\\X\\.workbuddy\\binaries\\python\\envs\\babycare\\Scripts\\python.exe \\
+  python \\
       app/backend/verify_export_warnings.py
 """
 from __future__ import annotations

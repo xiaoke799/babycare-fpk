@@ -26,7 +26,7 @@
      - 把 AI 的 supplement_by_substance 统计抹掉 → 静态判据转红。
 
 跑法（必须 venv）：
-  C:\\Users\\X\\.workbuddy\\binaries\\python\\envs\\babycare\\Scripts\\python.exe \\
+  python \\
       app/backend/verify_paper_record_fields.py
 """
 from __future__ import annotations

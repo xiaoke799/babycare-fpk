@@ -457,7 +457,7 @@ def check_probe_syntax():
         return
     node = shutil.which("node")
     if not node:
-        for cand in (r"C:\Users\X\.workbuddy\binaries\node\versions\22.22.2-5\node.exe",
+        for cand in (r"C:\Program Files\nodejs\node.exe",
                      r"C:\Program Files\nodejs\node.exe"):
             if os.path.exists(cand):
                 node = cand

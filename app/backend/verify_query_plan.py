@@ -27,7 +27,7 @@
      - 从 _HOT_INDEXES 里删一行 → ① 的覆盖判据转红。
 
 跑法（必须 venv）：
-  C:\\Users\\X\\.workbuddy\\binaries\\python\\envs\\babycare\\Scripts\\python.exe \\
+  python \\
       app/backend/verify_query_plan.py
 """
 from __future__ import annotations

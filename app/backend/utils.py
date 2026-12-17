@@ -18,7 +18,7 @@ from flask import g, request, jsonify
 from constants import DB_PATH
 
 # ==================== LLM 出网：本机地址必须直连 ====================
-# ⚠ 2026-10-05 实测（.workbuddy/tmp/px2.py 可复现）：
+# ⚠ 2026-10-05 实测（已实测复现）：
 #   `urllib.request.urlopen()` 的默认 opener 会走 `getproxies()`，也就是
 #   **HTTP_PROXY / http_proxy 环境变量**。Linux NAS（飞牛）上这道环境变量
 #   很常见，而 NO_PROXY 往往是空的 —— 于是「连 127.0.0.1 都被代理拦成 502」。

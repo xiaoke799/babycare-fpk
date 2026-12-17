@@ -22,7 +22,7 @@
   F. 前端：有「从厂商获取」按钮、拼接下拉时保留当前选中值、模型被回落时提示
 
 跑法：
-  C:\\Users\\X\\.workbuddy\\binaries\\python\\envs\\babycare\\Scripts\\python.exe verify_llm_model_discovery.py
+  python verify_llm_model_discovery.py
 """
 import io
 import json

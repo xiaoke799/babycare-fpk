@@ -22,7 +22,7 @@
   ④ 静态负向对照：喂改坏的源码，静态判据必须转红。
 
 跑法（必须 venv）：
-  C:\\Users\\X\\.workbuddy\\binaries\\python\\envs\\babycare\\Scripts\\python.exe \\
+  python \\
       app/backend/verify_ai_duration_units.py
 """
 from __future__ import annotations

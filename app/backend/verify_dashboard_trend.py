@@ -10,7 +10,7 @@
   ③ 负向对照：把 hasData 判定抹掉后静态判据转红（证明不是恒真）。
 
 跑法（必须 venv）：
-  C:\\Users\\X\\.workbuddy\\binaries\\python\\envs\\babycare\\Scripts\\python.exe \\
+  python \\
       app/backend/verify_dashboard_trend.py
 """
 from __future__ import annotations

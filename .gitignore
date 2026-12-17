@@ -41,24 +41,14 @@ test_data/
 _*.py
 _*.txt
 _*.json
-# 例外：真机构建/部署脚本链（README「打包发布」引用的交付构建路径，必须入库才可复现）
-!.workbuddy/scripts/_device_*.py
-
-# 但 Python 包的 __init__.py 必须留：少了它 Home Assistant 集成根本加载不了，
-# 而且打包时若沿用 .gitignore，缺文件的包会一起发出去（2026-09-29 实测）
+# 例外：Python 包的 __init__.py 必须留（少了它 Home Assistant 集成根本加载不了，
+# 而且打包时若沿用 .gitignore，缺文件的包会一起发出去，2026-09-29 实测）
 !__init__.py
 
 # 密钥和本地配置
 secret_key
 .env
 .env.local
-
-# 会话临时产物：离线预览服务、DOM 探针、截图输出（用完即弃，不进仓库）
-.workbuddy/tmp/
-
-# 打包卫生暂存：app_hygiene.py --stage-out 移出的 __pycache__/data/verify 脚本
-# （含真实数据库与密钥，绝不入库）
-.workbuddy/pack_stash/
 
 # 浏览器自动化 CLI 的运行时缓存（每次跑都会重建，不进仓库）
 .playwright-cli/

@@ -9,7 +9,7 @@
 - 这个脚本验「有数据时算得对不对」，每条对应审查报告里的一个缺陷编号。
 
 跑法：
-  C:\\Users\\X\\.workbuddy\\binaries\\python\\envs\\babycare\\Scripts\\python.exe verify_algorithms.py
+  python verify_algorithms.py
 """
 
 import os

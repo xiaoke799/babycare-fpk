@@ -18,7 +18,7 @@
  11) server.py 的 _repair_sleep_durations 能把负数时长修成正数
 
 跑法：
-  C:\\Users\\X\\.workbuddy\\binaries\\python\\envs\\babycare\\Scripts\\python.exe verify_sleep_fixes.py
+  python verify_sleep_fixes.py
 """
 
 import os

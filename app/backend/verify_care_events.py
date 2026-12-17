@@ -18,7 +18,7 @@
   ⑤ 静态负向对照：把导出清单里的 care_events 抹掉后，静态判据必须转红（判据非恒真）。
 
 跑法（必须 venv）：
-  C:\\Users\\X\\.workbuddy\\binaries\\python\\envs\\babycare\\Scripts\\python.exe \\
+  python \\
       app/backend/verify_care_events.py
 """
 from __future__ import annotations

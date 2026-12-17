@@ -23,7 +23,7 @@
   ④ 静态负向对照：把源码里的类型过滤抹掉后重新审计，必须报出问题（证明判据非恒真）。
 
 跑法（必须 venv）：
-  C:\\Users\\X\\.workbuddy\\binaries\\python\\envs\\babycare\\Scripts\\python.exe \\
+  python \\
       app/backend/verify_milk_amount_units.py
 """
 from __future__ import annotations

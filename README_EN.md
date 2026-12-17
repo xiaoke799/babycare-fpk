@@ -181,30 +181,19 @@ Local development mode disables passwordless login by default: set the environme
 variable `BABYCARE_DEV_AUTH=1`, then log in via `POST /api/auth/login`. On fnOS
 production the gateway handles authentication, so this switch is not needed.
 
-Device verification and device-side build scripts (`.workbuddy/scripts/verify_device.py`,
-`_device_build.py`, etc.) additionally require `paramiko` (`pip install paramiko`)
-and NAS connection details via `--host` or `~/.config/babycare/nas.cred`.
-
 ## Packaging
 
-Release artefacts **must be built on Linux** (exec bits cannot be restored in a
-signed fnpack package):
+Release artefacts **must be built and signed on Linux with `fnpack`** (a package
+built on Windows has wrong `cmd/*` exec bits and fails to install on fnOS with
+error 10237; it is only good for structural self-check, **never** as a release):
 
 ```bash
-# 1. content self-check (run before packing; a packed dir will fail, expected)
+# content self-check (run before packing; a packed dir will fail, expected)
 python app/backend/verify_fpk_contents.py
-
-# 2. build + sign on Linux / the NAS (produces the installable babycare-fpk.fpk)
-python .workbuddy/scripts/_device_build.py
-
-# 3. post-pack inspection (structure, manifest, exec bits, deps)
-python app/backend/verify_fpk_package.py
 ```
 
-On Windows, `.workbuddy/tools/build_fpk.ps1` produces
-`babycare-fpk-windows.fpk` for structural self-check only — it **cannot** be
-installed on fnOS. Device verification:
-`python .workbuddy/scripts/verify_device.py` (requires NAS SSH credentials).
+Name the built artefact `babycare-fpk.fpk` and keep an identical copy carrying the
+version in its file name: `babycare-fpk-<version>.fpk` (e.g. `babycare-fpk-0.0.6.fpk`).
 
 ## License
 

@@ -171,28 +171,17 @@ python3 server.py    # 默认 http://localhost:8090，可用环境变量 BABYCAR
 本地开发模式默认关闭无口令登录，需设置环境变量 `BABYCARE_DEV_AUTH=1`
 后调用 `POST /api/auth/login` 登录；fnOS 生产环境由网关认证，无需此开关。
 
-真机校验与设备侧构建脚本（`.workbuddy/scripts/verify_device.py`、
-`_device_build.py` 等）额外依赖 `paramiko`（`pip install paramiko`），
-并通过 `--host` 或本机 `~/.config/babycare/nas.cred` 提供 NAS 连接信息。
-
 ## 打包发布
 
-交付件必须在 **Linux 侧**构建（fnpack 签名包里的执行位补不回来），流程：
+交付件必须在 **Linux 侧**用 `fnpack` 构建并签名（Windows 打的包 `cmd/*` 权限位不对，装真机会报 10237，只能做结构自检，**不能当交付件**）：
 
 ```bash
-# 1. 装包内容自检（打包前必跑；打过包的目录会红，属预期）
+# 装包内容自检（打包前必跑；打过包的目录会红，属预期）
 python app/backend/verify_fpk_contents.py
-
-# 2. Linux / NAS 侧构建 + 签名（产出可装真机的 babycare-fpk.fpk）
-python .workbuddy/scripts/_device_build.py
-
-# 3. 打包后验货（解包结构、manifest、执行位、依赖声明）
-python app/backend/verify_fpk_package.py
 ```
 
-Windows 上只有 `.workbuddy/tools/build_fpk.ps1` 打出的
-`babycare-fpk-windows.fpk`，用于结构自检，**不能当交付件**安装到 fnOS。
-真机校验：`python .workbuddy/scripts/verify_device.py`（需 NAS SSH 凭据）。
+构建出的包命名为 `babycare-fpk.fpk`，同时保留一份带版本号的同字节副本
+`babycare-fpk-<version>.fpk`（如 `babycare-fpk-0.0.6.fpk`）。
 
 ## 开源协议
 

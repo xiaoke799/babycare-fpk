@@ -14,7 +14,7 @@
   7) 统计接口返回汇总与平均间隔
 
 跑法：
-  python C:\\Users\\X\\.workbuddy\\binaries\\python\\envs\\babycare\\Scripts\\python.exe verify_feeding_fixes.py
+  python python verify_feeding_fixes.py
 """
 
 import os

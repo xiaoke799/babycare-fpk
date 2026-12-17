@@ -11,7 +11,7 @@
   ⑤ 负向对照：把白名单判断抹掉后，注入测试必须转红（证明判据非恒真）。
 
 跑法（必须 venv）：
-  C:\\Users\\X\\.workbuddy\\binaries\\python\\envs\\babycare\\Scripts\\python.exe \\
+  python \\
       app/backend/verify_table_export.py
 """
 from __future__ import annotations

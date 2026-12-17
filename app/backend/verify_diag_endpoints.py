@@ -16,7 +16,7 @@
      都打一遍，把事实钉死。
 
 跑法：
-  C:\\Users\\X\\.workbuddy\\binaries\\python\\envs\\babycare\\Scripts\\python.exe verify_diag_endpoints.py
+  python verify_diag_endpoints.py
 """
 
 import datetime

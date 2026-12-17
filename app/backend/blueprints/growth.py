@@ -221,7 +221,7 @@ def get_growth_velocity(baby_id):
     # ⚠ 字段名必须是字面量：前端读的是 weight_/height_/head_ 三套前缀，
     #   先前用 f"{metric_key}_velocity" 拼串，既让 head 落成 head_circumference_*
     #   （前端 v.head_velocity 恒 undefined，卡片永不显示），也让字段名静态判据
-    #   （.workbuddy/scripts/verify_field_names.py）扫不到、只能报假阳性。
+    #   （verify_field_names 门禁）扫不到、只能报假阳性。
     def _velocity_core(col, scale, assess_fn):
         pts = [(r["record_date"], r[col]) for r in records if r[col]]
         vel = growth_utils.velocity_from_points(pts)

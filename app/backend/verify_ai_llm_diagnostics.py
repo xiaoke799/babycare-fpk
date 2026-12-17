@@ -14,7 +14,7 @@ C 测试地址：改过 Base URL（走代理）后，点「测试连接」测的
   不能测厂商直连、实际对话走代理 —— 那样「测通了」不代表能用。
 
 跑法（必须在 app\\backend 下）：
-  C:\\Users\\X\\.workbuddy\\binaries\\python\\envs\\babycare\\Scripts\\python.exe verify_ai_llm_diagnostics.py
+  python verify_ai_llm_diagnostics.py
 """
 import io
 import json

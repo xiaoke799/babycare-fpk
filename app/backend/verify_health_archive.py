@@ -12,7 +12,7 @@
 本脚本专门补这一块。
 
 跑法：
-  C:\\Users\\X\\.workbuddy\\binaries\\python\\envs\\babycare\\Scripts\\python.exe verify_health_archive.py
+  python verify_health_archive.py
 """
 
 import os

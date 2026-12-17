@@ -20,7 +20,7 @@
   H. 无记录时 stats 的 avg 不许编非 0「日均」
 
 跑法（venv）：
-  C:\\Users\\X\\.workbuddy\\binaries\\python\\envs\\babycare\\Scripts\\python.exe verify_sleep_split.py
+  python verify_sleep_split.py
 """
 from __future__ import annotations
 

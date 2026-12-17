@@ -16,7 +16,7 @@
    前端写了会被静默忽略（接口 200 但条数/顺序没变）。
 
 跑法：
-  C:\\Users\\X\\.workbuddy\\binaries\\python\\envs\\babycare\\Scripts\\python.exe \\
+  python \\
       app/backend/verify_activities.py
 """
 import json

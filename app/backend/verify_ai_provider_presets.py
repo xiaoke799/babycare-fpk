@@ -13,7 +13,7 @@ F 入口守卫：自定义厂商没填地址时给出「填地址」而不是「
 
 每条关键断言都带负向对照（旧写法在同一输入上会错），避免「改了个看着对的」。
 跑法（必须在 app\\backend 下）：
-  C:\\Users\\X\\.workbuddy\\binaries\\python\\envs\\babycare\\Scripts\\python.exe verify_ai_provider_presets.py
+  python verify_ai_provider_presets.py
 """
 import io
 import json

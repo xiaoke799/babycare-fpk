@@ -8782,7 +8782,7 @@ const LLM_KEY_LINKS = {
 //    deepseek 推荐 deepseek-chat、openai 推荐 gpt-4o-mini、doubao 推荐 …-250615、
 //    lmstudio 推荐 llama-3.1-8b-instruct —— 这 4 个都已经不在下拉框里了）。
 //    留空数组是允许的：界面会回落到后端的 default_model（推荐即默认，不会自相矛盾）。
-//    门禁：.workbuddy/scripts/check_llm_model_lists.py 会逐项比对，防止再漂。
+//    门禁：check_llm_model_lists 会逐项比对，防止再漂。
 const LLM_MODELS_FEATURED = {
     deepseek: [],                              // 回落 deepseek-flash（规范名；旧 deepseek-v4-flash 已于 2026-09-10 退役）
     kimi: ['moonshot-v1-8k'],
@@ -18036,7 +18036,7 @@ function closeActivityModal() {
 // 09-16 被当「死接口」删掉后，本页从那时起整页失效且全是静默失败：
 // 列表永远空白、点牙位图没有反应、删除只是本地数组少一条。
 // 新增出牙相关调用前，先确认后端 url_map 里真的有这条路由。
-// 门禁：.workbuddy/scripts/check_frontend_api_exists.py
+// 门禁：check_frontend_api_exists.py
 
 function initTeethPage() {
     document.getElementById('addTeethBtn')?.addEventListener('click', showAddTeethModal);

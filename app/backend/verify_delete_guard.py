@@ -17,7 +17,7 @@
 批量清空类（AI 聊天历史 / 推送历史）不在此列 —— 它们删空也算成功是合理的。
 
 跑法：
-  C:\\Users\\X\\.workbuddy\\binaries\\python\\envs\\babycare\\Scripts\\python.exe verify_delete_guard.py
+  python verify_delete_guard.py
 """
 
 import os

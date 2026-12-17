@@ -13,7 +13,7 @@
   ③ 负向对照：判据对「去掉 failed 处理」的变形源码能转红
 
 跑法（项目 venv）：
-  C:\\Users\\X\\.workbuddy\\binaries\\python\\envs\\babycare\\Scripts\\python.exe \\
+  python \\
       app/backend/verify_import_failure_visibility.py
 """
 from __future__ import annotations
