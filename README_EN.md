@@ -193,7 +193,7 @@ python app/backend/verify_fpk_contents.py
 ```
 
 Name the built artefact `babycare-fpk.fpk` and keep an identical copy carrying the
-version in its file name: `babycare-fpk-<version>.fpk` (e.g. `babycare-fpk-0.0.7.fpk`).
+version in its file name: `babycare-fpk-<version>.fpk` (e.g. `babycare-fpk-0.0.8.fpk`).
 
 ## License
 
@@ -319,3 +319,13 @@ single release version.
   models into the model dropdown automatically (no extra "Fetch from vendor"
   click); image / video / 3D / embedding models are filtered out, and remembered
   catalogues merge per provider instead of overwriting each other.
+- v0.0.8 (2026-12-17) - Timers keep running with the screen off.
+  **Screen-off timers no longer stall**: when the phone locks or the app goes to
+  the background the WebView pauses timers, so the breastfeeding side timers,
+  pumping timers (single / simultaneous / independent sides), tummy-time timer
+  and cooking-mode timer used to stop counting and came back short. All of them
+  now compute elapsed time from wall-clock anchors and refresh immediately when
+  the screen wakes or the page regains focus; the sleep timer and sound
+  sleep-timer countdown are calibrated the same way (paused time is not
+  counted). Switching steps in cooking mode no longer resets the timer display
+  or button state.

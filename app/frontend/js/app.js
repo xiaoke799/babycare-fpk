@@ -1665,6 +1665,35 @@ function toLocalStr(date) {
            `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
 }
 
+// ==================== 墙钟计时工具（2026-12-17）====================
+// 手机灭屏 / 切到后台时，WebView 会暂停或降频 setInterval：以前靠「每秒 seconds++」
+// 的计时器在灭屏期间一步不走，亮屏回来就像“停了”（少算整段灭屏时间）。
+// 现在所有秒表都记一个墙钟锚点（Date.now 毫秒），每次刷新直接用「当前时刻 - 锚点」算耗时，
+// 灭屏多久都能一次补回来；暂停后再继续时，用已累计秒数反推新锚点即可接着走。
+function wallClockAnchor(accumulatedSeconds) {
+    return Date.now() - Math.max(0, accumulatedSeconds || 0) * 1000;
+}
+
+function wallClockSeconds(anchor) {
+    return Math.max(0, Math.floor((Date.now() - anchor) / 1000));
+}
+
+// 亮屏 / 回到前台时立刻刷新所有运行中的秒表，不必等下一次 setInterval 回调。
+const wallTimerRefreshers = {};
+function registerWallTimer(name, fn) {
+    wallTimerRefreshers[name] = fn;
+}
+function refreshWallTimers() {
+    Object.keys(wallTimerRefreshers).forEach(name => {
+        try { wallTimerRefreshers[name](); } catch (e) {}
+    });
+}
+document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) refreshWallTimers();
+});
+window.addEventListener('pageshow', refreshWallTimers);
+window.addEventListener('focus', refreshWallTimers);
+
 function showModal(arg) {
     // 兼容两种调用：传入元素 id（原行为），或传入 HTML 字符串（动态注入通用弹窗）。
     // 此前多处编辑弹窗用 showModal(整段HTML) 打开，而本函数只认 id 导致弹窗永远打不开。
@@ -4776,6 +4805,19 @@ function bindSleepPageControls() {
 
 // ==================== 睡眠计时器 ====================
 let sleepTimerInterval = null;
+let sleepTimerStartMs = 0;
+
+/** 按开始时刻的墙钟时间刷新睡眠计时显示（灭屏回来也能一次补准） */
+function syncSleepTimerDisplay() {
+    if (!sleepTimerInterval || !sleepTimerStartMs) return;
+    const display = document.getElementById('sleepTimerDisplay');
+    if (!display) return;
+    const elapsed = wallClockSeconds(sleepTimerStartMs);
+    const h = Math.floor(elapsed / 3600);
+    const m = Math.floor((elapsed % 3600) / 60);
+    const s = elapsed % 60;
+    display.textContent = `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
 
 function toggleSleepTimer() {
     const card = document.getElementById('sleepTimerCard');
@@ -4804,22 +4846,21 @@ function startSleepTimer() {
     // 滚动到计时器
     card.scrollIntoView({ behavior: 'smooth', block: 'center' });
 
-    // 开始计时
-    const startTime = now.getTime();
-    sleepTimerInterval = setInterval(() => {
-        const elapsed = Math.floor((Date.now() - startTime) / 1000);
-        const h = Math.floor(elapsed / 3600);
-        const m = Math.floor((elapsed % 3600) / 60);
-        const s = elapsed % 60;
-        display.textContent = `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
-    }, 1000);
+    // 开始计时：以开始时刻为锚点算时间差，灭屏/后台期间也不丢秒
+    if (sleepTimerInterval) clearInterval(sleepTimerInterval);
+    sleepTimerStartMs = now.getTime();
+    registerWallTimer('sleep', syncSleepTimerDisplay);
+    sleepTimerInterval = setInterval(syncSleepTimerDisplay, 1000);
+    syncSleepTimerDisplay();
 }
 
 function stopSleepTimer() {
     if (sleepTimerInterval) {
+        syncSleepTimerDisplay();
         clearInterval(sleepTimerInterval);
         sleepTimerInterval = null;
     }
+    sleepTimerStartMs = 0;
 
     const startInput = document.getElementById('sleepTimerStartTime');
     const startTime = startInput?.value;
@@ -4860,6 +4901,7 @@ function cancelSleepTimer() {
         clearInterval(sleepTimerInterval);
         sleepTimerInterval = null;
     }
+    sleepTimerStartMs = 0;
     const card = document.getElementById('sleepTimerCard');
     if (card) card.style.display = 'none';
     const display = document.getElementById('sleepTimerDisplay');
@@ -9987,7 +10029,8 @@ let timerStartTime = null;
 function initTimerBar() {
     document.getElementById('timerBarStop').addEventListener('click', stopActiveTimer);
 
-    // 定期刷新活跃计时器
+    // 定期刷新活跃计时器（按开始时刻算时间差，亮屏时立刻补刷一次）
+    registerWallTimer('activeTimer', updateTimerDisplay);
     setInterval(updateTimerDisplay, 1000);
 
     // 页面加载时检查是否有活跃的计时器
@@ -10529,8 +10572,26 @@ let leftTimerRunning = false;
 let rightTimerRunning = false;
 let leftTimerInterval = null;
 let rightTimerInterval = null;
+let leftTimerAnchor = 0;
+let rightTimerAnchor = 0;
+
+function syncLeftTimer() {
+    if (!leftTimerRunning) return;
+    leftTimerSeconds = wallClockSeconds(leftTimerAnchor);
+    updateSideTimerDisplay('left', leftTimerSeconds);
+    updateSideTimerTotal();
+}
+
+function syncRightTimer() {
+    if (!rightTimerRunning) return;
+    rightTimerSeconds = wallClockSeconds(rightTimerAnchor);
+    updateSideTimerDisplay('right', rightTimerSeconds);
+    updateSideTimerTotal();
+}
 
 function initSideTimers() {
+    registerWallTimer('sideLeft', syncLeftTimer);
+    registerWallTimer('sideRight', syncRightTimer);
     // 左侧计时器
     document.getElementById('leftTimerStart')?.addEventListener('click', function() {
         if (rightTimerRunning) {
@@ -10551,7 +10612,9 @@ function initSideTimers() {
 }
 
 function startLeftTimer() {
+    if (leftTimerRunning) return;
     leftTimerRunning = true;
+    leftTimerAnchor = wallClockAnchor(leftTimerSeconds);
     const leftStart = document.getElementById('leftTimerStart');
     const leftStop = document.getElementById('leftTimerStop');
     const leftBox = document.getElementById('leftTimerBox');
@@ -10559,16 +10622,16 @@ function startLeftTimer() {
     if (leftStop) leftStop.style.display = 'inline-block';
     if (leftBox) leftBox.classList.add('timing');
 
-    leftTimerInterval = setInterval(() => {
-        leftTimerSeconds++;
-        updateSideTimerDisplay('left', leftTimerSeconds);
-        updateSideTimerTotal();
-    }, 1000);
+    if (leftTimerInterval) clearInterval(leftTimerInterval);
+    leftTimerInterval = setInterval(syncLeftTimer, 1000);
+    syncLeftTimer();
 }
 
 function stopLeftTimer() {
+    // 停之前先按当前时刻补算一次：可能刚从灭屏回来，还没等到下一次 tick
+    syncLeftTimer();
     leftTimerRunning = false;
-    clearInterval(leftTimerInterval);
+    if (leftTimerInterval) { clearInterval(leftTimerInterval); leftTimerInterval = null; }
     const leftStart = document.getElementById('leftTimerStart');
     const leftStop = document.getElementById('leftTimerStop');
     const leftBox = document.getElementById('leftTimerBox');
@@ -10578,7 +10641,9 @@ function stopLeftTimer() {
 }
 
 function startRightTimer() {
+    if (rightTimerRunning) return;
     rightTimerRunning = true;
+    rightTimerAnchor = wallClockAnchor(rightTimerSeconds);
     const rightStart = document.getElementById('rightTimerStart');
     const rightStop = document.getElementById('rightTimerStop');
     const rightBox = document.getElementById('rightTimerBox');
@@ -10586,16 +10651,15 @@ function startRightTimer() {
     if (rightStop) rightStop.style.display = 'inline-block';
     if (rightBox) rightBox.classList.add('timing');
 
-    rightTimerInterval = setInterval(() => {
-        rightTimerSeconds++;
-        updateSideTimerDisplay('right', rightTimerSeconds);
-        updateSideTimerTotal();
-    }, 1000);
+    if (rightTimerInterval) clearInterval(rightTimerInterval);
+    rightTimerInterval = setInterval(syncRightTimer, 1000);
+    syncRightTimer();
 }
 
 function stopRightTimer() {
+    syncRightTimer();
     rightTimerRunning = false;
-    clearInterval(rightTimerInterval);
+    if (rightTimerInterval) { clearInterval(rightTimerInterval); rightTimerInterval = null; }
     const rightStart = document.getElementById('rightTimerStart');
     const rightStop = document.getElementById('rightTimerStop');
     const rightBox = document.getElementById('rightTimerBox');
@@ -10643,6 +10707,10 @@ let simRightStopped = false;
 let simInterval = null;
 
 function initPumpSideTimers() {
+    registerWallTimer('pumpLeft', syncPumpLeftTimer);
+    registerWallTimer('pumpRight', syncPumpRightTimer);
+    registerWallTimer('pumpSingle', syncSingleTimer);
+    registerWallTimer('pumpSim', syncSimTimer);
     // 模式切换
     const modeSelect = document.getElementById('pumpMode');
     if (modeSelect && !modeSelect._bound) { modeSelect._bound = true; modeSelect.addEventListener('change', onPumpModeChange); }
@@ -10719,6 +10787,11 @@ function onPumpModeChange() {
 }
 
 function stopAllPumpTimers() {
+    // 停之前先把各运行中的秒表按当前时刻补算一次，避免切换模式/重置时少算
+    syncSingleTimer();
+    syncSimTimer();
+    syncPumpLeftTimer();
+    syncPumpRightTimer();
     // 停止单侧
     if (pumpInterval) { clearInterval(pumpInterval); pumpInterval = null; }
     pumpRunning = false;
@@ -10736,9 +10809,19 @@ function stopAllPumpTimers() {
 let pumpSeconds = 0;
 let pumpRunning = false;
 let pumpInterval = null;
+let pumpAnchor = 0;
+
+function syncSingleTimer() {
+    if (!pumpRunning) return;
+    pumpSeconds = wallClockSeconds(pumpAnchor);
+    const el = document.getElementById('singleTimerDisplay');
+    if (el) el.textContent = formatTime(pumpSeconds);
+}
 
 function startSingleTimer() {
+    if (pumpRunning) return;
     pumpRunning = true;
+    pumpAnchor = wallClockAnchor(pumpSeconds);
     const startBtn = document.getElementById('singleTimerStart');
     const stopBtn = document.getElementById('singleTimerStop');
     const container = document.getElementById('singleTimerContainer');
@@ -10746,14 +10829,12 @@ function startSingleTimer() {
     if (stopBtn) stopBtn.style.display = 'inline-block';
     if (container) container.classList.add('timing');
     if (pumpInterval) clearInterval(pumpInterval);
-    pumpInterval = setInterval(() => {
-        pumpSeconds++;
-        const el = document.getElementById('singleTimerDisplay');
-        if (el) el.textContent = formatTime(pumpSeconds);
-    }, 1000);
+    pumpInterval = setInterval(syncSingleTimer, 1000);
+    syncSingleTimer();
 }
 
 function stopSingleTimer() {
+    syncSingleTimer();
     pumpRunning = false;
     if (pumpInterval) { clearInterval(pumpInterval); pumpInterval = null; }
     const startBtn = document.getElementById('singleTimerStart');
@@ -10772,10 +10853,21 @@ function resetSingleTimer() {
 }
 
 // ==================== 双侧同时计时器 ====================
+let simAnchor = 0;
+
+function syncSimTimer() {
+    if (!simRunning) return;
+    simSeconds = wallClockSeconds(simAnchor);
+    const el = document.getElementById('simTimerDisplay');
+    if (el) el.textContent = formatTime(simSeconds);
+}
+
 function startSimTimer() {
+    if (simRunning) return;
     simRunning = true;
     simLeftStopped = false;
     simRightStopped = false;
+    simAnchor = wallClockAnchor(simSeconds);
     const startBtn = document.getElementById('simTimerStart');
     const stopBtn = document.getElementById('simTimerStop');
     const master = document.getElementById('simTimerDisplay').parentElement.parentElement;
@@ -10788,14 +10880,12 @@ function startSimTimer() {
     document.getElementById('simLeftStop').disabled = false;
     document.getElementById('simRightStop').disabled = false;
     if (simInterval) clearInterval(simInterval);
-    simInterval = setInterval(() => {
-        simSeconds++;
-        const el = document.getElementById('simTimerDisplay');
-        if (el) el.textContent = formatTime(simSeconds);
-    }, 1000);
+    simInterval = setInterval(syncSimTimer, 1000);
+    syncSimTimer();
 }
 
 function stopSimTimer() {
+    syncSimTimer();
     simRunning = false;
     if (simInterval) { clearInterval(simInterval); simInterval = null; }
     const startBtn = document.getElementById('simTimerStart');
@@ -10848,8 +10938,27 @@ function resetSimTimer() {
 }
 
 // ==================== 左右独立计时器 ====================
+let pumpLeftAnchor = 0;
+let pumpRightAnchor = 0;
+
+function syncPumpLeftTimer() {
+    if (!pumpLeftRunning) return;
+    pumpLeftSeconds = wallClockSeconds(pumpLeftAnchor);
+    const el = document.getElementById('pumpLeftTimerDisplay');
+    if (el) el.textContent = formatTime(pumpLeftSeconds);
+}
+
+function syncPumpRightTimer() {
+    if (!pumpRightRunning) return;
+    pumpRightSeconds = wallClockSeconds(pumpRightAnchor);
+    const el = document.getElementById('pumpRightTimerDisplay');
+    if (el) el.textContent = formatTime(pumpRightSeconds);
+}
+
 function startPumpLeftTimer() {
+    if (pumpLeftRunning) return;
     pumpLeftRunning = true;
+    pumpLeftAnchor = wallClockAnchor(pumpLeftSeconds);
     const ls = document.getElementById('pumpLeftTimerStart');
     const lstop = document.getElementById('pumpLeftTimerStop');
     const box = document.getElementById('pumpLeftTimerBox');
@@ -10857,14 +10966,12 @@ function startPumpLeftTimer() {
     if (lstop) lstop.style.display = 'inline-block';
     if (box) box.classList.add('timing');
     if (pumpLeftInterval) clearInterval(pumpLeftInterval);
-    pumpLeftInterval = setInterval(() => {
-        pumpLeftSeconds++;
-        const el = document.getElementById('pumpLeftTimerDisplay');
-        if (el) el.textContent = formatTime(pumpLeftSeconds);
-    }, 1000);
+    pumpLeftInterval = setInterval(syncPumpLeftTimer, 1000);
+    syncPumpLeftTimer();
 }
 
 function stopPumpLeftTimer() {
+    syncPumpLeftTimer();
     pumpLeftRunning = false;
     if (pumpLeftInterval) { clearInterval(pumpLeftInterval); pumpLeftInterval = null; }
     const ls = document.getElementById('pumpLeftTimerStart');
@@ -10876,7 +10983,9 @@ function stopPumpLeftTimer() {
 }
 
 function startPumpRightTimer() {
+    if (pumpRightRunning) return;
     pumpRightRunning = true;
+    pumpRightAnchor = wallClockAnchor(pumpRightSeconds);
     const rs = document.getElementById('pumpRightTimerStart');
     const rstop = document.getElementById('pumpRightTimerStop');
     const box = document.getElementById('pumpRightTimerBox');
@@ -10884,14 +10993,12 @@ function startPumpRightTimer() {
     if (rstop) rstop.style.display = 'inline-block';
     if (box) box.classList.add('timing');
     if (pumpRightInterval) clearInterval(pumpRightInterval);
-    pumpRightInterval = setInterval(() => {
-        pumpRightSeconds++;
-        const el = document.getElementById('pumpRightTimerDisplay');
-        if (el) el.textContent = formatTime(pumpRightSeconds);
-    }, 1000);
+    pumpRightInterval = setInterval(syncPumpRightTimer, 1000);
+    syncPumpRightTimer();
 }
 
 function stopPumpRightTimer() {
+    syncPumpRightTimer();
     pumpRightRunning = false;
     if (pumpRightInterval) { clearInterval(pumpRightInterval); pumpRightInterval = null; }
     const rs = document.getElementById('pumpRightTimerStart');
@@ -16113,6 +16220,7 @@ let currentGainNode = null;      // 当前音效的独立增益（用于淡入�
 let currentSoundType = null;     // 当前音效类型
 let currentCard = null;          // 当前播放的卡片 DOM
 let soundsTimerSeconds = 0;      // 定时器剩余秒数
+let soundsTimerEndAt = 0;        // 定时结束的墙钟时刻（毫秒），灭屏回来按它算剩余
 let soundsTimerInterval = null;  // 定时器 interval
 let isPaused = false;            // 是否暂停
 let stopSoundTimeout = null;     // 淡出停止的待执行 timeout
@@ -16763,17 +16871,24 @@ function togglePauseSound() {
     }
 }
 
+function syncSoundsTimer() {
+    if (!soundsTimerInterval) return;
+    // 按结束时刻反算剩余秒数：灭屏期间即使一次 tick 都没跑，亮屏也能接着倒计时
+    soundsTimerSeconds = Math.max(0, Math.ceil((soundsTimerEndAt - Date.now()) / 1000));
+    updatePlayerTimer();
+    if (soundsTimerSeconds <= 0) {
+        stopSound();
+    }
+}
+
 function startSoundsTimer() {
     if (soundsTimerInterval) {
         clearInterval(soundsTimerInterval);
     }
-    soundsTimerInterval = setInterval(() => {
-        soundsTimerSeconds--;
-        updatePlayerTimer();
-        if (soundsTimerSeconds <= 0) {
-            stopSound();
-        }
-    }, 1000);
+    soundsTimerEndAt = Date.now() + Math.max(0, soundsTimerSeconds) * 1000;
+    registerWallTimer('sounds', syncSoundsTimer);
+    soundsTimerInterval = setInterval(syncSoundsTimer, 1000);
+    syncSoundsTimer();
 }
 
 function updatePlayerTimer() {
@@ -16874,7 +16989,8 @@ let cookingModeState = {
     currentStep: 0,
     totalSteps: 0,
     timer: null,
-    seconds: 0
+    seconds: 0,
+    anchor: 0
 };
 
 function enterCookingMode() {
@@ -16887,7 +17003,8 @@ function enterCookingMode() {
         currentStep: 0,
         totalSteps: steps.length,
         timer: null,
-        seconds: 0
+        seconds: 0,
+        anchor: 0
     };
 
     const container = document.getElementById('recipeModalBody');
@@ -16898,6 +17015,9 @@ function enterCookingMode() {
 
 function renderCookingModeView(container, steps) {
     const state = cookingModeState;
+    // 切步骤会整块重绘：正在计时时先按墙钟补算当前秒数，避免显示回到 00:00
+    if (state.timer) state.seconds = wallClockSeconds(state.anchor);
+    const shownSeconds = state.seconds || 0;
     const step = steps[state.currentStep];
     const progress = ((state.currentStep + 1) / state.totalSteps * 100).toFixed(0);
 
@@ -16915,8 +17035,8 @@ function renderCookingModeView(container, steps) {
                 <div class="cooking-step-text">${escapeHtml(step)}</div>
             </div>
             <div class="cooking-timer-bar">
-                <span id="cookingTimerDisplay">00:00</span>
-                <button class="btn btn-sm btn-secondary" onclick="toggleCookingTimer()" id="cookingTimerBtn">开始计时</button>
+                <span id="cookingTimerDisplay">${formatTime(shownSeconds)}</span>
+                <button class="btn btn-sm btn-secondary" onclick="toggleCookingTimer()" id="cookingTimerBtn">${state.timer ? '暂停计时' : '开始计时'}</button>
             </div>
             <div class="cooking-mode-nav">
                 <button class="btn btn-primary" onclick="prevCookingStep()" ${state.currentStep === 0 ? 'disabled' : ''}>上一步</button>
@@ -16931,7 +17051,7 @@ function exitCookingMode() {
     if (cookingModeState.timer) {
         clearInterval(cookingModeState.timer);
     }
-    cookingModeState = { active: false, currentStep: 0, totalSteps: 0, timer: null, seconds: 0 };
+    cookingModeState = { active: false, currentStep: 0, totalSteps: 0, timer: null, seconds: 0, anchor: 0 };
     if (currentRecipeData) {
         renderRecipeModal(currentRecipeData);
     }
@@ -16957,23 +17077,32 @@ function prevCookingStep() {
     }
 }
 
+function syncCookingTimer() {
+    const state = cookingModeState;
+    if (!state.timer) return;
+    state.seconds = wallClockSeconds(state.anchor);
+    const display = document.getElementById('cookingTimerDisplay');
+    if (display) display.textContent = formatTime(state.seconds);
+}
+
 function toggleCookingTimer() {
     const btn = document.getElementById('cookingTimerBtn');
     const display = document.getElementById('cookingTimerDisplay');
     if (!btn || !display) return;
 
     if (cookingModeState.timer) {
+        // 暂停：先按当前时刻补算秒数，再停 interval
+        syncCookingTimer();
         clearInterval(cookingModeState.timer);
         cookingModeState.timer = null;
         btn.textContent = '开始计时';
     } else {
-        cookingModeState.timer = setInterval(() => {
-            cookingModeState.seconds++;
-            const m = Math.floor(cookingModeState.seconds / 60).toString().padStart(2, '0');
-            const s = (cookingModeState.seconds % 60).toString().padStart(2, '0');
-            display.textContent = `${m}:${s}`;
-        }, 1000);
+        // 继续：用已累计秒数反推锚点，暂停的时间不计入
+        cookingModeState.anchor = wallClockAnchor(cookingModeState.seconds);
+        cookingModeState.timer = setInterval(syncCookingTimer, 1000);
+        registerWallTimer('cooking', syncCookingTimer);
         btn.textContent = '暂停计时';
+        syncCookingTimer();
     }
 }
 
@@ -20946,6 +21075,7 @@ function drawGrowthTrendChart(records) {
 let tummyTimerInterval = null;
 let tummyTimerSeconds = 0;
 let tummyTimerRunning = false;
+let tummyTimerAnchor = 0;
 
 function initTummytimePage() {
     document.getElementById('startTummyBtn')?.addEventListener('click', () => {
@@ -21068,21 +21198,32 @@ function editTummytimeRecord(id) {
     }).catch(err => showToast.error('加载失败: ' + err.message));
 }
 
+function syncTummyTimer() {
+    if (!tummyTimerRunning) return;
+    tummyTimerSeconds = wallClockSeconds(tummyTimerAnchor);
+    updateTummyTimerDisplay();
+}
+
 function startTummyTimer() {
     if (tummyTimerRunning) return;
     tummyTimerRunning = true;
-    tummyTimerInterval = setInterval(() => {
-        tummyTimerSeconds++;
-        updateTummyTimerDisplay();
-    }, 1000);
+    // 暂停后继续：以已累计秒数为起点反推墙钟锚点，暂停期间不计时
+    tummyTimerAnchor = wallClockAnchor(tummyTimerSeconds);
+    registerWallTimer('tummy', syncTummyTimer);
+    if (tummyTimerInterval) clearInterval(tummyTimerInterval);
+    tummyTimerInterval = setInterval(syncTummyTimer, 1000);
+    syncTummyTimer();
 }
 
 function pauseTummyTimer() {
+    // 暂停前先按当前时刻补算一次，灭屏回来点暂停也不会少算
+    syncTummyTimer();
     tummyTimerRunning = false;
-    clearInterval(tummyTimerInterval);
+    if (tummyTimerInterval) { clearInterval(tummyTimerInterval); tummyTimerInterval = null; }
 }
 
 function stopTummyTimer() {
+    syncTummyTimer();
     if (tummyTimerSeconds > 0) {
         // 保存记录
         if (App.currentBaby) {
@@ -21113,7 +21254,9 @@ function stopTummyTimer() {
     }
     tummyTimerRunning = false;
     clearInterval(tummyTimerInterval);
+    tummyTimerInterval = null;
     tummyTimerSeconds = 0;
+    tummyTimerAnchor = 0;
     updateTummyTimerDisplay();
 }
 

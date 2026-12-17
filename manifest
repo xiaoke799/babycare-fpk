@@ -1,5 +1,5 @@
 appname=babycare-fpk
-version=0.0.7
+version=0.0.8
 display_name=育儿宝
 desc=<p><b>育儿宝 BabyCare</b> · 飞牛 fnOS 本地优先育儿记录应用<br>数据默认全部留在你自己的 NAS 里，不上传任何第三方云端</p><p><b>简体中文</b><br>多宝宝一键切换<br>喂奶 · 睡眠 · 尿布 · 辅食随手记<br>WHO 生长曲线 · 身高体重头围百分位 · BMI<br>成长里程碑 · 发育飞跃期 · ASQ 筛查结果登记<br>疫苗 · 用药 / 体检提醒 · 体温 · 体检 · 看诊摘要<br>育儿日记 · 成长对比照片 · 育儿知识库<br>AI 育儿问答（本地规则引擎 + 可选大模型）<br>小萌对话内直接记录（说话即记，确认后写入）<br>数据导出导入 · 自动备份</p><p><b>English</b><br>BabyCare is a local-first parenting tracker for your fnOS NAS — all data stays on your device by default — nothing is uploaded to any third-party cloud unless you enable online AI<br>Multi-baby profiles<br>Feeding, sleep, diaper and solids logging<br>WHO growth curves · Height / weight / head percentiles · BMI<br>Milestones · Developmental leaps · ASQ result entry<br>Vaccines · Medication / checkup reminders · Temperature · Checkups · Clinic summary<br>Diary · Growth photos · Knowledge base<br>AI assistant (on-device rule engine + optional LLM)<br>In-chat quick logging (speak to record, confirm before saving)<br>Data export / import · Auto backup</p><p><b>隐私 Privacy</b><br>默认全部本地处理。AI 可接本地 Ollama，也可接 OpenAI 兼容接口（联网模式下宝宝数据会发往对应服务商，详见隐私政策）。</p><p>项目主页 / Project · https://github.com/xiaoke799/babycare-fpk</p>
 source=thirdparty
@@ -16,5 +16,5 @@ ctl_stop=true
 run_as=package
 disable_authorization_path=false
 category=utilities
-changelog=0.0.7（2026-12-17）：编辑睡眠 / 吸奶 / 用药记录时开始、结束时间不再空白（严格浏览器下时间格式统一转标准写法）；睡眠计时器开始时间精确到秒，短时计时时长不再虚增或归零；豆包（火山方舟）内置模型清单更新为现行模型（默认 doubao-seed-2-2-turbo-261215），修复测试连接报「模型清单可能已过期」；测试连接会自动把厂商可用模型填进下拉框并记住，可用模型只列聊天类（生图 / 生视频 / 3D 等被滤掉），记住的清单按厂商合并不再互相覆盖。
+changelog=0.0.8（2026-12-17）：修复手机灭屏 / 切到后台后计时器停止走动的问题 —— 母乳左右侧、吸奶（单侧 / 双侧同时 / 左右独立）、趴睡训练、辅食烹饪计时、睡眠计时与安抚音效定时关闭全部改为按真实时间差计时，亮屏回来自动补齐灭屏期间的时间；烹饪模式切换步骤时不再把计时显示重置为 00:00。
 checksum=
