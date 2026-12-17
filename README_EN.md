@@ -181,6 +181,10 @@ Local development mode disables passwordless login by default: set the environme
 variable `BABYCARE_DEV_AUTH=1`, then log in via `POST /api/auth/login`. On fnOS
 production the gateway handles authentication, so this switch is not needed.
 
+Device verification and device-side build scripts (`.workbuddy/scripts/verify_device.py`,
+`_device_build.py`, etc.) additionally require `paramiko` (`pip install paramiko`)
+and NAS connection details via `--host` or `~/.config/babycare/nas.cred`.
+
 ## Packaging
 
 Release artefacts **must be built on Linux** (exec bits cannot be restored in a
