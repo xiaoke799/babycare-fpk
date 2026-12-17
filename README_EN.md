@@ -334,3 +334,8 @@ single release version.
   again, so on a real device behind the fnOS gateway every save returned
   "页面不存在(404)". The call now passes a relative path and both creating and
   editing care records work again.
+  **Site-wide API audit**: all 300+ frontend API calls were audited; the vaccine
+  "Export CSV" button bypassed the shared request helper and missed the gateway
+  prefix, causing a 404, and is now fixed. A new automated gate verifies that
+  every API call targets an existing route with a matching HTTP method and
+  prepends the gateway prefix exactly once.

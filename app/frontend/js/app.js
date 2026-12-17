@@ -11718,7 +11718,8 @@ function initVaccinesPage() {
     if (exportBtn) {
         exportBtn.addEventListener('click', () => {
             if (!App.currentBaby) return;
-            window.open(`/api/babies/${App.currentBaby}/vaccines/export?format=csv`, '_blank');
+            // 走裸 window.open 不经 api()，必须自己带网关前缀，否则 fnOS 网关卡下 404
+            window.open(`${App.apiBase}/api/babies/${App.currentBaby}/vaccines/export?format=csv`, '_blank');
         });
     }
 
