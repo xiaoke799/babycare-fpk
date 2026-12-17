@@ -193,7 +193,7 @@ python app/backend/verify_fpk_contents.py
 ```
 
 Name the built artefact `babycare-fpk.fpk` and keep an identical copy carrying the
-version in its file name: `babycare-fpk-<version>.fpk` (e.g. `babycare-fpk-0.0.6.fpk`).
+version in its file name: `babycare-fpk-<version>.fpk` (e.g. `babycare-fpk-0.0.7.fpk`).
 
 ## License
 
@@ -304,3 +304,18 @@ single release version.
   boundary, fever thresholds, data inventory and AI egress scope, children's
   data clauses rewritten to match the implementation), so consent is requested
   again.
+- v0.0.7 (2026-12-17) - Time prefill and AI model catalogue fixes.
+  **Blank time fields**: editing a sleep / pumping / medication record sent the
+  stored space-separated timestamp (`YYYY-MM-DD HH:MM:SS`) straight into
+  `datetime-local`; strict browsers (iOS Safari, older WeChat WebView kernels)
+  clear such values, leaving start and end time empty. Times are now normalised
+  to the standard `T` form with a fallback. The sleep timer's start time keeps
+  seconds, so short sessions no longer overstate (or zero) their duration.
+  **AI model catalogue**: the built-in Doubao (Volcengine Ark) list is updated
+  to current models (default `doubao-seed-2-2-turbo-261215`, with
+  doubao-seed-2-1-pro / lite / turbo, coze, deepseek, glm, kimi and other Ark
+  models), vision models updated too — fixes "connection OK but model catalogue
+  may be outdated". A successful test now fills the vendor's available chat
+  models into the model dropdown automatically (no extra "Fetch from vendor"
+  click); image / video / 3D / embedding models are filtered out, and remembered
+  catalogues merge per provider instead of overwriting each other.
