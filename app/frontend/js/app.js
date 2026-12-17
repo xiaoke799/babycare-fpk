@@ -8818,6 +8818,22 @@ const LLM_KEY_LINKS = {
     openai: 'https://platform.openai.com/api-keys',
     anthropic: 'https://console.anthropic.com/settings/keys',
     openrouter: 'https://openrouter.ai/keys',
+    'opencode-go': 'https://opencode.ai/auth',
+    'opencode-zen': 'https://opencode.ai/auth',
+    google: 'https://aistudio.google.com/apikey',
+    xai: 'https://console.x.ai',
+    mistral: 'https://console.mistral.ai/api-keys',
+    groq: 'https://console.groq.com/keys',
+    minimax: 'https://platform.minimaxi.com/user-center/basic-information/interface-key',
+    stepfun: 'https://platform.stepfun.com/interface-key',
+    'baidu-qianfan': 'https://console.bce.baidu.com/iam/#/iam/apikey/list',
+    'tencent-cloud': 'https://console.cloud.tencent.com/tokenhub/apikey',
+    xiaomi: 'https://platform.xiaomimimo.com',
+    siliconflow: 'https://cloud.siliconflow.cn/account/ak',
+    modelscope: 'https://modelscope.cn/my/myaccesstoken',
+    nvidia: 'https://build.nvidia.com/settings/api-keys',
+    together: 'https://api.together.ai/settings/api-keys',
+    fireworks: 'https://app.fireworks.ai/settings/users/api-keys',
     deepseek: 'https://platform.deepseek.com/api_keys',
     kimi: 'https://platform.moonshot.cn/console/api-keys',
     qwen: 'https://dashscope.console.aliyun.com/?apiKey=1',
@@ -9215,7 +9231,11 @@ function rebuildModelOptions(providerId, keepValue) {
         const n = String(m == null ? '' : m).trim();
         if (n && !seen.has(n)) { seen.add(n); names.push(n); }
     };
-    (provider.models || []).forEach(push);
+    // 已经从厂商拿到清单时，以厂商清单为准，不再混入可能已过期/未开通的内置模板；
+    // 只有还没获取过时才用内置推荐兜底。（2026-12-17：方舟返回的清单含未开通模型的问题）
+    if (!(llmDiscoveredModels || []).length) {
+        (provider.models || []).forEach(push);
+    }
     (currentCustomModels || []).forEach(push);
     (llmDiscoveredModels || []).forEach(push);
     push(prev);   // 兜底：选中值必须留得住
@@ -9276,8 +9296,11 @@ function fetchLLMModels() {
             llmDiscoveredModels = models;
             rebuildModelOptions(providerId, document.getElementById('llmModel')?.value || '');
             if (hint) {
-                hint.textContent = '厂商清单 ' + models.length + ' 个'
-                    + (res.filtered_count ? '（已滤掉 ' + res.filtered_count + ' 个非对话模型）' : '');
+                hint.textContent = (res.availability_filtered ? '已开通 ' : '厂商清单 ') + models.length + ' 个'
+                    + ((res.hidden_unavailable_count || res.filtered_count)
+                        ? '（已隐藏 ' + (res.hidden_unavailable_count || 0) + ' 个未开通/不可用模型'
+                          + (res.filtered_count ? '，另滤掉 ' + res.filtered_count + ' 个非对话模型' : '') + '）'
+                        : '');
             }
             showToast.success(res.message || ('获取到 ' + models.length + ' 个模型'));
         } else {
@@ -9690,7 +9713,7 @@ function loadLLMSettings() {
             rebuildModelOptions(status.provider, status.model || '');
             if (status.discovered_models && status.discovered_models.length) {
                 const mh = document.getElementById('llmModelHint');
-                if (mh) mh.textContent = '厂商清单 ' + status.discovered_models.length + ' 个（点「从厂商获取」可刷新）';
+                if (mh) mh.textContent = '厂商清单 ' + status.discovered_models.length + ' 个（点「从厂商获取」可刷新已开通模型）';
             }
 
             // 本地服务加载本地模型列表

@@ -103,6 +103,43 @@ def main():
     ok("A11 custom 的说明里点明「只填 Base URL」",
        "只填 Base URL" in PROVIDER_TEMPLATES["custom"]["model_hint"])
     ok("A12 前端有 OpenRouter 的取 Key 链接", "openrouter: 'https://openrouter.ai/keys'" in js_src)
+    go_t = PROVIDER_TEMPLATES.get("opencode-go", {})
+    zen_t = PROVIDER_TEMPLATES.get("opencode-zen", {})
+    ok("A13 聚合平台组新增 OpenCode Go / Zen（参照 magpie relay 分组）",
+       "opencode-go" in groups.get("relay", []) and "opencode-zen" in groups.get("relay", []),
+       groups)
+    ok("A14 OpenCode Go / Zen 地址与官方 /models 一致",
+       go_t.get("base_url") == "https://opencode.ai/zen/go/v1"
+       and go_t.get("api_url") == "https://opencode.ai/zen/go/v1/chat/completions"
+       and zen_t.get("base_url") == "https://opencode.ai/zen/v1"
+       and zen_t.get("api_url") == "https://opencode.ai/zen/v1/chat/completions",
+       {"go": go_t.get("api_url"), "zen": zen_t.get("api_url")})
+    ok("A15 OpenCode 默认模型都在自己的清单里",
+       go_t.get("default_model") in go_t.get("models", [])
+       and zen_t.get("default_model") in zen_t.get("models", []),
+       {"go": go_t.get("models"), "zen": zen_t.get("models")})
+    ok("A16 前端有 OpenCode 两家的取 Key 链接",
+       "'opencode-go': 'https://opencode.ai/auth'" in js_src
+       and "'opencode-zen': 'https://opencode.ai/auth'" in js_src)
+    new_common = ["google", "xai", "mistral", "groq", "minimax", "stepfun",
+                  "baidu-qianfan", "tencent-cloud", "xiaomi",
+                  "siliconflow", "modelscope", "nvidia", "together", "fireworks"]
+    ok("A17 常用国内外厂商已补齐（14 家）",
+       all(p in PROVIDER_TEMPLATES and p in tpls for p in new_common),
+       [p for p in new_common if p not in tpls])
+    ok("A18 常用厂商已分到国际/国内/聚合三组",
+       all(p in groups.get("international", []) for p in ("google", "xai", "mistral", "groq"))
+       and all(p in groups.get("china", []) for p in ("minimax", "stepfun", "baidu-qianfan",
+                                                      "tencent-cloud", "xiaomi"))
+       and all(p in groups.get("relay", []) for p in ("siliconflow", "modelscope", "nvidia",
+                                                      "together", "fireworks")),
+       groups)
+    ok("A19 常用厂商默认模型都在自己清单里",
+       all(PROVIDER_TEMPLATES[p]["default_model"] in PROVIDER_TEMPLATES[p]["models"]
+           for p in new_common))
+    ok("A20 前端有常用厂商的取 Key 链接",
+       all("%s: '" % p in js_src or "'%s': '" % p in js_src for p in new_common),
+       [p for p in new_common if p not in js_src])
 
     # ---------------- B 地址推导（协议） ----------------
     print("\nB 地址推导")
@@ -137,6 +174,15 @@ def main():
        _derive_api_url("https://ark.cn-beijing.volces.com/api/v3", "doubao")
        == "https://ark.cn-beijing.volces.com/api/v3/chat/completions")
     ok("B11 空地址不炸", _derive_api_url("", "custom") == "")
+    ok("B12 OpenCode 两家 base_url 推导出 /chat/completions",
+       _derive_api_url("https://opencode.ai/zen/go/v1", "opencode-go")
+       == "https://opencode.ai/zen/go/v1/chat/completions"
+       and _derive_api_url("https://opencode.ai/zen/v1", "opencode-zen")
+       == "https://opencode.ai/zen/v1/chat/completions")
+    ok("B13 Gemini 的 /v1beta/openai 端点不再多补一段 /v1",
+       _derive_api_url("https://generativelanguage.googleapis.com/v1beta/openai", "google")
+       == "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+       _derive_api_url("https://generativelanguage.googleapis.com/v1beta/openai", "google"))
 
     # ---------------- C 模板自洽 ----------------
     print("\nC 模板自洽（derive(base_url) 必须等于模板 api_url）")
@@ -212,6 +258,13 @@ def main():
     def fake_urlopen(req, timeout=None):
         url = req.full_url if hasattr(req, "full_url") else str(req)
         seen.append(url)
+        if "opencode.ai" in url:
+            return _Resp(json.dumps({"data": [
+                {"id": "deepseek-v4.1-flash", "api": {"chat-completions": {}}},
+                {"id": "claude-opus-5", "api": {"messages": {}}},
+                {"id": "gpt-6-luna", "api": {"responses": {}}},
+                {"id": "text-embedding-3-small", "api": {"embeddings": {}}},
+            ]}).encode())
         if url.endswith("/v1/models"):
             return _Resp(json.dumps({"data": [{"id": "relay-a"}, {"id": "relay-b"},
                                               {"id": "text-embedding-3-large"}]}).encode())
@@ -249,6 +302,16 @@ def main():
            b2.get("success") is False and "请先填写 API 地址" in str(b2.get("message")),
            b2.get("message"))
         ok("F6 没填地址时一个请求都不该发出去", seen == [], seen)
+
+        # OpenCode Zen：/models 带 api 元数据，只留本应用能走的 chat-completions
+        seen.clear()
+        r_oc = client.post("/api/ai/llm/models", json={
+            "provider": "opencode-zen", "api_key": "sk-test"})
+        b_oc = r_oc.get_json() or {}
+        ok("F7 OpenCode Zen 取模型清单支持 /zen/v1/models",
+           any(u == "https://opencode.ai/zen/v1/models" for u in seen), seen)
+        ok("F8 OpenCode Zen 只留 chat-completions 模型（滤掉 messages/responses/embeddings）",
+           b_oc.get("models") == ["deepseek-v4.1-flash"], b_oc.get("models"))
     finally:
         urllib.request.urlopen, ai_bp._is_safe_url = _orig_open, _orig_safe
 

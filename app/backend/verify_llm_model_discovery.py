@@ -175,6 +175,18 @@ OPENAI_LIST = {
 }
 
 
+ARK_LIST = {
+    "data": [
+        {"id": "doubao-seed-2-2-turbo-261215"},
+        {"id": "coze-2-2-turbo-261215"},
+        {"id": "deepseek-v4-flash-ga-260731"},
+        {"id": "glm-5-4-261123"},
+        {"id": "doubao-seedream-5-5-261028"},
+    ]
+}
+ARK_ACTIVE = {"doubao-seed-2-2-turbo-261215", "deepseek-v4-flash-ga-260731"}
+
+
 def fake_urlopen(req, timeout=None):
     url = req.full_url if hasattr(req, "full_url") else str(req)
     if "/bad/" in url:
@@ -184,6 +196,16 @@ def fake_urlopen(req, timeout=None):
         return _Resp(json.dumps({"models": [{"name": "kimi-k3"}, {"name": "kimi-k2"}]}).encode())
     if "/empty/" in url:
         return _Resp(json.dumps({}).encode())
+    if "ark.cn-beijing.volces.com" in url:
+        if url.rstrip("/").endswith("/models"):
+            return _Resp(json.dumps(ARK_LIST).encode())
+        body = json.loads((req.data or b"{}").decode("utf-8"))
+        if body.get("model") in ARK_ACTIVE:
+            return _Resp(json.dumps({"choices": [{"message": {"content": "Hi"}}]}).encode())
+        raise urllib.error.HTTPError(
+            url, 404, "Not Found", {},
+            io.BytesIO(json.dumps({"error": {"code": "ModelNotOpen",
+                                             "message": "not activated"}}).encode()))
     return _Resp(json.dumps(OPENAI_LIST).encode())
 
 
@@ -254,6 +276,24 @@ chk("D11 不支持的厂商 → 400",
 chk("D12 本地厂商不在这里取（交给各自的检测入口）",
     post_models({"provider": "ollama"}).get_json().get("source") == "builtin")
 
+# 2026-12-17：方舟 /models 会把没开通的模型一起列出来；从厂商获取时必须实测并只留已开通的
+d_ark = post_models({"provider": "doubao",
+                     "api_url": "https://ark.cn-beijing.volces.com/api/v3/chat/completions",
+                     "api_key": "sk-x"}).get_json()
+chk("D14 方舟清单只保留账号已开通的聊天模型",
+    d_ark.get("models") == ["doubao-seed-2-2-turbo-261215", "deepseek-v4-flash-ga-260731"],
+    d_ark.get("models"))
+chk("D15 返回已开通筛选标记与隐藏数量",
+    d_ark.get("availability_filtered") is True
+    and d_ark.get("hidden_unavailable_count") == 2
+    and d_ark.get("all_models") == ["doubao-seed-2-2-turbo-261215", "coze-2-2-turbo-261215",
+                                    "deepseek-v4-flash-ga-260731", "glm-5-4-261123"],
+    d_ark)
+chk("D16 只把已开通的模型写进 discovered_models",
+    (LLM.get("discovered_models") or {}).get("doubao")
+    == ["doubao-seed-2-2-turbo-261215", "deepseek-v4-flash-ga-260731"],
+    LLM.get("discovered_models"))
+
 # SSRF：恢复真实白名单再打一次元数据地址
 ai_bp._is_safe_url = _orig_safe
 r_ssrf = post_models({"provider": "openai", "api_url": "http://169.254.169.254/v1/chat/completions"})
@@ -280,6 +320,8 @@ chk("F3 「从厂商获取」按钮接上了请求与回填",
     and "fetchModelsBtn.addEventListener('click', fetchLLMModels)" in appjs)
 chk("F4 模型被后端回落时必须提示（不能静默换模型）",
     "不在厂商清单里，已改为" in appjs)
+chk("F5 获取到厂商清单后下拉以厂商清单为准（不混入内置未开通模型）",
+    "if (!(llmDiscoveredModels || []).length)" in appjs)
 
 urllib.request.urlopen = _orig_urlopen
 ai_bp._is_safe_url = _orig_safe

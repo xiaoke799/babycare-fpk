@@ -822,6 +822,25 @@ def ai_llm_models():
         return _fallback('厂商没有返回模型清单（可能不支持 /models，或这把 Key 没有该权限），'
                          '已列出内置推荐')
 
+    # /models 只列目录、不区分账号能否真用（方舟列未开通模型；其他厂商也可能列
+    # 无权限/不同协议模型）。参照 magpie TestModels：对每个模型发最小请求实测，
+    # 只留下真能回答的；超大清单（如 OpenRouter 470+）不逐个烧额度，原样返回。
+    all_chat_models = list(chat_models)
+    availability_filtered = False
+    hidden_unavailable_count = 0
+    if chat_models and len(chat_models) <= 60:
+        public_models = set()
+        if provider == 'opencode-zen':
+            public_models = {m for m in chat_models if m == 'big-pickle' or m.endswith('-free')}
+        active, _inactive, _unknown = _probe_chat_model_availability(
+            api_url, headers, chat_models, timeout=min(timeout_val, 8),
+            public_models=public_models)
+        if active:
+            active_set = set(active)
+            chat_models = [m for m in all_chat_models if m in active_set]
+            availability_filtered = True
+            hidden_unavailable_count = len(all_chat_models) - len(chat_models)
+
     # 记住这份清单：否则用户挑完保存成功，下次打开设置页下拉框里没有它 → 选不中 →
     # 再点一次保存就被换成了第一个选项（`_resolve_model_choice` 已认这份清单）。
     # 2026-12-17：① 不再限定「只有当前已保存的厂商」才记 —— 在表单里先试新厂商（还没点保存）
@@ -834,14 +853,22 @@ def ai_llm_models():
     except Exception as e:
         logger.warning('记住厂商模型清单失败（不影响本次选择）: %s', e)
 
+    _msg = '从厂商获取到 %d 个可用模型' % len(chat_models)
+    if availability_filtered:
+        _msg = '从厂商获取到 %d 个实测可用的聊天模型' % len(chat_models)
+        if hidden_unavailable_count:
+            _msg += '（已隐藏 %d 个不可用/未开通）' % hidden_unavailable_count
     return jsonify({
         'success': True,
         'source': 'remote',
         'models': chat_models,
+        'all_models': all_chat_models,
+        'availability_filtered': availability_filtered,
+        'hidden_unavailable_count': hidden_unavailable_count,
         'builtin_models': builtin,
         'count': len(chat_models),
-        'filtered_count': max(0, len(raw_models) - len(chat_models)),
-        'message': '从厂商获取到 %d 个可用模型' % len(chat_models),
+        'filtered_count': max(0, len(raw_models) - len(all_chat_models)),
+        'message': _msg,
     })
 
 
@@ -937,7 +964,18 @@ def _list_remote_models(api_url, headers, timeout_val):
     except Exception:
         return []
     if isinstance(data, dict) and isinstance(data.get('data'), list):        # OpenAI 兼容
-        return [str(m.get('id')) for m in data['data'] if isinstance(m, dict) and m.get('id')]
+        out = []
+        for m in data['data']:
+            if not isinstance(m, dict) or not m.get('id'):
+                continue
+            # OpenCode Zen / Go 的 /models 会带回 api 元数据（chat-completions / responses /
+            # messages / generate-content ...）。本应用只走 chat/completions，别把只能走
+            # Anthropic Messages / Responses 的模型选进来（选了必失败）。
+            apis = m.get('api')
+            if isinstance(apis, dict) and apis and 'chat-completions' not in apis:
+                continue
+            out.append(str(m.get('id')))
+        return out
     if isinstance(data, dict) and isinstance(data.get('models'), list):      # 少数厂商用 models
         out = []
         for m in data['models']:
@@ -1021,6 +1059,79 @@ def _attach_fallback_probe(resp_obj, primary_model, fallbacks, api_url, headers,
     base = resp_obj.get('message') or ''
     resp_obj['message'] = (base + '｜' + resp_obj['fallback_message']).strip('｜')
     return resp_obj
+
+
+def _is_ark_endpoint(provider, api_url):
+    """是否火山方舟（豆包）端点：其 /models 会把未开通的模型也全列出来。"""
+    try:
+        import urllib.parse
+        host = (urllib.parse.urlparse(str(api_url or '')).hostname or '').lower()
+    except Exception:
+        host = ''
+    return provider == 'doubao' or host == 'volces.com' or host.endswith('.volces.com')
+
+
+def _probe_chat_model_availability(api_url, headers, models, timeout=8, max_workers=6,
+                                   public_models=None):
+    """并发探测每个聊天模型是否**真的可用**（参照 magpie provider/test.go 的 TestModels）。
+
+    /models 往往只列模型目录（方舟不区分账号开通；OpenCode 还混不同协议），
+    真选了不可用的模型保存后一聊就 404/401。这里给每个模型发一个最小对话请求
+    （max_tokens=16，流式不需要；OpenAI 推理模型 400 要求 max_completion_tokens
+    时自动换字段重试一次，同 magpie WithTokenField）：
+      2xx / 429(限流) -> 可用；404 ModelNotOpen / NotFound / 400 Model is unavailable -> 不可用。
+    返回 (active, inactive, unknown) 三个列表。
+    """
+    import json as _jsonp
+    import urllib.error as _ue
+    import urllib.request as _ur
+    from concurrent.futures import ThreadPoolExecutor
+
+    active, inactive, unknown = [], [], []
+    public_models = set(public_models or ())
+
+    def probe_once(model, token_field):
+        hdrs = dict(headers)
+        # OpenCode Zen 的免费模型（-free / big-pickle）对公开 Key public 开放
+        if model in public_models:
+            hdrs['Authorization'] = 'Bearer public'
+        payload = {
+            'model': model,
+            'messages': [{'role': 'user', 'content': 'hi'}],
+            token_field: 16,
+        }
+        req = _ur.Request(api_url, data=_jsonp.dumps(payload).encode('utf-8'), headers=hdrs)
+        with _ur.urlopen(req, timeout=max(3, int(timeout or 8))) as resp:
+            resp.read()
+
+    def probe(model):
+        token_field = 'max_tokens'
+        for attempt in range(2):
+            try:
+                probe_once(model, token_field)
+                return model, 'active'
+            except _ue.HTTPError as e:
+                body = e.read().decode('utf-8', errors='replace')[:400] if hasattr(e, 'read') else ''
+                low = body.lower()
+                if e.code == 429:
+                    return model, 'active'      # 限流说明模型可用，只是请求太密
+                if e.code == 400 and attempt == 0 and 'max_completion_tokens' in low:
+                    token_field = 'max_completion_tokens'
+                    continue
+                if e.code in (404, 400) and (
+                        'modelnotopen' in low or 'invalidendpointormodel' in low
+                        or 'model is unavailable' in low or 'model_not_found' in low
+                        or 'does not exist' in low or 'not exist' in low or 'not found' in low):
+                    return model, 'inactive'
+                return model, 'unknown'
+            except Exception:
+                return model, 'unknown'
+        return model, 'unknown'
+
+    with ThreadPoolExecutor(max_workers=max(1, min(max_workers, len(models) or 1))) as ex:
+        for model, state in ex.map(probe, models):
+            {'active': active, 'inactive': inactive}.get(state, unknown).append(model)
+    return active, inactive, unknown
 
 
 def _is_safe_url(url):
@@ -1186,6 +1297,14 @@ def ai_llm_test():
         # 都只留能聊天的 —— 与「从厂商获取」端点同一把 filter_chat_models。
         raw_available = _list_remote_models(api_url, headers, timeout_val)
         available = filter_chat_models(raw_available) if raw_available else []
+        # 方舟 /models 不区分账号是否开通：测试连接里展示/回灌的「可用模型」也只留已开通的，
+        # 否则提示里会给出 30 个未开通的模型，用户照着选还是 404 ModelNotOpen。
+        if available and _is_ark_endpoint(provider, api_url):
+            _ark_active, _ark_inactive, _ark_unknown = _probe_chat_model_availability(
+                api_url, headers, available, timeout=min(timeout_val, 8))
+            if _ark_active:
+                _ark_active_set = set(_ark_active)
+                available = [m for m in available if m in _ark_active_set]
 
         req = urllib.request.Request(
             api_url,
