@@ -554,10 +554,13 @@ _ai_db.row_factory = _sq.Row
 _ai_db.execute(
     "CREATE TABLE sleep_records (id INTEGER PRIMARY KEY, baby_id INTEGER, start_time TEXT,"
     " end_time TEXT, duration_minutes INTEGER, sleep_type TEXT, quality TEXT, note TEXT)")
-for _d in (10, 12, 14):
+# 日期按运行当天动态生成，避免写死的 2026-12-xx 过期后滑出 7 天窗口导致假红
+_ai_today = dt.date.today()
+for _off in (6, 4, 2):
+    _day = (_ai_today - dt.timedelta(days=_off)).strftime('%Y-%m-%d')
     _ai_db.execute(
         "INSERT INTO sleep_records (baby_id, start_time, end_time, duration_minutes) VALUES (1, ?, ?, ?)",
-        ('2026-12-%02d 21:00' % _d, '2026-12-%02d 23:00' % _d, 780))
+        (_day + ' 21:00', _day + ' 23:00', 780))
 _ans = _ai._answer_sleep("睡眠怎么样", _ai_db, 1, {'age_months': 9, 'name': '测试'})
 check("只记 3 天 × 13 小时 → 日均 13.0 小时（旧实现按 /7 会报成 5.6）",
       "13.0" in _ans, _ans[:200])

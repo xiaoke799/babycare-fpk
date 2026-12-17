@@ -824,7 +824,7 @@ def ai_llm_models():
 
     # /models 只列目录、不区分账号能否真用（方舟列未开通模型；其他厂商也可能列
     # 无权限/不同协议模型）。参照 magpie TestModels：对每个模型发最小请求实测，
-    # 只留下真能回答的；超大清单（如 OpenRouter 470+）不逐个烧额度，原样返回。
+    # 隐藏明确不可用的（超时等未知结果保留）；超大清单（如 OpenRouter 470+）不逐个烧额度。
     all_chat_models = list(chat_models)
     availability_filtered = False
     hidden_unavailable_count = 0
@@ -832,11 +832,12 @@ def ai_llm_models():
         public_models = set()
         if provider == 'opencode-zen':
             public_models = {m for m in chat_models if m == 'big-pickle' or m.endswith('-free')}
-        active, _inactive, _unknown = _probe_chat_model_availability(
+        active, inactive, unknown = _probe_chat_model_availability(
             api_url, headers, chat_models, timeout=min(timeout_val, 8),
             public_models=public_models)
         if active:
-            active_set = set(active)
+            # 只隐藏「明确被判不可用」的；超时/网络异常等 unknown 仍保留，避免误伤慢模型
+            active_set = set(active) | set(unknown)
             chat_models = [m for m in all_chat_models if m in active_set]
             availability_filtered = True
             hidden_unavailable_count = len(all_chat_models) - len(chat_models)
@@ -853,11 +854,14 @@ def ai_llm_models():
     except Exception as e:
         logger.warning('记住厂商模型清单失败（不影响本次选择）: %s', e)
 
-    _msg = '从厂商获取到 %d 个可用模型' % len(chat_models)
     if availability_filtered:
-        _msg = '从厂商获取到 %d 个实测可用的聊天模型' % len(chat_models)
+        _msg = '从厂商获取到 %d 个聊天模型（已实测）' % len(chat_models)
         if hidden_unavailable_count:
-            _msg += '（已隐藏 %d 个不可用/未开通）' % hidden_unavailable_count
+            _msg += '，已隐藏 %d 个不可用/未开通' % hidden_unavailable_count
+    elif len(all_chat_models) > 60:
+        _msg = '从厂商获取到 %d 个模型（清单较大，未逐个实测可用性）' % len(chat_models)
+    else:
+        _msg = '从厂商获取到 %d 个可用模型' % len(chat_models)
     return jsonify({
         'success': True,
         'source': 'remote',
@@ -996,6 +1000,7 @@ def _probe_chat_model(api_url, headers, model, timeout):
     import json as _json3
     import urllib.error as _ue
     import urllib.request as _ur
+    from ai_engine import _adjust_chat_payload_for_provider
 
     payload = {
         'model': model,
@@ -1003,20 +1008,27 @@ def _probe_chat_model(api_url, headers, model, timeout):
         'max_tokens': 10,
         'temperature': 0,
     }
-    req = _ur.Request(api_url, data=_json3.dumps(payload).encode('utf-8'), headers=headers)
-    try:
-        with _ur.urlopen(req, timeout=timeout) as resp:
-            r = _json3.loads(resp.read().decode('utf-8'))
-        if r.get('choices'):
-            return True, '连接成功'
-        return False, '响应格式异常（choices 为空）'
-    except _ue.HTTPError as e:
-        b = e.read().decode('utf-8', errors='replace')[:120] if hasattr(e, 'read') else ''
-        return False, 'HTTP %s: %s' % (e.code, b)
-    except _ue.URLError as e:
-        return False, '连接失败: %s' % (e.reason,)
-    except Exception as e:
-        return False, '测试失败: %s' % (str(e)[:120],)
+    for attempt in range(3):
+        req = _ur.Request(api_url, data=_json3.dumps(payload).encode('utf-8'), headers=headers)
+        try:
+            with _ur.urlopen(req, timeout=timeout) as resp:
+                r = _json3.loads(resp.read().decode('utf-8'))
+            if r.get('choices'):
+                return True, '连接成功'
+            return False, '响应格式异常（choices 为空）'
+        except _ue.HTTPError as e:
+            b = e.read().decode('utf-8', errors='replace')[:300] if hasattr(e, 'read') else ''
+            if e.code == 400 and attempt < 2:
+                adjusted = _adjust_chat_payload_for_provider(payload, b)
+                if adjusted is not None:
+                    payload = adjusted
+                    continue
+            return False, 'HTTP %s: %s' % (e.code, b[:120])
+        except _ue.URLError as e:
+            return False, '连接失败: %s' % (e.reason,)
+        except Exception as e:
+            return False, '测试失败: %s' % (str(e)[:120],)
+    return False, '测试失败: 字段重试次数用尽'
 
 
 def _attach_fallback_probe(resp_obj, primary_model, fallbacks, api_url, headers, timeout):
@@ -1102,13 +1114,33 @@ def _probe_chat_model_availability(api_url, headers, models, timeout=8, max_work
         }
         req = _ur.Request(api_url, data=_jsonp.dumps(payload).encode('utf-8'), headers=hdrs)
         with _ur.urlopen(req, timeout=max(3, int(timeout or 8))) as resp:
-            resp.read()
+            raw = resp.read()
+        # 部分网关 HTTP 200 但正文是 {"error": ...}（与 magpie 防「200 但流内报错」同类）
+        try:
+            data = _jsonp.loads(raw.decode('utf-8'))
+        except Exception:
+            return None
+        if isinstance(data, dict):
+            err = data.get('error')
+            if err and not data.get('choices'):
+                return _jsonp.dumps(err, ensure_ascii=False)[:400]
+        return None
 
     def probe(model):
         token_field = 'max_tokens'
         for attempt in range(2):
             try:
-                probe_once(model, token_field)
+                err_body = probe_once(model, token_field)
+                if err_body:
+                    low = err_body.lower()
+                    if attempt == 0 and 'max_completion_tokens' in low:
+                        token_field = 'max_completion_tokens'
+                        continue
+                    if ('modelnotopen' in low or 'invalidendpointormodel' in low
+                            or 'model is unavailable' in low or 'model_not_found' in low
+                            or 'does not exist' in low or 'not exist' in low or 'not found' in low):
+                        return model, 'inactive'
+                    return model, 'unknown'
                 return model, 'active'
             except _ue.HTTPError as e:
                 body = e.read().decode('utf-8', errors='replace')[:400] if hasattr(e, 'read') else ''

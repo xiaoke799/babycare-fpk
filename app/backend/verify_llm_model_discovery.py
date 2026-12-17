@@ -196,6 +196,22 @@ def fake_urlopen(req, timeout=None):
         return _Resp(json.dumps({"models": [{"name": "kimi-k3"}, {"name": "kimi-k2"}]}).encode())
     if "/empty/" in url:
         return _Resp(json.dumps({}).encode())
+    if "/flaky/" in url:
+        if url.rstrip("/").endswith("/models"):
+            return _Resp(json.dumps({"data": [{"id": "fast-ok"}, {"id": "dead-404"},
+                                              {"id": "body-err"}, {"id": "slow-timeout"}]}).encode())
+        body = json.loads((req.data or b"{}").decode("utf-8"))
+        m = body.get("model")
+        if m == "fast-ok":
+            return _Resp(json.dumps({"choices": [{"message": {"content": "Hi"}}]}).encode())
+        if m == "body-err":
+            # HTTP 200 但正文是 error（网关常见假成功），必须判不可用而不是 active
+            return _Resp(json.dumps({"error": {"code": "ModelNotOpen", "message": "not activated"}}).encode())
+        if m == "slow-timeout":
+            raise urllib.error.URLError("timed out")
+        raise urllib.error.HTTPError(
+            url, 404, "Not Found", {},
+            io.BytesIO(json.dumps({"error": {"code": "ModelNotOpen"}}).encode()))
     if "ark.cn-beijing.volces.com" in url:
         if url.rstrip("/").endswith("/models"):
             return _Resp(json.dumps(ARK_LIST).encode())
@@ -294,6 +310,15 @@ chk("D16 只把已开通的模型写进 discovered_models",
     == ["doubao-seed-2-2-turbo-261215", "deepseek-v4-flash-ga-260731"],
     LLM.get("discovered_models"))
 
+# 实测只隐藏「明确不可用」的；超时等未知结果必须保留，不能因为同批有可用模型就把慢模型误删
+d_flaky = post_models({"provider": "custom", "api_url": "https://api.example.com/flaky/v1/chat/completions",
+                       "api_key": "sk-x"}).get_json()
+chk("D17 探测超时/未知的模型保留；HTTP 404 与 200 正文 error 的明确不可用都隐藏",
+    d_flaky.get("models") == ["fast-ok", "slow-timeout"]
+    and d_flaky.get("hidden_unavailable_count") == 2
+    and d_flaky.get("all_models") == ["fast-ok", "dead-404", "body-err", "slow-timeout"],
+    d_flaky)
+
 # SSRF：恢复真实白名单再打一次元数据地址
 ai_bp._is_safe_url = _orig_safe
 r_ssrf = post_models({"provider": "openai", "api_url": "http://169.254.169.254/v1/chat/completions"})
@@ -322,6 +347,14 @@ chk("F4 模型被后端回落时必须提示（不能静默换模型）",
     "不在厂商清单里，已改为" in appjs)
 chk("F5 获取到厂商清单后下拉以厂商清单为准（不混入内置未开通模型）",
     "if (!(llmDiscoveredModels || []).length)" in appjs)
+chk("F6 「从厂商获取」单独延长请求超时（实测几十个模型时不被前端 30s 默认超时打断）",
+    "timeout: 120000" in appjs and "timeout: requestTimeout" in appjs
+    and "fetchWithTimeout(fullUrl, mergedOpts, timeoutMs)" in appjs)
+chk("F7 提示语对通用厂商说「实测可用」而不是「已开通」",
+    "已实测可用 " in appjs)
+chk("F8 自定义模型标签渲染前转义（模型名来自用户/厂商，防 XSS）",
+    "const safeModel = escapeHtml(model);" in appjs
+    and '<span class="llm-custom-model-name">${safeModel}</span>' in appjs)
 
 urllib.request.urlopen = _orig_urlopen
 ai_bp._is_safe_url = _orig_safe

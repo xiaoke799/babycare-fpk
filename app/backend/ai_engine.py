@@ -3594,6 +3594,36 @@ def llm_trace(trace_id, step, msg) -> None:
         pass
 
 
+def _adjust_chat_payload_for_provider(payload, err_body):
+    """按厂商 400 报错提示调整请求体（参照 magpie WithTokenField / 温度降级）。
+
+    新一代 OpenAI 推理模型与部分兼容网关会拒绝旧字段：
+      - 「Unsupported parameter: 'max_tokens' ... Use 'max_completion_tokens' instead」
+        → max_tokens 改名 max_completion_tokens；
+      - 「'temperature' does not support 0.7 ... Only the default (1) value is supported」
+        → 去掉 temperature 用默认值。
+    只在报错明确指向这些字段时调整，返回新 dict；无需调整返回 None（不盲目重试）。
+    """
+    if not isinstance(payload, dict) or not err_body:
+        return None
+    low = str(err_body).lower()
+    new = dict(payload)
+    changed = False
+    if ('max_tokens' in new and 'max_completion_tokens' in low
+            and ('unsupported' in low or 'not supported' in low
+                 or 'instead' in low or 'use ' in low)):
+        new['max_completion_tokens'] = new.pop('max_tokens')
+        changed = True
+    if ('temperature' in new and 'temperature' in low
+            and ('unsupported' in low or 'not support' in low
+                 or 'only the default' in low or 'does not support' in low)):
+        new.pop('temperature', None)
+        changed = True
+    if not changed or new == payload:
+        return None
+    return new
+
+
 def _post_chat_json(url, payload, headers, trace_id=None, tag=''):
     """统一的 chat/completions HTTP 往返 —— **四条调用路径共用这一份**。
 
@@ -3612,62 +3642,74 @@ def _post_chat_json(url, payload, headers, trace_id=None, tag=''):
     返回 (ok, parsed_json)。失败时已写好 _set_last_llm_error 并留 trace。
     """
     _set_last_llm_error('')          # 本次尝试的结果才是权威，别让陈年原因留上面
-    _t0 = time.time()
     prefix = ('%s ' % tag) if tag else ''
-    if trace_id:
-        # max_tokens 的落脚点随厂商而异：openai 兼容在顶层，ollama 在
-        # options.num_predict。只读顶层会让 ollama 路径的 trace 永远显示 None。
-        _mt = payload.get('max_tokens')
-        if _mt is None:
-            _mt = (payload.get('options') or {}).get('num_predict')
-        llm_trace(trace_id, '⑤', '%sPOST %s model=%s max_tokens=%s timeout=%ss'
-                  % (prefix, url[:120], payload.get('model'),
-                     _mt, _effective_timeout()))
-    try:
-        req = urllib.request.Request(
-            url, data=json.dumps(payload).encode('utf-8'), headers=headers)
-        with _utils.urlopen_bound(req, timeout=_effective_timeout()) as resp:
-            result = json.loads(resp.read().decode('utf-8'))
-    except urllib.error.HTTPError as he:
-        # 最常见也最该被看清的一类：401(密钥) / 404(地址或模型) / 429(限流) / 5xx(厂商侧)
-        body = ''
+    attempt_payload = payload
+    for attempt in range(3):
+        _t0 = time.time()
+        if trace_id:
+            _mt = attempt_payload.get('max_tokens')
+            if _mt is None:
+                _mt = attempt_payload.get('max_completion_tokens')
+            if _mt is None:
+                _mt = (attempt_payload.get('options') or {}).get('num_predict')
+            llm_trace(trace_id, '⑤', '%s%sPOST %s model=%s max_tokens=%s timeout=%ss'
+                      % (prefix, ('重试%d ' % attempt) if attempt else '',
+                         url[:120], attempt_payload.get('model'),
+                         _mt, _effective_timeout()))
         try:
-            body = he.read().decode('utf-8', errors='replace')[:300]
-        except Exception:
-            pass
-        _set_last_llm_error('HTTP %s: %s' % (he.code, body))
-        if trace_id:
-            llm_trace(trace_id, '⑥', '%sHTTP 错误 status=%s 耗时=%dms body=%s'
-                      % (prefix, he.code, (time.time() - _t0) * 1000, body))
-        return False, None
-    except urllib.error.URLError as ue:
-        # 连不上 / DNS / 超时 —— 区分「NAS 出不了网」与「密钥问题」的关键证据
-        _set_last_llm_error('网络不可达: %s' % (getattr(ue, 'reason', ue),))
-        if trace_id:
-            llm_trace(trace_id, '⑥',
-                      '%s网络不可达 耗时=%dms reason=%s（服务未启动 / 端口不对 / 出网被挡？）'
-                      % (prefix, (time.time() - _t0) * 1000, getattr(ue, 'reason', ue)))
-        return False, None
-    except (TimeoutError, OSError) as te:
-        _set_last_llm_error('超时/连接异常: %s' % (te,))
-        if trace_id:
-            llm_trace(trace_id, '⑥', '%s超时/连接异常 耗时=%dms %s: %s'
-                      % (prefix, (time.time() - _t0) * 1000, type(te).__name__, te))
-        return False, None
-    except Exception as exc:
-        # 响应不是合法 JSON 之类：以前会冒到 call_llm 最外层 except，
-        # 现在就地归类，顺带保证工具分支也一定有原因可展示。
-        _set_last_llm_error('%s: %s' % (type(exc).__name__, exc))
-        if trace_id:
-            llm_trace(trace_id, '⑥', '%s异常 %s: %s'
-                      % (prefix, type(exc).__name__, str(exc)[:160]))
-        return False, None
+            req = urllib.request.Request(
+                url, data=json.dumps(attempt_payload).encode('utf-8'), headers=headers)
+            with _utils.urlopen_bound(req, timeout=_effective_timeout()) as resp:
+                result = json.loads(resp.read().decode('utf-8'))
+        except urllib.error.HTTPError as he:
+            # 最常见也最该被看清的一类：401(密钥) / 404(地址或模型) / 429(限流) / 5xx(厂商侧)
+            body = ''
+            try:
+                body = he.read().decode('utf-8', errors='replace')[:300]
+            except Exception:
+                pass
+            if he.code == 400 and attempt < 2:
+                adjusted = _adjust_chat_payload_for_provider(attempt_payload, body)
+                if adjusted is not None:
+                    if trace_id:
+                        llm_trace(trace_id, '⑥b', '%sHTTP 400 字段不兼容，按厂商提示调整后重试'
+                                  % prefix)
+                    attempt_payload = adjusted
+                    continue
+            _set_last_llm_error('HTTP %s: %s' % (he.code, body))
+            if trace_id:
+                llm_trace(trace_id, '⑥', '%sHTTP 错误 status=%s 耗时=%dms body=%s'
+                          % (prefix, he.code, (time.time() - _t0) * 1000, body))
+            return False, None
+        except urllib.error.URLError as ue:
+            # 连不上 / DNS / 超时 —— 区分「NAS 出不了网」与「密钥问题」的关键证据
+            _set_last_llm_error('网络不可达: %s' % (getattr(ue, 'reason', ue),))
+            if trace_id:
+                llm_trace(trace_id, '⑥',
+                          '%s网络不可达 耗时=%dms reason=%s（服务未启动 / 端口不对 / 出网被挡？）'
+                          % (prefix, (time.time() - _t0) * 1000, getattr(ue, 'reason', ue)))
+            return False, None
+        except (TimeoutError, OSError) as te:
+            _set_last_llm_error('超时/连接异常: %s' % (te,))
+            if trace_id:
+                llm_trace(trace_id, '⑥', '%s超时/连接异常 耗时=%dms %s: %s'
+                          % (prefix, (time.time() - _t0) * 1000, type(te).__name__, te))
+            return False, None
+        except Exception as exc:
+            # 响应不是合法 JSON 之类：以前会冒到 call_llm 最外层 except，
+            # 现在就地归类，顺带保证工具分支也一定有原因可展示。
+            _set_last_llm_error('%s: %s' % (type(exc).__name__, exc))
+            if trace_id:
+                llm_trace(trace_id, '⑥', '%s异常 %s: %s'
+                          % (prefix, type(exc).__name__, str(exc)[:160]))
+            return False, None
 
-    if trace_id:
-        llm_trace(trace_id, '⑥', '%sHTTP 200 耗时=%dms 响应键=%s'
-                  % (prefix, (time.time() - _t0) * 1000,
-                     ','.join(list(result.keys())[:6])))
-    return True, result
+        if trace_id:
+            llm_trace(trace_id, '⑥', '%sHTTP 200 耗时=%dms 响应键=%s'
+                      % (prefix, (time.time() - _t0) * 1000,
+                         ','.join(list(result.keys())[:6])))
+        return True, result
+    return False, None
 
 
 def _check_llm_url(url, trace_id=None):

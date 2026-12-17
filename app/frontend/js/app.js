@@ -276,7 +276,11 @@ function api(url, options = {}) {
     const defaultOptions = {
         headers: { 'Content-Type': 'application/json' }
     };
-    const mergedOpts = { ...defaultOptions, ...options };
+    // 单次请求可传 timeout（毫秒）覆盖默认 30s：厂商模型实测要并发探测几十个模型，30s 不够
+    const { timeout: requestTimeout, ...requestOptions } = options || {};
+    const mergedOpts = { ...defaultOptions, ...requestOptions };
+    const timeoutMs = (Number.isFinite(Number(requestTimeout)) && Number(requestTimeout) > 0)
+        ? Number(requestTimeout) : _apiConfig.timeout;
 
     // 包装超时逻辑
     const fetchWithTimeout = (fetchUrl, fetchOpts, timeoutMs) => {
@@ -287,7 +291,7 @@ function api(url, options = {}) {
     };
 
     const doFetch = (retryCount = 0) =>
-        fetchWithTimeout(fullUrl, mergedOpts, _apiConfig.timeout)
+        fetchWithTimeout(fullUrl, mergedOpts, timeoutMs)
             .then(async res => {
                 let data = null;
                 const contentType = res.headers?.get?.('content-type') || '';
@@ -9282,6 +9286,8 @@ function fetchLLMModels() {
 
     api('/api/ai/llm/models', {
         method: 'POST',
+        // 后端要对清单里的模型逐个发最小请求实测可用性，几十个模型可能超过默认 30s
+        timeout: 120000,
         body: JSON.stringify({
             provider: providerId,
             api_url: document.getElementById('llmApiUrl')?.value || '',
@@ -9296,9 +9302,9 @@ function fetchLLMModels() {
             llmDiscoveredModels = models;
             rebuildModelOptions(providerId, document.getElementById('llmModel')?.value || '');
             if (hint) {
-                hint.textContent = (res.availability_filtered ? '已开通 ' : '厂商清单 ') + models.length + ' 个'
+                hint.textContent = (res.availability_filtered ? '已实测可用 ' : '厂商清单 ') + models.length + ' 个'
                     + ((res.hidden_unavailable_count || res.filtered_count)
-                        ? '（已隐藏 ' + (res.hidden_unavailable_count || 0) + ' 个未开通/不可用模型'
+                        ? '（已隐藏 ' + (res.hidden_unavailable_count || 0) + ' 个不可用/未开通模型'
                           + (res.filtered_count ? '，另滤掉 ' + res.filtered_count + ' 个非对话模型' : '') + '）'
                         : '');
             }
@@ -9800,9 +9806,11 @@ function renderCustomModelTags(providerId) {
     currentCustomModels.forEach(model => {
         const tag = document.createElement('span');
         tag.className = 'llm-custom-model-tag';
+        // 自定义模型名可能来自用户输入或厂商 /models，写进 innerHTML / data-* 前必须转义
+        const safeModel = escapeHtml(model);
         tag.innerHTML = `
-            <span class="llm-custom-model-name">${model}</span>
-            <button type="button" class="llm-custom-model-remove" data-model="${model}" title="移除">×</button>
+            <span class="llm-custom-model-name">${safeModel}</span>
+            <button type="button" class="llm-custom-model-remove" data-model="${safeModel}" title="移除">×</button>
         `;
         tagsContainer.appendChild(tag);
     });

@@ -82,6 +82,15 @@ def fake_urlopen(req, timeout=None):
     m = payload.get("model", "")
     if m in DEAD:
         raise urllib.error.URLError("timed out")
+    if m == "reasoning-model":
+        # 模拟 OpenAI 推理系模型：拒绝 max_tokens 与非默认 temperature
+        bad = ("max_tokens" in payload) or ("temperature" in payload)
+        if bad:
+            raise urllib.error.HTTPError(
+                req.full_url, 400, "Bad Request", {},
+                io.BytesIO(b'{"error":{"message":"Unsupported parameter: max_tokens. '
+                           b'Use max_completion_tokens instead. temperature does not support 0.7"}}'))
+        return _Resp(json.dumps({"choices": [{"message": {"content": "OK"}}]}).encode())
     if m in BAD404:
         raise urllib.error.HTTPError(req.full_url, 404, "Not Found", {},
                                      io.BytesIO(b'{"error":"model not found"}'))
@@ -106,6 +115,47 @@ ok, msg = _probe_chat_model(API, H, "backup-dead", 5)
 chk("B3 连不上 → 失败且说明原因", (not ok) and "连接失败" in msg, (ok, msg))
 ok, msg = _probe_chat_model(API, H, "unknown-model", 5)
 chk("B4 choices 为空 → 判失败（不冒充可用）", not ok, (ok, msg))
+
+# 新一代 OpenAI 推理模型（o 系列 / gpt-5）拒收 max_tokens 与非默认 temperature：
+# 连接测试必须按 400 提示自动换 max_completion_tokens 并去掉 temperature 重试（学 magpie）。
+ok, msg = _probe_chat_model(API, H, "reasoning-model", 5)
+chk("B5 400 提示换 max_completion_tokens：连接测试自动改字段重试并成功", ok, (ok, msg))
+
+from ai_engine import _adjust_chat_payload_for_provider, _post_chat_json, _utils  # noqa: E402
+adj = _adjust_chat_payload_for_provider(
+    {"model": "m", "max_tokens": 100, "temperature": 0.7},
+    "Unsupported parameter: max_tokens. Use max_completion_tokens instead; temperature does not support 0.7")
+chk("B6 字段调整函数：max_tokens→max_completion_tokens 且去掉 temperature",
+    adj == {"model": "m", "max_completion_tokens": 100}, adj)
+chk("B7 不相关 400 提示不盲目改请求体",
+    _adjust_chat_payload_for_provider({"model": "m", "max_tokens": 100}, "bad model name") is None)
+
+_seen_payloads = []
+_orig_bound = _utils.urlopen_bound
+
+
+def _fake_bound(req, timeout=None):
+    body = json.loads(req.data.decode("utf-8"))
+    _seen_payloads.append(body)
+    if "max_tokens" in body or "temperature" in body:
+        raise urllib.error.HTTPError(
+            req.full_url, 400, "Bad Request", {},
+            io.BytesIO(b'{"error":{"message":"Unsupported parameter: max_tokens; '
+                       b'Use max_completion_tokens instead. temperature does not support 0.7"}}'))
+    return _Resp(json.dumps({"choices": [{"message": {"content": "OK"}}]}).encode())
+
+
+_utils.urlopen_bound = _fake_bound
+try:
+    ok2, res2 = _post_chat_json(API, {"model": "m", "temperature": 0.7, "max_tokens": 100,
+                                      "messages": [{"role": "user", "content": "hi"}]}, H)
+finally:
+    _utils.urlopen_bound = _orig_bound
+chk("B8 共用 _post_chat_json 也自动重试（聊天与工具分支同源生效）",
+    ok2 and bool(res2 and res2.get("choices")) and len(_seen_payloads) == 2
+    and "max_tokens" not in _seen_payloads[-1] and "temperature" not in _seen_payloads[-1]
+    and _seen_payloads[-1].get("max_completion_tokens") == 100,
+    (ok2, _seen_payloads))
 
 # ---------- C/D 备用链 ----------
 obj = {"success": True, "message": "连接成功！"}

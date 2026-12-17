@@ -189,9 +189,11 @@ check("B10 没有生长记录时 latest_growth 是 None（不是空字典冒充�
 # ---------------------------------------------------------------------------
 print("C. 行为：照护的「上次xxx」看全时段，次数只看窗口")
 
+_care_ts = {}
 for et, hours, amt in (("bath", 240, None), ("water", 2, 120), ("massage", 72, None)):
+    _care_ts[et] = ts(hours)
     db.execute("INSERT INTO care_events (baby_id, event_type, start_time, amount) VALUES (?,?,?,?)",
-               (B1, et, ts(hours), amt))
+               (B1, et, _care_ts[et], amt))
 db.commit()
 
 care = T._TOOL_RUNNERS["analyze_baby_data"]({"days": 7}, conn, B1).get("care") or {}
@@ -213,8 +215,8 @@ check("C6 last_time_scope 明说次数算窗口、最近一次算全时段",
       "最近 7 天" in (care.get("last_time_scope") or "")
       and "全时段" in (care.get("last_time_scope") or ""), care.get("last_time_scope"))
 check("C7 每个类型取的是 MAX(start_time)（喝水 2 小时前最新）",
-      (care.get("last_time_by_type") or {}).get("water", "").startswith(d(0)),
-      care.get("last_time_by_type"))
+      (care.get("last_time_by_type") or {}).get("water") == _care_ts["water"],
+      (care.get("last_time_by_type"), _care_ts["water"]))
 
 care30 = T._TOOL_RUNNERS["analyze_baby_data"]({"days": 30}, conn, B1).get("care") or {}
 check("C8 days=30 时 10 天前的洗澡进入窗口计数（窗口参数仍然生效）",
