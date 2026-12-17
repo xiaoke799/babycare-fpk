@@ -56,6 +56,8 @@ PAIRS = [
     # 图片也要比对：漏进包就是真机上破图（界面上不报错，只是没图）
     ("frontend/images/qr-wechat.png", "app/frontend/images/qr-wechat.png"),
     ("frontend/images/qr-alipay.png", "app/frontend/images/qr-alipay.png"),
+    # 许可合规：第三方声明（NOTICE）必须真的在包里（fnpack 会丢根级 NOTICE，靠构建脚本放进 app 载荷）
+    ("NOTICE", "NOTICE"),
 ]
 
 # 本次改动的特征串：(描述, 包内文件, 必须出现的子串)
