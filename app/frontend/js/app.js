@@ -10017,8 +10017,11 @@ function testLLMConnection() {
                 const fbResults = res.fallback_results || [];
                 const fbBad = fbResults.filter(r => !r.ok);
                 if (fbResults.length) {
+                    // 后端 _attach_fallback_probe 已把「备用模型不可用: ...」拼进 message，
+                    // 这里再拼一次会让提示重复一长串；只在 message 没带时补。
+                    const msgHasFbBad = fbBad.length && (res.message || '').includes('备用模型不可用');
                     detail += fbBad.length
-                        ? ` | 备用模型不可用: ${fbBad.map(r => r.model + '(' + r.message + ')').join('; ')}`
+                        ? (msgHasFbBad ? '' : ` | 备用模型不可用: ${fbBad.map(r => r.model + '(' + r.message + ')').join('; ')}`)
                         : ` | 备用模型 ${fbResults.length} 个均可连接`;
                     if (fbBad.length && !catalogStale) {
                         testResult.className = 'llm-test-result warning';

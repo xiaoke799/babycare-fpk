@@ -264,6 +264,19 @@ try:
         d_ok.get("success") is True and d_ok.get("model_ok") is True
         and d_ok.get("available_models") == ARK_ACTIVE, d_ok)
 
+    # D8：账号只开通了非内置模型时，raw 厂商清单里仍有内置名，不算「内置清单过期」
+    _old_active = list(ARK_ACTIVE)
+    ARK_ACTIVE[:] = ["deepseek-v4-flash-ga-260731"]
+    try:
+        r_alt = post_test({"provider": "doubao", "api_key": "sk-ark-gate-key",
+                           "model": "deepseek-v4-flash-ga-260731", "timeout": 5})
+        d_alt = r_alt.get_json() or {}
+        chk("D8 方舟内置模型仅未开通（厂商清单仍存在）不误报「内置清单已过期」",
+            d_alt.get("success") is True and d_alt.get("catalog_stale") is not True
+            and "coze-2-2-turbo-261215" not in (d_alt.get("stale_models") or []), d_alt)
+    finally:
+        ARK_ACTIVE[:] = _old_active
+
     r_fb = post_test({"provider": "doubao", "api_key": "sk-ark-gate-key",
                       "model": "doubao-seed-2-2-turbo-261215",
                       "fallback_models": ["coze-2-2-turbo-261215"], "timeout": 5})
@@ -290,6 +303,8 @@ chk("E3 标题用后端给的 error_title（如「该模型未在账号开通」
     "res.error_title" in test_branch)
 chk("E4 展示可用模型清单（本账号已开通可用）",
     "本账号已开通可用" in test_branch)
+chk("E5 后端 message 已带「备用模型不可用」时前端不再重复拼一遍",
+    "msgHasFbBad" in test_branch and "res.message || '').includes('备用模型不可用')" in test_branch)
 
 # ---------- F 方舟模板提示 ----------
 hint = PROVIDER_TEMPLATES["doubao"].get("model_hint", "")

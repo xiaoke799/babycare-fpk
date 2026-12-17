@@ -27,13 +27,18 @@ case "$(printf '%s' "$DATA_ACTION" | tr 'A-Z' 'a-z')" in
     delete|remove|clear|purge)
         echo "正在删除所有数据（含 AI/API 配置与加密密钥）..."
         # 安全护栏：绝不操作空路径、根目录或明显过短的路径
-        if [ -n "$DATA_DIR" ] && [ "$DATA_DIR" != "/" ] && [ "${#DATA_DIR}" -gt 12 ] && [ -d "$DATA_DIR" ]; then
-            # 清空目录内所有内容（包括隐藏文件、未知的新版数据文件），保留目录本身给平台管理
-            for _item in "$DATA_DIR"/* "$DATA_DIR"/.[!.]* "$DATA_DIR"/..?*; do
-                [ -e "$_item" ] || [ -L "$_item" ] || continue
-                rm -rf -- "$_item" 2>/dev/null
-            done
-            echo "所有数据已永久删除（宝宝记录 + AI/API 配置与密钥）；重新安装后需要重新配置。"
+        if [ -n "$DATA_DIR" ] && [ "$DATA_DIR" != "/" ] && [ "${#DATA_DIR}" -gt 12 ]; then
+            if [ -d "$DATA_DIR" ]; then
+                # 清空目录内所有内容（包括隐藏文件、未知的新版数据文件），保留目录本身给平台管理
+                for _item in "$DATA_DIR"/* "$DATA_DIR"/.[!.]* "$DATA_DIR"/..?*; do
+                    [ -e "$_item" ] || [ -L "$_item" ] || continue
+                    rm -rf -- "$_item" 2>/dev/null
+                done
+                echo "所有数据已永久删除（宝宝记录 + AI/API 配置与密钥）；重新安装后需要重新配置。"
+            else
+                # 数据目录本来就不存在（如装完没启动/之前已清空），卸载应正常完成而不是报错
+                echo "数据目录不存在，无需删除；重新安装后需要重新配置。"
+            fi
         else
             echo "错误：数据目录无效，已中止删除以避免误删。DATA_DIR=${DATA_DIR}" >&2
             exit 1

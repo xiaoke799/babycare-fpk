@@ -192,6 +192,18 @@ chk("C4 卸载删除数据：回调返回 0 且说明记录与 API 配置/密钥
 chk("C5 卸载删除数据：整个数据目录清空（含隐藏文件、secrets、备份、日志、未知文件）",
     os.path.isdir(_TMP_DEL) and os.listdir(_TMP_DEL) == [], os.listdir(_TMP_DEL))
 
+# C6：目录本来不存在（装完没启动/之前已清空）时，删除数据卸载也应成功，不能报错
+_TMP_MISSING = TMP + "_missing_dir"
+shutil.rmtree(_TMP_MISSING, ignore_errors=True)
+_missing_res = subprocess.run(
+    ["bash", "-c", "TRIM_PKGVAR=%s data_action=delete bash cmd/uninstall_callback"
+     % wsl_path(_TMP_MISSING)],
+    cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60)
+out_missing = _missing_res.stdout.decode("utf-8", "replace")
+chk("C6 删除数据时目录本不存在：幂等返回 0 并说明无需删除（不把卸载报成失败）",
+    _missing_res.returncode == 0 and "无需删除" in out_missing
+    and "需要重新配置" in out_missing, (out_missing, _missing_res.returncode))
+
 # ---------- D 删除数据后重装：需要重新配置 ----------
 st_after_del = fresh_status(_TMP_DEL)
 chk("D1 删除数据后全新启动：api_key_configured=False（确实从头配置）",

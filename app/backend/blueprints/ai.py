@@ -1350,9 +1350,12 @@ def ai_llm_test():
         # 50 个大半不是聊天模型）。给用户看的「可用模型」以及要写进 discovered_models 的，
         # 都只留能聊天的 —— 与「从厂商获取」端点同一把 filter_chat_models。
         raw_available = _list_remote_models(api_url, headers, timeout_val)
-        available = filter_chat_models(raw_available) if raw_available else []
+        catalog_models = filter_chat_models(raw_available) if raw_available else []
+        available = list(catalog_models)
         # 方舟 /models 不区分账号是否开通：测试连接里展示/回灌的「可用模型」也只留已开通的，
         # 否则提示里会给出 30 个未开通的模型，用户照着选还是 404 ModelNotOpen。
+        # 注意：判断「内置清单是否过期」要对照 catalog_models（厂商清单），
+        # 不能对照账号已开通的 available，否则没开通内置默认模型会被误报成「厂商已无」。
         if available and _is_ark_endpoint(provider, api_url):
             _ark_active, _ark_inactive, _ark_unknown = _probe_chat_model_availability(
                 api_url, headers, available, timeout=min(timeout_val, 8))
@@ -1418,15 +1421,16 @@ def ai_llm_test():
             # 判据：厂商清单里**一个内置模型名都对不上** ⇒ 清单整体过期（强信号）。
             # 部分对不上只提示、不判失败（厂商保留旧别名是常见做法）。
             builtin = [m for m in (template.get('models') or []) if isinstance(m, str) and m.strip()]
-            if available and builtin:
-                hit = [m for m in builtin if m in available]
-                stale = [m for m in builtin if m not in available]
+            # 用厂商原始聊天清单判断过期；方舟账号未开通的模型仍在厂商清单里，不算过期
+            if catalog_models and builtin:
+                hit = [m for m in builtin if m in catalog_models]
+                stale = [m for m in builtin if m not in catalog_models]
                 if not hit:
                     resp_obj['catalog_stale'] = True
                     resp_obj['stale_models'] = stale[:20]
                     resp_obj['message'] = (
                         '连接成功，但内置模型清单已过期：本应用内置的 %d 个模型名在厂商当前清单里'
-                        '一个都找不到。已自动获取该厂商现在可用的 %d 个模型并填入下拉框：%s。'
+                        '一个都找不到。已自动获取该厂商现在账号可用的 %d 个模型并填入下拉框：%s。'
                         '请重新选择模型后保存。'
                         % (len(builtin), len(available), ', '.join(available[:10]))
                     )
