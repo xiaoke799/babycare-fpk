@@ -14,6 +14,7 @@
 """
 import os
 import shutil
+import socket
 import sys
 
 SKIP_CODE = 77
@@ -79,3 +80,22 @@ def require_browser(gate):
     if not browser:
         skip('%s 需要 Chromium 系浏览器（Edge/Chrome），本机没找到' % gate)
     return browser
+
+
+def pick_port(preferred):
+    """优先用写好的端口，被占了就换系统分配的临时端口。
+
+    依据：云主机上 127.0.0.1:18081 被别的服务（gost 代理）听着，门禁直接判红
+    「端口被占用」——那是环境问题，不是页面渲染坏了。CI 容器里谁在听什么端口
+    更没法预期，所以固定端口只能当「偏好」而不是「要求」。
+    """
+    for candidate in (preferred, 0):
+        sock = socket.socket()
+        try:
+            sock.bind(('127.0.0.1', candidate))
+            return sock.getsockname()[1]
+        except OSError:
+            continue
+        finally:
+            sock.close()
+    return preferred

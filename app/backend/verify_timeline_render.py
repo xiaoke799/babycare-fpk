@@ -33,14 +33,14 @@ import threading
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
-from gate_env import SKIP_CODE, find_browser
+from gate_env import SKIP_CODE, find_browser, pick_port
 
 BACKEND = os.path.dirname(os.path.abspath(__file__))
 FRONTEND = os.path.abspath(os.path.join(BACKEND, "..", "frontend"))
 APP_PREFIX = "/app/babycare-fpk/"
 # 🔴 别用 8900~8999：Windows 的 excludedportrange 常整段保留给 Hyper-V/WSL，
 #    netstat 看不到监听但 bind 就是 EACCES（2026-12-12 实测 8917 中招）。
-PORT = 19092
+PORT = pick_port(19092)
 EDGE = find_browser()
 
 PASSED, FAILED = [], []

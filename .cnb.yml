@@ -4,50 +4,38 @@
 #   1. 任何人推上来 / 提 PR，都会跑全部门禁，红了就不该合；
 #   2. 先跑「同类问题排查」——它比单点门禁便宜，却能在第一时间指出
 #      「这个错在别的文件里还有几处」（详见 docs/质量门禁.md）；
-#   3. 环境缺失（比如容器里没有浏览器）记 SKIP，不记失败：
-#      被环境噪声打红的门禁，人很快就会当红灯是背景色。
+#   3. 环境缺失记 SKIP，不记失败：被环境噪声打红的门禁，人很快就会当红灯是背景色。
 #
-# 容器：python:3.12-slim + Debian 自带的 nodejs（门禁只用标准库与 vm/--check）。
-# 渲染类门禁（4 条）在容器里没有 Chromium，会以退出码 77 记 SKIP 并单独列出；
+# 为什么所有步骤挤在一个 stage 里：CNB 的每个 stage 是独立容器，上一 stage 里
+# apt/pip 装好的东西下一 stage 看不到。分 stage 看着清爽，实际第二步就没 node 了。
+#
+# 容器里没有 Chromium：4 条渲染门禁会以 77 记 SKIP 并单独列出。
 # 想在 CNB 上也跑它们，加装 chromium 并设 BABYCARE_BROWSER=/usr/bin/chromium。
 
 master:
   push:
     - stages:
-        - name: 环境准备
+        - name: 门禁
           image: python:3.12-slim
           script: |
             set -e
             apt-get update -qq
-            apt-get install -y -qq --no-install-recommends nodejs git > /dev/null
+            apt-get install -y -qq --no-install-recommends nodejs git ca-certificates > /dev/null
             python -V && node -v
             python -m pip install --quiet --disable-pip-version-check -r app/backend/requirements.txt
-
-        - name: 同类问题全库排查
-          image: python:3.12-slim
-          script: |
-            set -e
+            echo "=== 同类问题全库排查 ==="
             python app/backend/verify_class_sweep.py
-
-        - name: 全部门禁
-          image: python:3.12-slim
-          script: |
-            set -e
+            echo "=== 全部门禁 ==="
             python app/backend/run_gates.py --report gates_report.txt
 
   pull_request:
     - stages:
-        - name: 同类问题全库排查
+        - name: 门禁
           image: python:3.12-slim
           script: |
             set -e
             apt-get update -qq
-            apt-get install -y -qq --no-install-recommends nodejs git > /dev/null
+            apt-get install -y -qq --no-install-recommends nodejs git ca-certificates > /dev/null
             python -m pip install --quiet --disable-pip-version-check -r app/backend/requirements.txt
             python app/backend/verify_class_sweep.py
-
-        - name: 全部门禁
-          image: python:3.12-slim
-          script: |
-            set -e
             python app/backend/run_gates.py --report gates_report.txt

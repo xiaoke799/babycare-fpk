@@ -6,7 +6,20 @@ on:
   pull_request:
 
 jobs:
+  # 先跑 30 秒的同类排查：它给出的不是「红了」，而是「这个错还有几处」。
+  # 单独成 job 是为了让失败原因在 PR 列表里直接可读，不必展开全量日志。
+  sweep:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: 同类问题全库排查
+        run: python app/backend/verify_class_sweep.py
+
   gates:
+    needs: sweep
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -14,6 +27,8 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+          cache: pip
+          cache-dependency-path: app/backend/requirements.txt
 
       - uses: actions/setup-node@v4
         with:
@@ -22,9 +37,8 @@ jobs:
       - name: 安装依赖
         run: python -m pip install --disable-pip-version-check -r app/backend/requirements.txt
 
-      - name: 同类问题全库排查
-        run: python app/backend/verify_class_sweep.py
-
+      # ubuntu runner 自带 google-chrome，渲染类门禁会真的跑；
+      # 万一镜像变了没有浏览器，那 4 条会记 SKIP 并在汇总里列出来，不会假绿。
       - name: 全部门禁
         run: python app/backend/run_gates.py --report gates_report.txt
 

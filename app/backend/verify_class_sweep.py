@@ -20,6 +20,7 @@
     C4 私有工作目录、缓存、虚拟环境入库  曾把 AI 工作目录整目录提交并推上三个远端
     C5 门禁自身没有失败出口            只 print 不判红的门禁，看起来全绿其实没判据
     C6 版本号与交付包不一致            改了 manifest 却忘了重新打包，用户装到旧包
+    C7 门禁写死监听端口                云主机上端口被别的服务占着，门禁假红
 
 用法：
     python app/backend/verify_class_sweep.py            # 扫全部类
@@ -288,6 +289,24 @@ def digest(path):
     return sha.hexdigest()
 
 
+# ------------------------------------------- C7 门禁写死监听端口
+HARD_PORT = re.compile(r'^\s*PORT\s*=\s*[1-9]\d{3,4}\s*$', re.M)
+
+
+def rule_c7():
+    """要监听端口的门禁必须走 gate_env.pick_port()。依据：云主机上 18081 被别的服务占着。"""
+    hits = []
+    gate_dir = os.path.join(ROOT, 'app', 'backend')
+    for name in sorted(os.listdir(gate_dir)):
+        if not (name.startswith('verify_') and name.endswith('.py')):
+            continue
+        text = read_text(os.path.join(gate_dir, name))
+        for match in HARD_PORT.finditer(text):
+            line = text.count('\n', 0, match.start()) + 1
+            hits.append('app/backend/%s:%d  %s' % (name, line, match.group(0).strip()))
+    return hits
+
+
 RULES = [
     ('C1', '计时器用秒数自增 / 自减（灭屏后停走）', rule_c1),
     ('C2', '本机绝对路径写进代码 / 文档', rule_c2),
@@ -295,6 +314,7 @@ RULES = [
     ('C4', '私有工作目录 / 缓存 / 虚拟环境入库', rule_c4),
     ('C5', '门禁自身没有失败出口', rule_c5),
     ('C6', '版本号与交付包不一致', rule_c6),
+    ('C7', '门禁写死监听端口（被占用就假红）', rule_c7),
 ]
 
 
