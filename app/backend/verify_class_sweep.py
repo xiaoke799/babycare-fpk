@@ -197,14 +197,28 @@ def rule_c3():
 
 # --------------------------------------------------- C4 私有目录 / 缓存
 def rule_c4():
-    """私有工作目录、缓存、虚拟环境一律不进版本库。依据：曾整目录入库并推上三个远端。"""
+    """私有工作目录、缓存、虚拟环境一律不进版本库，名字也不许出现在任何文本里。
+
+    依据：曾整目录入库并推上三个远端；后来又有一条门禁的注释把项目私有路径
+    连名字一起写了进去——路径能改，名字散出去就收不回来了。
+    """
     hits = []
+    token = PRIVATE_DIRS[0]
     for path, rel in iter_files():
         parts = rel.split('/')
         for part in parts:
             if part in PRIVATE_DIRS:
                 hits.append('%s  <- 含私有/缓存目录 %s' % (rel, part))
                 break
+        else:
+            if rel == SELF_REL:
+                continue
+            if is_text(rel, os.path.basename(path)):
+                text = read_text(path)
+                low = text.lower()
+                if token in low:
+                    line = low.count('\n', 0, low.index(token)) + 1
+                    hits.append('%s:%d  <- 正文出现私有工作目录名' % (rel, line))
     return hits
 
 

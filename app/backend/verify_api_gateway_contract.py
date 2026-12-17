@@ -18,8 +18,8 @@
        出 method 时，还必须在允许的方法里（HEAD/OPTIONS 视为放行）；
     ④ 扫描条数下限 + 负向对照，防止解析器写废后「0 条失败」假绿。
 
-跑法（项目 venv）：
-    C:\\Users\\X\\.workbuddy\\binaries\\python\\envs\\babycare\\Scripts\\python.exe verify_api_gateway_contract.py
+跑法（用项目自己的 python）：
+    python app/backend/verify_api_gateway_contract.py
 """
 import os
 import re
