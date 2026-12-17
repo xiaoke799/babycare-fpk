@@ -379,6 +379,7 @@ def init_db():
             name TEXT NOT NULL,
             birthday TEXT NOT NULL,
             gender TEXT DEFAULT 'other',
+            birth_weight REAL DEFAULT NULL,
             due_date TEXT DEFAULT NULL,
             avatar TEXT DEFAULT '',
             created_at TEXT DEFAULT (datetime('now', 'localtime')),
@@ -1398,6 +1399,10 @@ def _run_migrations():
     _ensure_column('care_events', "substance TEXT DEFAULT ''")
     _ensure_column('diaper_records', 'stool_texture TEXT DEFAULT NULL')
     _ensure_column('diaper_records', 'stool_amount TEXT DEFAULT NULL')
+    # 出生体重（kg）：新生儿「是否回到出生体重」「出生以来日均增重」两条检查的起点。
+    # 没有它只能拿生日当天那条生长记录顶替，而多数家庭并不在出生当天称重 ——
+    # 于是「体重尚未回到出生体重」这条最关键的新生儿警示长期发不出来。
+    _ensure_column('babies', 'birth_weight REAL DEFAULT NULL')
     # 吸奶记录补左右侧计时列（由计时器按秒记录，支持双侧同时吸奶）
     _ensure_column('pumping_records', 'left_duration INTEGER DEFAULT NULL')
     _ensure_column('pumping_records', 'right_duration INTEGER DEFAULT NULL')

@@ -1,5 +1,8 @@
 # 构建输出
 *.fpk
+# 覆盖式打包留下的历史包（build_fpk.ps1 会把旧包改名成 *.fpk.prev-<时间戳>，体积不小）
+*.fpk.prev-*
+*.fpk.bak
 app.tgz
 .build_temp/
 

@@ -25,9 +25,32 @@ from sleep_utils import SLEEP_DAY_EXPR
 
 bp = Blueprint("sleep", __name__)
 
-# 自动判定小憩的时间区间：6:00–18:00 之间入睡算白天小睡
+# 记录里"结束早于开始"时，用来区分「跨夜」与「白天填反」的窗口。
+# 只防 10:00→09:00 这种明显填反；不拿来判小睡（见下方 nap_window）。
+FILL_ERROR_START_HOUR = 6
+FILL_ERROR_END_HOUR = 18
+
+# 小睡判定的默认窗口（拿不到月龄时使用）：6:00–18:00 之间入睡算白天小憩
 NAP_START_HOUR = 6
 NAP_END_HOUR = 18
+
+
+def nap_window(age_months=None):
+    """按年龄返回"睡着即小睡"的钟点窗口 (start_hour, end_hour)。
+
+    ⚠ 固定 6:00–18:00 的问题：0-6 月龄宝宝白天睡眠占比高、作息未成型，
+    18:30 的"黄昏觉"和 5:40 的"清晨觉"都会被判成夜觉 —— 于是"夜间睡眠"被虚增、
+    "夜醒次数"被虚减，BISQ 筛查跟着失真。
+    反过来，6 月龄以上已经收敛到 2 觉，18:30 之后入睡基本就是夜觉起点，
+    窗口若放宽到 19:00，会把真正的夜觉记成小睡，夜间总时长直接少一整段。
+
+    因此分两档，边界取 6 月龄（多数宝宝在 6-9 月龄完成 3 觉→2 觉的收敛）。
+    """
+    if age_months is None:
+        return (NAP_START_HOUR, NAP_END_HOUR)
+    if age_months < 6:
+        return (6, 19)   # 允许傍晚觉与清晨觉
+    return (8, 18)       # 夜间锁定 18:00 之后
 
 
 def _calc_duration(start_dt, end_dt):
@@ -48,24 +71,49 @@ def _calc_duration(start_dt, end_dt):
     if e < s:
         # 仅晚间入睡允许跨夜 +1 天。白天记录「结束早于开始」多半是填反了，
         # 若一律 +1 天会把 10:00–09:00 静默记成 23 小时睡眠。
-        if NAP_START_HOUR <= s.hour < NAP_END_HOUR:
+        if FILL_ERROR_START_HOUR <= s.hour < FILL_ERROR_END_HOUR:
             return None
         e += datetime.timedelta(days=1)
     return int((e - s).total_seconds() // 60)
 
 
-def _guess_is_nap(start_dt):
-    """没显式给 is_nap 时按入睡钟点猜：白天 6:00–18:00 入睡算小憩"""
+def _guess_is_nap(start_dt, age_months=None):
+    """没显式给 is_nap 时按入睡钟点猜（窗口按月龄分档，见 nap_window）"""
     if not start_dt:
         return None
     try:
         hour = datetime.datetime.strptime(start_dt[:19], "%Y-%m-%d %H:%M:%S").hour
     except (ValueError, TypeError):
         return None
-    return 1 if NAP_START_HOUR <= hour < NAP_END_HOUR else 0
+    lo, hi = nap_window(age_months)
+    return 1 if lo <= hour < hi else 0
 
 
-def _clean_sleep_payload(data, existing=None):
+def _baby_age_months(db, baby_id):
+    """宝宝当前**已满**月龄（整数，日历月口径）。取不到返回 None（nap_window 回默认窗口）。
+
+    不能再用 days/30.44：小睡窗口的分界是"满 6 个月"，而折算天数在 2、3 月出生的
+    孩子身上会差 1~3 天 —— 正好落在窗口分界那几天时，会把 17:30 的黄昏觉判成夜觉。
+    """
+    import growth_utils
+    try:
+        row = db.execute("SELECT birthday FROM babies WHERE id = ?", (baby_id,)).fetchone()
+    except Exception:
+        # 生日列缺失/表结构异常时不影响记录本身，只是退回默认小睡窗口
+        return None
+    if not row or not row["birthday"]:
+        return None
+    b = growth_utils.parse_date(row["birthday"])
+    if b is None:
+        return None
+    today = datetime.date.today()
+    if today < b:
+        return 0
+    months = growth_utils.age_months_floor(b, today)
+    return 0 if months is None else months
+
+
+def _clean_sleep_payload(data, existing=None, age_months=None):
     """归一化睡眠入参。返回 (clean_dict, error_message)。
 
     existing 非空表示「编辑」：本次没传的字段沿用原值，
@@ -126,7 +174,7 @@ def _clean_sleep_payload(data, existing=None):
     # 标的「小憩/夜觉」被猜成另一个值，200 保存成功但统计口径变了。
     is_nap = pick("is_nap")
     if is_nap is None:
-        is_nap = _guess_is_nap(start_time)
+        is_nap = _guess_is_nap(start_time, age_months)
     else:
         ok, is_nap, err = as_flag(is_nap, "白天小憩标记")
         if not ok:
@@ -145,11 +193,11 @@ def _clean_sleep_payload(data, existing=None):
 def add_sleep_record(baby_id):
     """添加睡眠记录"""
     data = json_body()
-    clean, err = _clean_sleep_payload(data)
+    db = get_db()
+    clean, err = _clean_sleep_payload(data, age_months=_baby_age_months(db, baby_id))
     if err:
         return jsonify({"success": False, "message": err}), 400
 
-    db = get_db()
     cur = db.execute(
         """INSERT INTO sleep_records (baby_id, start_time, end_time, duration_minutes, sleep_quality, is_nap, note, author)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
@@ -235,7 +283,9 @@ def update_sleep_record(baby_id, record_id):
     if not row:
         return jsonify({"success": False, "message": "记录不存在"}), 404
 
-    clean, err = _clean_sleep_payload(data, existing=dict(row))
+    clean, err = _clean_sleep_payload(
+        data, existing=dict(row), age_months=_baby_age_months(db, baby_id)
+    )
     if err:
         return jsonify({"success": False, "message": err}), 400
 

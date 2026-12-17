@@ -93,10 +93,24 @@ HTML = read('app/frontend/index.html')
 print('=== ① 静态接线 ===')
 
 
+def _query_records_block(src):
+    """只取 query_records 这一个工具的定义段。
+
+    以前判据直接在整个 ai_tools.py 里找字面量，后来给 query_records 加了
+    体温/用药/疫苗/吸奶四类后，那句「整段枚举字面量」还在**修改/删除**工具的定义里，
+    判据就变成了「只要改/删工具还有 care 就算过」——测错了对象。这里按工具切段。
+    """
+    seg = src.split('"name": "query_records"', 1)
+    if len(seg) < 2:
+        return ''
+    return seg[1].split('"name": "create_feeding_record"', 1)[0]
+
+
 def ai_static(src):
+    qblock = _query_records_block(src)
     return {
-        'query description 主文提到 care': 'health(健康/体温), care(' in src,
-        'query enum 含 care': '"enum": ["feeding", "sleep", "diaper", "growth", "health", "care"]' in src,
+        'query description 主文提到 care': 'care(日常照护' in qblock,
+        'query enum 含 care': '"care"' in qblock,
         'table_map 有 care→care_events': '"care": ("care_events", "start_time"),' in src,
         'analyze description 提照护': '生成包含生长、喂养、睡眠、日常照护' in src,
         'analyze 查 care_events': 'FROM care_events WHERE baby_id = ? AND start_time >= ?' in src,
@@ -347,6 +361,11 @@ ai_mut = AI.replace('"care": ("care_events", "start_time"),', '', 1)
 chk(ai_mut != AI, '对照：AI 的 care 映射行确实被抹掉')
 chk(not ai_static(ai_mut)['table_map 有 care→care_events'],
     '抹掉后 table_map 判据转红')
+
+# query_records 枚举里第一处 "care" 被抹掉后，枚举判据必须转红
+ai_mut2 = AI.replace('"care"', '', 1)
+chk(ai_mut2 != AI and not ai_static(ai_mut2)['query enum 含 care'],
+    '对照：抹掉 query 枚举里的 care 后判据转红')
 
 se_mut = SEARCH.replace('if q in v]', 'if False]', 1)
 chk(se_mut != SEARCH, '对照：search 的中文匹配行确实被抹掉')

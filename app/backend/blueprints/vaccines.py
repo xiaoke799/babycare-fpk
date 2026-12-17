@@ -144,37 +144,54 @@ _DATE_LABELS = {
 
 # ==================== 国家标准接种程序 ====================
 
-def _get_standard_vaccine_schedule():
-    """按出生后天数返回标准接种计划（**派生自权威常量**，勿在此再抄一份）。
+def _get_standard_vaccine_schedule(birthday=None):
+    """按出生日期取标准接种计划（**派生自权威常量**，勿在此再抄一份）。
 
-    ⚠ 疫苗表只有一个真值源：blueprints/health_records.py 的 VACCINE_SCHEDULE。
-    本文件此前在三个地方各存了一份（本函数、另一个内联函数、一个已删的死 helper），
-    三份已漂移 —— 脊灰在副本里拆成「灭活/减毒」而权威表统一叫「脊灰疫苗」；
-    日期若按「月龄 × 30.44」近似，3 岁会落成出生+1096 天，而权威表是精确的 1080 天。
-    本函数是**写路径**（/api/babies/<id>/vaccines/init 会把结果写进 vaccine_details），
-    漂移的直接后果是：点「生成疫苗计划」写进库的日期，与读接口显示的对不上。
+    ⚠ 疫苗表只有一个真值源：blueprints/health_records.py 的
+    VACCINE_SCHEDULE_2025 / VACCINE_SCHEDULE_2021（经 vaccine_schedule_for 选版本）。
+    本文件此前在三个地方各存了一份，三份已漂移 —— 脊灰在副本里拆成「灭活/减毒」
+    而权威表统一叫「脊灰疫苗」；日期按「月龄 × 30.44」近似会把 3 岁落成 +1096 天。
+    本函数是**写路径**（把结果写进 vaccine_details），漂移的后果是：
+    点「生成疫苗计划」写进库的日期，与读接口显示的对不上。
 
     返回键与旧实现保持一致（vaccine_name / vaccine_type / dose_number /
-    scheduled_days / note）。旧实现还带一个 category，但全仓无人消费、
-    vaccine_details 表也没有该列，故不再产出。
+    months / scheduled_days / scheduled_date / note），另外：
+    - `months` 是权威月龄时点；
+    - `scheduled_date` 是已按**日历月**算好的计划日（可能为 None，见下）。
+
+    birthday 为 None 时按当前最新程序（2025 版）返回，scheduled_date 为 None。
+    调用方若拿不到生日，必须自行判断 scheduled_date 为空并拒绝写入，
+    不要退回到 `birthday + timedelta(days=scheduled_days)` —— 那正是要废弃的旧口径。
     """
-    from blueprints.health_records import VACCINE_SCHEDULE
+    from blueprints.health_records import vaccine_schedule_for
     return [
         {
             'vaccine_name': v['name'],
             'vaccine_type': v['type'],
             'dose_number': v['dose'],
+            'months': v['months'],
             'scheduled_days': v['scheduled_days'],
+            'scheduled_date': v['scheduled_date'],
             'note': v.get('note', ''),
         }
-        for v in VACCINE_SCHEDULE
+        for v in vaccine_schedule_for(birthday)
     ]
 
 
 def _format_age_display(age_months):
-    """格式化月龄显示"""
-    if age_months < 1:
-        return f"{int(age_months * 30.44)}天"
+    """接种程序里的月龄展示（**只接受整数日历月**，如 months=0/1/2/18/48）。
+
+    ⚠ 不要再传「天数 / 30.44」这类折算小数（全仓第一轮已统一为日历月锚点）：
+      2 月出生的宝宝满 6 月龄是第 181 天，181/30.44 = 5.95 → 显示成「5月龄」；
+      4 岁整是第 1461 天，1461/30.44 = 47.99 → 显示成「3岁11月」。
+      接种记录对应的月龄一律用 growth_utils.age_months_days() 取
+      「已满 N 月 + D 天」，再交给 _format_age_md()。
+    ⚠ 0 月龄是「出生时」（乙肝第 1 剂、卡介苗），旧写法输出「0天」。
+    """
+    if age_months is None:
+        return ''
+    if age_months <= 0:
+        return '出生时'
     years = int(age_months // 12)
     months = int(age_months % 12)
     if years == 0:
@@ -184,17 +201,34 @@ def _format_age_display(age_months):
     return f"{years}岁{months}月"
 
 
+def _format_age_md(months, days):
+    """「已满 N 月 + D 天」的展示（时间线用）。
+
+    数据来自 growth_utils.age_months_days()—— 全仓唯一的月龄口径：
+    按日历月锚点比较，而不是天数 / 30.44（后者对月末出生、闰年都会偏）。
+    """
+    if months is None:
+        return ''
+    if months <= 0:
+        return '出生当天' if not days else f"{days}天"
+    return _format_age_display(months)
+
+
 def _compute_age_months(baby):
-    """根据宝宝生日计算当前月龄"""
+    """当前月龄（连续值，**仅供展示**：整数部分 = 已满日历月，小数 = 满月后的余天）。
+
+    ⚠ 任何判定一律用 growth_utils.age_months_floor()（整数日历月）；
+      这里的小数只给前端「x.x 月龄」用。旧实现是 (today-birthday)/30.44，
+      与日历月在月末出生时最多差近 1 个月。
+    """
     if not baby or not baby.get('birthday'):
         return 0
-    try:
-        birthday = datetime.datetime.strptime(baby['birthday'], '%Y-%m-%d').date()
-        today = datetime.date.today()
-        delta = (today - birthday).days
-        return delta / 30.44
-    except (ValueError, TypeError):
+    from growth_utils import age_months_days
+    md = age_months_days(baby['birthday'])
+    if not md:
         return 0
+    months, days = md
+    return months + days / 30.4375
 
 
 # ==================== API: 疫苗记录 CRUD ====================
@@ -259,12 +293,19 @@ def init_vaccine_schedule(baby_id):
     if existing > 0:
         return jsonify({'success': False, 'message': '已存在疫苗记录，不会覆盖'}), 400
 
-    birthday = datetime.datetime.strptime(baby['birthday'], '%Y-%m-%d').date()
-    schedule = _get_standard_vaccine_schedule()
+    try:
+        birthday = datetime.datetime.strptime(baby['birthday'], '%Y-%m-%d').date()
+    except (ValueError, TypeError):
+        return jsonify({'success': False, 'message': '宝宝出生日期无效'}), 400
+    # 程序版本与计划日都由 health_records.vaccine_schedule_for 统一给出
+    schedule = _get_standard_vaccine_schedule(baby['birthday'])
     db = get_db()
 
     for v in schedule:
-        scheduled = (birthday + datetime.timedelta(days=v['scheduled_days'])).strftime('%Y-%m-%d')
+        scheduled = v['scheduled_date']
+        if not scheduled:
+            db.rollback()
+            return jsonify({'success': False, 'message': '宝宝出生日期超出可计算范围'}), 400
         db.execute(
             '''INSERT INTO vaccine_details
                (baby_id, vaccine_name, vaccine_type, dose_number, scheduled_date, status, note)
@@ -308,6 +349,13 @@ def get_vaccine_status(baby_id):
     ).fetchall()
     user_vaccines_list = rows_to_list(user_vaccines)
 
+    # ⚠ scheduled_date 建表时是 DEFAULT NULL（早期 init 路径没写日期），
+    # 直接 `v.get('scheduled_date', '') < today_str` 会得到 None < str
+    # → TypeError: '<' not supported between instances of 'NoneType' and 'str' → 500。
+    # 一个"日期没填"的历史记录能把整个疫苗状态接口打成错误页。
+    def _sdate(v):
+        return (v.get('scheduled_date') or '')[:10]
+
     # 统计
     total_scheduled = len(user_vaccines_list)
     completed = sum(1 for v in user_vaccines_list if v.get('status') == 'completed')
@@ -315,16 +363,37 @@ def get_vaccine_status(baby_id):
     delayed = sum(1 for v in user_vaccines_list if v.get('status') == 'delayed')
     overdue = sum(1 for v in user_vaccines_list
                   if v.get('status') in ('pending', 'delayed')
-                  and v.get('scheduled_date', '') < today_str)
+                  and _sdate(v) and _sdate(v) < today_str)
 
     # 即将接种（未来30天内）
     upcoming_deadline = (today + datetime.timedelta(days=30)).strftime('%Y-%m-%d')
     upcoming = [v for v in user_vaccines_list
                 if v.get('status') in ('pending', 'delayed')
-                and today_str <= v.get('scheduled_date', '') <= upcoming_deadline]
+                and _sdate(v) and today_str <= _sdate(v) <= upcoming_deadline]
 
     # 计算月龄
     age_months = _compute_age_months(baby)
+
+    # 完成率的分母必须是「按免疫程序**已到接种时点**的剂次数」，不是「用户库里已录的条数」。
+    # 用已录条数当分母，只要用户没点过「生成疫苗计划」，分母就只有几条甚至 0，
+    # 完成率会显示 100% / 0% 这类和事实无关的数字；而按时点算，
+    # 一个 7 月龄宝宝该打 11 剂，实际打了 8 剂 → 72.7%，这才是家长想看的。
+    due = [
+        x for x in _get_standard_vaccine_schedule(baby.get('birthday'))
+        if x['scheduled_date'] and x['scheduled_date'][:10] <= today_str
+    ]
+    due_keys = {(x['vaccine_name'], x['dose_number']) for x in due}
+    completed_due = sum(
+        1 for v in user_vaccines_list
+        if v.get('status') == 'completed'
+        and (v.get('vaccine_name'), v.get('dose_number')) in due_keys
+    )
+    if due:
+        completion_rate = round(completed_due / len(due) * 100, 1)
+    elif total_scheduled:
+        completion_rate = round(completed / total_scheduled * 100, 1)
+    else:
+        completion_rate = 0
 
     return jsonify({
         'success': True,
@@ -334,7 +403,9 @@ def get_vaccine_status(baby_id):
             'pending': pending,
             'delayed': delayed,
             'overdue': overdue,
-            'completion_rate': round(completed / total_scheduled * 100, 1) if total_scheduled > 0 else 0,
+            'due_total': len(due),
+            'completed_due': completed_due,
+            'completion_rate': completion_rate,
             'upcoming': upcoming,
             'age_months': round(age_months, 1),
             'all_records': user_vaccines_list
@@ -405,9 +476,12 @@ def vaccine_timeline(baby_id):
             continue
         try:
             record_date = datetime.datetime.strptime(date_str[:10], '%Y-%m-%d').date()
-            age_days = (record_date - birthday).days
-            age_m = age_days / 30.44
-            age_display = _format_age_display(age_m)
+            # 接种日期 → 月龄必须走日历月锚点（growth_utils.age_months_days），
+            # 不是 (record_date - birthday)/30.44：后者把「4 岁整」显示成「3岁11月」、
+            # 把「满 6 月龄」显示成「5月龄」，家长对着时间线会以为少打了一针。
+            from growth_utils import age_months_days
+            _md = age_months_days(birthday, record_date)
+            age_display = _format_age_md(_md[0], _md[1]) if _md else ''
         except (ValueError, TypeError):
             age_display = ''
 
@@ -670,49 +744,54 @@ def vaccine_detail_update(vaccine_id):
 def vaccine_schedule(baby_id):
     """获取标准疫苗接种计划（免费 standard + 自费 recommended）。
 
-    ⚠ 这里**不再自带一份表**。原先本函数内联抄了一份国家免疫规划表，
-    与 health_records.VACCINE_SCHEDULE / PAID_VACCINES 并存，两份已经漂移：
-      - 副本缺「白破疫苗（6岁）」（权威表有）；
-      - 脊灰在副本里拆成「脊灰灭活/脊灰减毒」，权威表统一叫「脊灰疫苗」；
-      - 副本用「月龄 × 30.44」近似算日期，权威表用精确天数偏移
-        （3 岁：副本 1096 天 vs 权威 1080 天）。
-    同一件事的医学数据存在第二份副本，改一边不改另一边就是**静默给出错数据**。
-    现在统一从权威常量派生：两个疫苗接口的清单从此必然一致。
+    ⚠ 这里**不再自带一份表**，也不再自己算日期。清单来自
+    health_records.vaccine_schedule_for(生日)（按生日选 2025/2021 程序），
+    日期由它用日历月算好；本函数只做字段重命名与自费苗折算。
+    理由是历史教训：副本与权威表漂移过三次（漏白破、脊灰拆名、月龄×30.44 算日期），
+    同一件医学数据存在第二份副本，改一边不改另一边就是**静默给出错数据**。
     """
-    from blueprints.health_records import VACCINE_SCHEDULE, PAID_VACCINES
-
-    def _months_of(days):
-        return round(days / 30.44, 1)
-
-    standard_schedule = [
-        {'vaccine_name': v['name'], 'dose': v['dose'],
-         'scheduled_age_months': _months_of(v['scheduled_days']),
-         'scheduled_days': v['scheduled_days'],
-         'type': v['type'], 'note': v['note']}
-        for v in VACCINE_SCHEDULE
-    ]
-    recommended = [
-        {'vaccine_name': p['name'], 'dose': i + 1,
-         'scheduled_age_months': _months_of(d),
-         'scheduled_days': d,
-         'type': p['type'], 'note': p['note']}
-        for p in PAID_VACCINES
-        for i, d in enumerate(p['doses'])
-    ]
+    import growth_utils
+    from blueprints.health_records import vaccine_schedule_for, PAID_VACCINES
 
     db = get_db()
     baby = db.execute('SELECT birthday FROM babies WHERE id = ?', (baby_id,)).fetchone()
-    if baby and baby['birthday']:
-        try:
-            birth = datetime.datetime.strptime(baby['birthday'], '%Y-%m-%d')
-            # 日期按**精确天数**推进（与 health_records 的疫苗计划同口径）
-            for v in standard_schedule:
-                v['scheduled_date'] = (birth + datetime.timedelta(days=v['scheduled_days'])).strftime('%Y-%m-%d')
-                v['scheduled_age_display'] = _format_age_display(v['scheduled_age_months'])
-            for v in recommended:
-                v['scheduled_date'] = (birth + datetime.timedelta(days=v['scheduled_days'])).strftime('%Y-%m-%d')
-                v['scheduled_age_display'] = _format_age_display(v['scheduled_age_months'])
-        except (ValueError, TypeError, OverflowError):
-            return jsonify({'success': False, 'message': '宝宝出生日期无效或超出可计算范围'}), 400
+    birthday = (baby['birthday'] if baby else None) or None
+
+    standard_schedule = [
+        {
+            'vaccine_name': v['name'],
+            'dose': v['dose'],
+            'scheduled_age_months': v['months'],
+            'scheduled_days': v['scheduled_days'],
+            'scheduled_date': v['scheduled_date'],
+            'scheduled_age_display': _format_age_display(v['months']),
+            'type': v['type'],
+            'note': v['note'],
+        }
+        for v in vaccine_schedule_for(birthday)
+    ]
+
+    # 自费苗的时点以 `months`（月龄）为准，日期按日历月推；`doses` 只是兼容派生值。
+    # 旧写法是 round(days / 30) 折回月龄 —— 天数本身是 ×30 凑出来的，等于走一圈回头，
+    # 一旦有人手改 doses 为 100 天，round 就给出 3 月龄，错得没有痕迹。
+    # 保留 days 分支只为兜住外部传入的旧结构。
+    recommended = []
+    for p in PAID_VACCINES:
+        months_list = p.get('months')
+        if not months_list:
+            months_list = [round(d / 30) for d in p['doses']]
+        days_list = p.get('doses') or [m * 30 for m in months_list]
+        for i, months in enumerate(months_list):
+            d = growth_utils.add_calendar_months(birthday, months) if birthday else None
+            recommended.append({
+                'vaccine_name': p['name'],
+                'dose': i + 1,
+                'scheduled_age_months': months,
+                'scheduled_days': days_list[i] if i < len(days_list) else months * 30,
+                'scheduled_date': d.strftime('%Y-%m-%d') if d else None,
+                'scheduled_age_display': _format_age_display(months),
+                'type': p['type'],
+                'note': p['note'],
+            })
 
     return jsonify({'success': True, 'standard': standard_schedule, 'recommended': recommended})

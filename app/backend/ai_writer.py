@@ -105,9 +105,12 @@ SLEEP_SUMMARY_PROMPT = """你是一位婴儿睡眠记录助手。根据用户描
 MILESTONE_SUGGESTION_PROMPT = """你是一位婴儿发育评估助手。根据宝宝的月龄和近期表现，建议可能达成的发育里程碑。
 
 要求：
-1. 参考 WHO 发育里程碑标准
-2. 结合宝宝月龄推荐合适的里程碑
-3. 以 JSON 格式返回建议列表
+1. 以 CDC/AAP 2022《Learn the Signs. Act Early.》的检查点为准（2/4/6/9/12/15/18/24/30/36/48/60 月龄），
+   只取不超过宝宝月龄的最近一档；不要自造 7/8/10 这类非检查点月龄，也不要把更晚月龄的能力说成本月该会
+2. 不要写成「WHO 发育里程碑」——WHO 只发布生长标准与身体活动/睡眠指南，没有里程碑清单；
+   写错来源，模型就会自己编一条出来
+3. 结合宝宝月龄推荐合适的里程碑
+4. 以 JSON 格式返回建议列表
 
 宝宝月龄：{age_months} 个月
 性别：{gender}
@@ -531,7 +534,7 @@ TEMPERATURE_EXTRACTION_PROMPT = """你是一位婴儿健康记录助手。根据
 {{
   "measure_time": "YYYY-MM-DD HH:MM:SS",
   "temperature": 数字（摄氏度）,
-  "measure_location": "ear|armpit|oral|rectal|forehead",
+  "measure_location": "ear|armpit|oral|rectal",
   "note": "补充说明"
 }}
 ```
@@ -849,7 +852,7 @@ def extract_temperature_record(user_input: str) -> Tuple[bool, Optional[Dict[str
     return True, {
         'measure_time': data.get('measure_time', ''),
         'temperature': data.get('temperature'),
-        'measure_location': data.get('measure_location', 'armpit'),
+        'measure_location': data.get('measure_location') or 'ear',
         'note': data.get('note', ''),
     }
 

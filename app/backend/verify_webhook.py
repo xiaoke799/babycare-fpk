@@ -238,6 +238,79 @@ chk(len(_wh._hits) < _wh._RATE_SWEEP_THRESHOLD + 50,
     "过期 key 会被清扫（否则长期运行必然 OOM）", f"清扫后剩 {len(_wh._hits)} 个")
 
 
+# ---------------------------------------------------------------------------
+print("\n=== 8. 体温的发烧标记（webhook 曾整条不写 is_fever）===")
+# 原来这条路只往表里塞 temperature/measure_method，is_fever 留给库默认 0：
+# 39.5℃ 记进来，时间轴标「正常」、周报「发烧 0 次」、健康档案答「无发热」。
+# 现在按部位阈值补算，与手工表单 / AI 录入同一套 FEVER_THRESHOLDS。
+from blueprints.health import FEVER_THRESHOLDS as _FT  # noqa: E402
+
+_wh._hits.clear()
+
+
+def _last_temp():
+    with app.app_context():
+        return dict(get_db().execute(
+            "SELECT temperature, measure_method, is_fever FROM temperature_records"
+            " ORDER BY id DESC LIMIT 1").fetchone())
+
+
+def _post_temp(temp, method=None):
+    body = {"event": "temperature", "baby_id": BID, "temperature": temp}
+    if method is not None:
+        body["measure_method"] = method
+    _wh._hits.clear()                      # 这一段不测限流，别被上一段的计数挡住
+    return post(body)
+
+
+r = _post_temp(38.5)
+chk(r.status_code == 201, "38.5℃ 不带部位也能写入 201", f"实际 {r.status_code}")
+d = _last_temp()
+chk(d["is_fever"] == 1, "38.5℃ 落库 is_fever=1（旧代码这里恒为 0）", f"实际 {d.get('is_fever')}")
+chk(d["measure_method"] in _FT, "不带部位时落的是白名单里的部位",
+    f"实际 {d.get('measure_method')}")
+
+d_ok = 37.6 >= _FT["armpit"] and 37.6 < _FT["ear"]
+chk(d_ok, "前置：37.6℃ 在腋温阈值上、耳温阈值下（同值不同部位应判不同）",
+    f"腋温 {_FT['armpit']} / 耳温 {_FT['ear']}")
+
+_post_temp(37.6, "armpit")
+d = _last_temp()
+chk(d["is_fever"] == 1, "37.6℃ 腋温 → 发烧", f"实际 {d.get('is_fever')}")
+
+_post_temp(37.6, "ear")
+d = _last_temp()
+chk(d["is_fever"] == 0, "37.6℃ 耳温 → 不发烧（部位阈值真的在生效，不是一律按 37.5）",
+    f"实际 {d.get('is_fever')}")
+
+_post_temp(37.4, "ear")
+d = _last_temp()
+chk(d["is_fever"] == 0, "37.4℃ 耳温 → 不发烧", f"实际 {d.get('is_fever')}")
+
+_post_temp(39.5, "ear")
+d = _last_temp()
+chk(d["is_fever"] == 1, "39.5℃ 耳温 → 发烧", f"实际 {d.get('is_fever')}")
+
+_post_temp(38.6, "forehead")
+d = _last_temp()
+chk(d["measure_method"] != "forehead",
+    "部位不在白名单（额温）时不落库，退回默认部位", f"实际落了 {d.get('measure_method')}")
+chk(d["is_fever"] == 1, "额温 38.6℃ 退回默认部位后仍判发烧（不会因为认不出就当没发烧）",
+    f"实际 {d.get('is_fever')}")
+
+# 跨入口一致性：手工表单同一对读数必须判出同样的结果
+_wh._hits.clear()
+m1 = c.post(f"/api/babies/{BID}/temperatures",
+            json={"temperature": 37.6, "measure_method": "armpit"})
+m2 = c.post(f"/api/babies/{BID}/temperatures",
+            json={"temperature": 37.6, "measure_method": "ear"})
+chk((m1.get_json() or {}).get("is_fever") == 1,
+    "手工表单 37.6℃ 腋温同样判发烧（与 webhook 一致）",
+    f"实际 {(m1.get_json() or {}).get('is_fever')}")
+chk((m2.get_json() or {}).get("is_fever") == 0,
+    "手工表单 37.6℃ 耳温同样判不发烧（与 webhook 一致）",
+    f"实际 {(m2.get_json() or {}).get('is_fever')}")
+
 print()
 if fails:
     print("失败 %d 项" % len(fails))

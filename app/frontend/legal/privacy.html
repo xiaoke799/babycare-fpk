@@ -1,6 +1,6 @@
 <!DOCTYPE html>
 <!-- 本文件由 verify_legal_docs.py 从 PRIVACY.md 自动生成，请勿手改。
-     源文件 sha256: a87618a62dfe94a5d480a6f30fd1f783885b509558ea2701a7631079225d4032 -->
+     源文件 sha256: a0b479d0d905a3155c3ee191ded2a890b1a94b037e8ab7b1b5a1e7192c080465 -->
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
@@ -41,7 +41,7 @@ th{background:#fff6f2;font-weight:600}
   <a class="back" id="backBtn" href="../index.html">← 返回育儿宝</a>
   <div class="doc">
     <h1>隐私政策 / Privacy Policy</h1>
-    <p><strong>生效日期 / Effective Date</strong>：2026-08-29 <strong>项目名称 / Project</strong>：育儿宝 (babycare-fpk) <strong>作者 / Author</strong>：xiaoke799</p>
+    <p><strong>生效日期 / Effective Date</strong>：2026-12-17 <strong>版本 / Version</strong>：1.2 <strong>项目名称 / Project</strong>：育儿宝 (babycare-fpk) <strong>作者 / Author</strong>：xiaoke799</p>
 <hr>
 <h2>中文版本</h2>
 <h3>1. 信息收集</h3>
@@ -51,13 +51,16 @@ th{background:#fff6f2;font-weight:600}
 <h4>1.2 成长数据</h4>
 <ul><li>身高、体重、头围</li><li>BMI 指数</li></ul>
 <h4>1.3 日常照护记录</h4>
-<ul><li>喂奶记录（时间、奶量、哺乳侧）</li><li>睡眠记录（时间、时长、质量）</li><li>换尿布记录</li><li>吸奶记录</li><li>趴睡训练记录</li></ul>
+<ul><li>喂奶记录（时间、奶量、哺乳侧、喂养类型）</li><li>睡眠记录（时间、时长、质量、小睡 / 夜间标记）</li><li>换尿布记录（大小便、性状、颜色、臀部皮肤）</li><li>吸奶记录（左右侧时长、奶量）</li><li>趴睡训练记录</li><li>其他照护事件（洗澡、按摩、玩耍、游泳、户外、喝水、补剂，含时长与用量）</li><li>早教 / 亲子活动打卡记录</li></ul>
 <h4>1.4 健康档案</h4>
-<ul><li>体检记录（医院、医生、检查结果）</li><li>体温记录</li><li>用药记录</li><li>过敏测试记录</li><li>囟门检查记录</li></ul>
+<ul><li>体检记录（医院、医生、检查结果）</li><li>体温记录（测量部位、数值、是否发热）</li><li>用药记录（药名、剂量文本、给药时间）</li><li>疫苗记录（疫苗名称、厂家、批号、剂次、接种日期、不良反应、抗体结果）</li><li>过敏测试记录、辅食过敏史</li><li>囟门检查记录、出牙记录</li><li>检验指标（名称、数值、参考区间、异常标记）</li><li>视听力筛查结果与转诊记录</li><li>健康随访计划与提醒（体检、疫苗、自定义待办）</li></ul>
 <h4>1.5 发育数据</h4>
-<ul><li>成长里程碑</li><li>ASQ 发育筛查评分</li><li>出牙记录</li><li>发育飞跃期记录</li></ul>
+<ul><li>成长里程碑</li><li>ASQ 发育筛查评分（由您按已购问卷结果录入）</li><li>出牙记录</li><li>发育飞跃期记录</li></ul>
 <h4>1.6 内容记录</h4>
-<ul><li>育儿日记</li><li>成长对比照片</li></ul>
+<ul><li>育儿日记（含正文内嵌图片）</li><li>成长对比照片、宝宝头像</li></ul>
+<h4>1.7 配置与派生信息</h4>
+<ul><li>家庭成员 / 记录者名称（用于标注&quot;这条是谁记的&quot;）</li><li>今日奶量目标（估算值或您填写的医生方案）</li><li>自定义倒计时事项</li><li>知识库收藏与完成记录</li><li>小萌（AI 助手）对话历史（本地保存，可删除）</li><li>通知与集成配置：企业微信 / 钉钉 / 飞书 / Bark / PushPlus 的 webhook 地址或 token、Home Assistant 集成 API Token</li><li>应用偏好设置（时间制式、主题、提醒开关等）</li></ul>
+<blockquote><p>以上均为<strong>您手动录入或由应用基于您的操作产生</strong>的记录，应用不采集通讯录、精确地理位置、设备标识、使用行为日志等与育儿记录无关的信息。所有数据存放在您 NAS 本地数据库中。</p></blockquote>
 <hr>
 <h3>2. 信息存储</h3>
 <p>2.1 <strong>本地存储</strong>：所有数据均存储在您 NAS 设备的本地 SQLite 数据库中，不会自动上传至任何服务器。</p>
@@ -72,8 +75,9 @@ th{background:#fff6f2;font-weight:600}
 <h4>3.3 AI 大模型功能（需用户主动启用）</h4>
 <p>育儿宝提供两种大模型使用模式：</p>
 <h5>3.3.1 联网 API 模式（存在隐私风险，存在数据出境）</h5>
-<p>如果您在设置中启用了在线 AI 大模型服务，以下信息可能发送至您选择的 AI 厂商：</p>
-<ul><li>宝宝月龄和基本信息</li><li>最新身高、体重数据</li><li>成长记录摘要</li><li>您提出的问题内容</li><li>您选择发送给 AI 的照片</li></ul>
+<p>如果您在设置中启用了在线 AI 大模型服务，<strong>为回答您这一次提问所必需的</strong>以下信息会发送至您选择的 AI 厂商：</p>
+<ul><li>宝宝月龄、性别等基本信息</li><li>最新身高、体重、头围与百分位</li><li>与问题相关的记录摘要（按需检索，不做全量上传）：喂养 / 睡眠 / 尿布 / 吸奶 / 照护事件、体温 / 用药 / 疫苗 / 体检 / 检验与筛查、成长里程碑与发育记录、日记摘要</li><li>您提出的问题内容与本次对话的上下文</li><li>您选择发送给 AI 的照片</li><li>小萌执行&quot;记录 / 修改 / 删除&quot;时，您口述的内容与经您确认的字段值</li></ul>
+<blockquote><p>助手能查询与改写的记录类型以应用内实际支持为准（含照护、体温、用药、疫苗、检验、筛查、提醒等）。应用按问题需要传来最小必要范围，不会整库上传；但<strong>一旦您选择联网 API 模式，上述范围内的内容就会离开 NAS</strong>，请据此判断是否使用。</p></blockquote>
 <p><strong>⚠️ 重要提示</strong>：</p>
 <ul><li>启用此功能前，请仔细阅读对应 AI 厂商的隐私政策</li><li>数据会离开您的 NAS 本地存储环境，将受第三方服务商隐私政策约束</li><li>由此产生的数据泄露、隐私相关风险，需要由用户自行评估并承担</li><li>应用仅做接口转发，不会收集、留存您提交给 API 的内容</li><li>建议优先使用本地部署大模型方案以最大限度保护隐私</li></ul>
 <p><strong>数据出境提示</strong>：若您选择的 AI 服务商服务器位于中国境外（例如 OpenAI、Kimi 等境外接口），或虽在境内但使用境外云服务节点，育儿数据将被传输至境外，构成<strong>数据出境</strong>。在启用前请充分了解该服务商的隐私政策，并自行评估是否需要依照《个人信息保护法》及《数据出境安全评估办法》《个人信息出境标准合同办法》履行相应的合规程序（如标准合同备案或安全评估）。本应用不对您选择的服务商所引发的合规责任承担责任。</p>
@@ -87,7 +91,7 @@ th{background:#fff6f2;font-weight:600}
 <ul><li>设置 NAS 设备访问密码</li><li>定期使用导出功能备份数据</li><li>限制 NAS 设备的网络访问权限</li><li>使用强密码保护飞牛 OS 账户</li></ul>
 <hr>
 <h3>5. 儿童个人信息保护（重点章节）</h3>
-<p>5.1 <strong>年龄认定</strong>：本应用服务的对象全部为未成年人。因此，本应用处理的儿童信息 均属于《中华人民共和国个人信息保护法》第三十一条所称的<strong>不满十四周岁未成年人 个人信息</strong>。</p>
+<p>5.1 <strong>年龄认定</strong>：本应用处理的<strong>信息主体是未成年人（儿童）</strong>，使用者是其父母或其他 监护人。因此，本应用处理的儿童信息均属于《中华人民共和国个人信息保护法》第三十一条 所称的<strong>不满十四周岁未成年人个人信息</strong>。</p>
 <p>5.2 <strong>敏感性认定</strong>：本应用处理的儿童信息包含身高、体重、头围、体温、用药、过敏、 疾病与就诊记录等，属于第二十八条规定的<strong>敏感个人信息（医疗健康类）</strong>。</p>
 <p>5.3 <strong>监护人同意</strong>：</p>
 <ul><li>本应用不设独立账号与密码体系，身份认证由飞牛 OS 网关承担。</li><li>使用者应为儿童的<strong>父母或者其他监护人</strong>，并在<strong>首次启动时勾选确认</strong>已阅读并同意 本政策与《用户协议》（未勾选无法进入主界面）。</li><li>应用会在您的 NAS 本地数据库中记录同意的<strong>时间</strong>与<strong>政策版本号</strong> （<code>consent_records</code> 表），仅用于证明已履行告知义务；该记录不含任何儿童信息内容。</li><li><strong>撤回方式</strong>：设置页提供「撤回同意」入口，清除同意记录并同时停用 AI 数据外发 功能。撤回不影响撤回前基于同意已进行的处理活动。</li></ul>
@@ -136,13 +140,16 @@ th{background:#fff6f2;font-weight:600}
 <h4>1.2 Growth Data</h4>
 <ul><li>Height, weight, head circumference</li><li>BMI index</li></ul>
 <h4>1.3 Daily Care Records</h4>
-<ul><li>Feeding records (time, amount, nursing side)</li><li>Sleep records (time, duration, quality)</li><li>Diaper change records</li><li>Pumping records</li><li>Tummy time records</li></ul>
+<ul><li>Feeding records (time, amount, nursing side, feeding type)</li><li>Sleep records (time, duration, quality, nap / night flags)</li><li>Diaper change records (wet/dirty, consistency, colour, skin condition)</li><li>Pumping records (left/right duration, amount)</li><li>Tummy time records</li><li>Other care events (bath, massage, play, swimming, outdoor, water, supplements, with duration and amount)</li><li>Early-education / parent-child activity check-ins</li></ul>
 <h4>1.4 Health Records</h4>
-<ul><li>Checkup records (hospital, doctor, results)</li><li>Temperature records</li><li>Medication records</li><li>Allergy test records</li><li>Fontanelle exam records</li></ul>
+<ul><li>Checkup records (hospital, doctor, results)</li><li>Temperature records (site, value, fever flag)</li><li>Medication records (drug name, dosage text, administration time)</li><li>Vaccination records (vaccine, manufacturer, batch, dose number, date, adverse reactions, antibody results)</li><li>Allergy test records, food allergy history</li><li>Fontanelle exam records, teething records</li><li>Lab indicators (name, value, reference range, abnormal flag)</li><li>Vision / hearing screening results and referrals</li><li>Health follow-up plans and reminders (checkups, vaccines, custom to-dos)</li></ul>
 <h4>1.5 Development Data</h4>
-<ul><li>Growth milestones</li><li>ASQ screening scores</li><li>Teething records</li><li>Developmental leap records</li></ul>
+<ul><li>Growth milestones</li><li>ASQ screening scores (entered by you from a purchased questionnaire)</li><li>Teething records</li><li>Developmental leap records</li></ul>
 <h4>1.6 Content Records</h4>
-<ul><li>Parenting journals</li><li>Growth comparison photos</li></ul>
+<ul><li>Parenting journals (including inline images)</li><li>Growth comparison photos, baby avatar</li></ul>
+<h4>1.7 Settings and Derived Information</h4>
+<ul><li>Family member / recorder names (used to label &quot;who logged this&quot;)</li><li>Daily milk target (estimated value or the doctor&#x27;s plan you entered)</li><li>Custom countdown items</li><li>Knowledge base favourites and completion records</li><li>Xiaomeng (AI assistant) chat history (stored locally, deletable)</li><li>Notification and integration settings: WeChat Work / DingTalk / Feishu / Bark / PushPlus webhook URLs or tokens, Home Assistant API token</li><li>App preferences (time format, theme, reminder switches, etc.)</li></ul>
+<blockquote><p>All of the above is <strong>manually entered by you or produced from your actions</strong>. The App does not collect contacts, precise location, device identifiers or usage logs unrelated to parenting records. Everything is stored in the local database on your NAS.</p></blockquote>
 <hr>
 <h3>2. Information Storage</h3>
 <p>2.1 <strong>Local Storage</strong>: All data is stored in a local SQLite database on your NAS device and is not automatically uploaded to any server.</p>
@@ -156,12 +163,13 @@ th{background:#fff6f2;font-weight:600}
 <p>If you enter WeChat Work / DingTalk / Feishu / Bark / PushPlus webhook URLs or tokens in notification settings, <strong>reminder titles and content leave your NAS</strong> and are delivered to those third-party push services. Enable only as needed and avoid including highly sensitive health details in push bodies.</p>
 <h4>3.3 AI LLM Features (Requires User Active Configuration)</h4>
 <p>The App provides two LLM usage modes:</p>
-<h5>3.2.1 Online API Mode (Privacy Risks)</h5>
-<p>If you enable online AI LLM services in settings, the following information may be sent to the AI provider of your choice:</p>
-<ul><li>Baby age and basic information</li><li>Latest height and weight data</li><li>Growth record summaries</li><li>Content of your questions</li><li>Photos you choose to send to AI</li></ul>
+<h5>3.3.1 Online API Mode (Privacy Risks)</h5>
+<p>If you enable online AI LLM services in settings, the following information <strong>needed to answer this particular request</strong> may be sent to the AI provider of your choice:</p>
+<ul><li>Baby age, gender and basic information</li><li>Latest height, weight, head circumference and percentiles</li><li>Record summaries relevant to your question (retrieved on demand, never a full upload): feeding / sleep / diaper / pumping / care events; temperature / medication / vaccines / checkups / lab and screening; milestones and development records; journal excerpts</li><li>Your question and the context of this conversation</li><li>Photos you choose to send to AI</li><li>When Xiaomeng logs, edits or deletes records: what you said and the field values you confirmed</li></ul>
+<blockquote><p>The record types the assistant can query or modify are those actually supported in the App (care, temperature, medication, vaccines, labs, screening, reminders and more). Only the minimum scope needed for the question is sent, never the whole database — but <strong>once you choose online API mode, content within that scope leaves your NAS</strong>.</p></blockquote>
 <p><strong>⚠️ Important Notice</strong>:</p>
 <ul><li>Please carefully read the privacy policy of the corresponding AI provider before enabling this feature</li><li>Data will leave your NAS local storage environment and be subject to the third-party service provider&#x27;s privacy policy</li><li>Risks of data leakage and privacy issues arising therefrom shall be assessed and borne by the user</li><li>The App only acts as an interface forwarder and does not collect or retain content you submit to the API</li><li>It is recommended to prioritize local deployment LLM solutions to maximize privacy protection</li></ul>
-<h5>3.2.2 Local Deployment Mode (Recommended, Privacy-First)</h5>
+<h5>3.3.2 Local Deployment Mode (Recommended, Privacy-First)</h5>
 <p>If your Feiniu OS NAS hardware performance meets LLM operation requirements, it is strongly recommended to use the local deployment LLM solution:</p>
 <ul><li>The LLM runs on NAS local hardware, with all AI inference computation completed locally</li><li>Baby photos, text records and all other data will not leave your NAS device</li><li>Fully preserves the local privacy advantage, completely aligning with the &quot;data local private&quot; product design philosophy</li></ul>
 <hr>
@@ -171,10 +179,13 @@ th{background:#fff6f2;font-weight:600}
 <ul><li>Set NAS device access passwords</li><li>Regularly use the export function to backup data</li><li>Restrict network access permissions for NAS devices</li><li>Use strong passwords to protect Feiniu OS accounts</li></ul>
 <hr>
 <h3>5. Children&#x27;s Privacy</h3>
-<p>5.1 This application involves the processing of personal information of children (infants and toddlers).</p>
-<p>5.2 As a local tool application, data does not leave the device; all core features can be used without internet connection.</p>
-<p>5.3 Parents or guardians are the sole controllers of children&#x27;s data and should properly manage the children&#x27;s information entered.</p>
-<p>5.4 This application does not actively collect children&#x27;s information; all data is manually entered by parents or guardians.</p>
+<p>5.1 <strong>Age determination</strong>: the <strong>data subjects are children</strong>; the users are their parents or guardians. All children&#x27;s information processed by the App therefore falls under &quot;personal information of minors under 14&quot; as defined in Article 31 of the PRC Personal Information Protection Law.</p>
+<p>5.2 Parents or guardians are the sole controllers of children&#x27;s data and should properly manage the children&#x27;s information entered.</p>
+<p>5.3 As a local tool application, data does not leave the device by default; all core features work offline.</p>
+<p>5.4 <strong>Minimal necessity</strong>: the App only collects information necessary for parenting records and does <strong>not</strong> collect ID numbers, precise location, contacts or biometric data.</p>
+<p>5.5 <strong>Not for commercial use of children&#x27;s data</strong>: the App contains no advertising, no profiling, and does not sell or share children&#x27;s information with third parties. The only exceptions are push notifications and AI services <strong>you actively configure</strong> (see Section 3).</p>
+<p>5.6 <strong>Data localisation</strong>: by default all children&#x27;s information stays on your own NAS; the App keeps no server-side user database and uploads nothing on its own.</p>
+<p>5.7 <strong>Guardian consent and withdrawal</strong>: identity is handled by the fnOS gateway. The App records only the consent <strong>time</strong> and <strong>policy version</strong> in the local <code>consent_records</code> table to evidence that notice was given; that record contains no child information. You can withdraw consent in Settings, which clears the record and disables AI data egress.</p>
 <hr>
 <h3>6. Data Deletion</h3>
 <p>6.1 You can delete data in the following ways:</p>
@@ -182,10 +193,28 @@ th{background:#fff6f2;font-weight:600}
 <p>6.2 Data sent to third-party service providers when using online AI features is subject to deletion per that service provider&#x27;s privacy policy; please contact the corresponding service provider directly.</p>
 <hr>
 <h3>7. Policy Updates</h3>
-<p>This privacy policy may be updated from time to time. The updated policy will be published in the App documentation.</p>
-<hr>
-<h3>8. Contact Us</h3>
-<p>For any privacy questions, please contact the author xiaoke799 via the Feiniu OS App Center or GitHub project page.</p>
+<p>7.1 This policy is identified by a version number. Updated versions are published both in the App (&quot;Settings → Privacy Policy&quot;) and in the project repository.</p>
+<p>7.2 For <strong>material changes</strong> (new categories of data, wider sharing scope, different retention) the App asks you to confirm again on next launch before you can continue.</p>
+<p>7.3 If you do not agree with the updated policy, you may stop using the App and delete your data.</p>
+<h3>8. Exercising Your Rights</h3>
+<p>8.1 You can exercise the following rights in the App without contacting the author:</p>
+<table><thead><tr><th>Right</th><th>Where</th></tr></thead><tbody>
+<tr><td>Access</td><td>All record pages show everything you entered</td></tr>
+<tr><td>Rectification</td><td>Tap any record to edit</td></tr>
+<tr><td>Erasure</td><td>Delete a single record / delete a baby profile (cascades) / reset App data</td></tr>
+<tr><td>Portability</td><td>Export JSON, vaccine CSV, or a ZIP backup including the photo album</td></tr>
+<tr><td>Withdraw consent</td><td>&quot;Withdraw consent&quot; in Settings clears the record and disables AI egress</td></tr>
+</tbody></table>
+<p>8.2 Account deletion for the <strong>fnOS account</strong> itself must be done in fnOS; the App holds no account credentials.</p>
+<p>8.3 Rights of <strong>minor data subjects</strong> are exercised by their guardians, who may access, correct and delete the child&#x27;s information.</p>
+<p>8.4 Questions about exercising rights can be raised via the contact below; we reply within <strong>15 working days</strong>.</p>
+<h3>9. Retention Period</h3>
+<p>9.1 Children&#x27;s information is <strong>kept on your NAS for as long as you use the App</strong>; there is no automatic expiry — deletion timing is up to you.</p>
+<p>9.2 Full erasure path: delete all baby profiles → reset App data → (optionally) remove backup files on the NAS.</p>
+<p>9.3 <strong>Backups contain all children&#x27;s information in plain text</strong> (ZIP backup, JSON export, CSV export). Their retention is up to you; clean up old backups and avoid leaving them in shared folders, removable drives or anywhere others can reach.</p>
+<p>9.4 While using online AI features, data is retained according to that provider&#x27;s policy; exercise deletion rights with them as well.</p>
+<h3>10. Contact Us</h3>
+<p>For any privacy questions, please contact the author xiaoke799 via the Feiniu OS App Center or GitHub project page. We reply within <strong>15 working days</strong>.</p>
 <hr>
 <h2>中英文冲突处理 / Conflict Resolution</h2>
 <p>如中英文版本存在歧义或冲突，以<strong>中文版本</strong>为准。</p>

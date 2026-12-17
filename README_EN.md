@@ -61,7 +61,8 @@ BabyCare (育儿宝) is a native NAS parenting app for the fnOS platform (by fnO
 ### ✍️ Parenting Diary
 - Capture your baby's growth moments, with simple Markdown formatting and inline photos
 - Upload comparison photos (photos can be embedded in the diary text)
-- AI-assisted diary writing
+- Body text written by the parent; AI only describes photos and answers
+  questions — it does not write journals for you
 - **On this day**: what happened on the same day in previous years
 - **Global search** across diaries, feeding logs, health records and more
 
@@ -182,14 +183,24 @@ production the gateway handles authentication, so this switch is not needed.
 
 ## Packaging
 
+Release artefacts **must be built on Linux** (exec bits cannot be restored in a
+signed fnpack package):
+
 ```bash
-fnpack build -d babycare-fpk
-# produces babycare-fpk.fpk
+# 1. content self-check (run before packing; a packed dir will fail, expected)
+python app/backend/verify_fpk_contents.py
+
+# 2. build + sign on Linux / the NAS (produces the installable babycare-fpk.fpk)
+python .workbuddy/scripts/_device_build.py
+
+# 3. post-pack inspection (structure, manifest, exec bits, deps)
+python app/backend/verify_fpk_package.py
 ```
 
-Note: when packing on Windows, the exec bits of the lifecycle scripts inside the
-package must be fixed to 0755 (Windows filesystems do not preserve Unix exec
-bits), otherwise the scripts cannot run on the fnOS device.
+On Windows, `.workbuddy/tools/build_fpk.ps1` produces
+`babycare-fpk-windows.fpk` for structural self-check only — it **cannot** be
+installed on fnOS. Device verification:
+`python .workbuddy/scripts/verify_device.py` (requires NAS SSH credentials).
 
 ## License
 
@@ -197,8 +208,9 @@ This project is licensed under the [Apache License 2.0](LICENSE). Copyright 2026
 
 ## Privacy Policy
 
-See the [Privacy Policy](PRIVACY.md). All data is stored locally; when online AI
-features are used, some data may be sent to third-party providers.
+See the [Privacy Policy](PRIVACY.md). All data is stored on your own NAS **by
+default**; when you enable online AI features, data in the scope described in
+the policy is sent to the third-party provider you choose.
 
 ## User Agreement
 
@@ -278,3 +290,24 @@ single release version.
   Queries and analysis are unaffected. Also fixed countdown ordering: it was
   sorted by date ascending only, so already-past events sat at the very top;
   past ones now sink to the bottom
+- v0.0.6 (2026-12-17) - Record semantics, AI reliability and compliance texts
+  (cumulative since v0.0.5). **Record semantics**: milk volume counts only
+  bottle feeds with a logged ml amount (nursing is excluded rather than
+  mistaking minutes for millilitres), and the daily milk target uses the same
+  rule as the weekly report; sleep is attributed by wake day, so an overnight
+  stretch counts entirely toward the day the baby woke; fever is judged per
+  measurement site (axillary 37.5 / oral 37.8 / ear 38.0 / rectal 38.0) instead
+  of one flat threshold. **Better assistant**: Xiaomeng can now edit and delete
+  reminders and records, distinguishes "invalid API key" from "wrong model name"
+  (still including the HTTP status code for self-diagnosis), and the connection
+  test hits the same endpoint as real chat, ending "test passes but chat fails".
+  **New**: care events (bath / massage / play / swimming / outdoor / water /
+  supplements, with type and amount), lab indicators and vision/hearing
+  screening, health follow-up plans and reminders, early-education check-ins,
+  daily milk target. **Fixes**: reminders not firing, wrong milk volume in the
+  weekly report, misaligned fields in the doctor visit summary, stale dosage left
+  behind when a care record changes type. **Compliance**: user agreement and
+  privacy policy bumped to 1.2 (AI capability list, IP and commercial-use
+  boundary, fever thresholds, data inventory and AI egress scope, children's
+  data clauses rewritten to match the implementation), so consent is requested
+  again.

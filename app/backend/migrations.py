@@ -575,3 +575,29 @@ def _migration_v10(conn: sqlite3.Connection):
     if skipped:
         print("[migration v10] 跳过 {} 个索引：{}".format(len(skipped), "; ".join(skipped[:3])))
     return None
+
+
+@migration(11, "里程碑模板月龄对齐 CDC/AAP 2022：独走 12→18、独站 11→12、跑 18→24")
+def _migration_v11(conn: sqlite3.Connection):
+    """修正已生成里程碑的预期月龄。
+
+    只改未达成（pending）的行：achieved 行里的 expected_age_months 是当时用来判
+    "按时/落后"的口径，事后回改会把已经达成的记录变成"延迟"，制造假报警。
+    老库缺表/缺列时逐条跳过 —— 新生成的模板本来就用新值。
+    """
+    pairs = (("motor_walk", 18), ("motor_stand_alone", 12), ("motor_run", 24))
+    updated = 0
+    for code, months in pairs:
+        try:
+            cur = conn.execute(
+                "UPDATE milestone_details SET expected_age_months = ? "
+                "WHERE milestone_code = ? AND COALESCE(status, 'pending') = 'pending' "
+                "AND (expected_age_months IS NULL OR expected_age_months <> ?)",
+                (months, code, months),
+            )
+            updated += cur.rowcount or 0
+        except sqlite3.Error as e:
+            print("[migration v11] 跳过 {}：{}".format(code, e))
+    if updated:
+        print("[migration v11] 更新 {} 条里程碑预期月龄".format(updated))
+    return None

@@ -218,6 +218,21 @@ def webhook_log():
             _log_attempt(event, baby_id, False, f"缺少必填 {key}", ip)
             return jsonify({"success": False, "message": f"缺少必填字段 {key}"}), 400
 
+    # --- 体温：先归一部分，写库前按部位阈值算 is_fever（见插入前的 fever_thresholds 段） ---
+    # 部位阈值只在 blueprints.health.FEVER_THRESHOLDS 存一份，这里延迟导入复用，
+    # 不复制常量（复制一份就是下一处「两边慢慢改歪」的起点）。顶层导入会在
+    # server 注册 Blueprint 阶段形成循环依赖，所以放在函数里。
+    fever_thresholds = None
+    if spec["table"] == "temperature_records":
+        from blueprints.health import FEVER_THRESHOLDS as fever_thresholds
+        method = str(data.get("measure_method") or "").strip()
+        if method not in fever_thresholds:
+            # 认不出的部位（如额温）不猜新阈值，退回该事件的默认口径；
+            # 留着它只会让阈值查不到、is_fever 只能写 0 —— 等于又把发烧吞掉。
+            method = spec["defaults"].get("measure_method") or "ear"
+        data = dict(data)
+        data["measure_method"] = method
+
     cols = {"baby_id": baby_id, "author": normalize_author({"author": data.get("author")})}
     vals: list = [baby_id, cols["author"]]
     unknown = []
@@ -262,6 +277,15 @@ def webhook_log():
     if spec["time_col"] not in cols:
         cols[spec["time_col"]] = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         vals.append(cols[spec["time_col"]])
+
+    # 体温的「是否发烧」标记：手工表单（health.add_temperature）和 AI 录入
+    # （ai_tools）都在写库前按部位阈值算，只有 webhook 这条路直接透传 ——
+    # 39.5℃ 记进来 is_fever 仍是库默认 0：时间轴标「正常」、周报「发烧 0 次」、
+    # 健康档案答「无发热」。数值这时已经钳制过，这里只补标记。
+    if fever_thresholds is not None:
+        _is_fever = 1 if float(cols["temperature"]) >= fever_thresholds[cols["measure_method"]] else 0
+        cols["is_fever"] = _is_fever
+        vals.append(_is_fever)
 
     col_names = ", ".join(cols)
     placeholders = ", ".join("?" * len(cols))

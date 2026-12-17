@@ -7,7 +7,9 @@
 """
 
 import datetime
+import math
 import sqlite3
+import statistics
 from flask import Blueprint, request, jsonify
 
 from utils import get_db, row_to_dict, rows_to_list, _get_int_arg
@@ -18,13 +20,15 @@ import vaccine_utils
 from sleep_utils import (
     SLEEP_DAY_EXPR,
     galland_band,
+    sleep_judge_band,
     evaluate_bisq,
     night_wakes_from_sessions,
     night_wakeful_gaps,
 )
 # 睡眠达标判定复用 ai_engine 的一套口径（SLEEP_GUIDELINES + ±2 小时容差），
 # 不在这里另立第二份参考值 —— 否则「睡眠分析」和「AI 睡眠洞察」会给出互相打架的结论。
-from ai_engine import SLEEP_GUIDELINES, get_age_months
+from ai_engine import (SLEEP_GUIDELINES, FEEDING_GUIDELINES, TODDLER_MILK_ML,
+                       NEWBORN_DAILY_ML, milk_band, get_age_months, newborn_daily_ml)
 
 bp = Blueprint("analytics", __name__)
 logger = get_logger("analytics")
@@ -51,6 +55,14 @@ _MILK_STAGE_COEFFS = [
 ]
 
 _MILK_CAP_4_6 = 900
+
+
+# 新生儿每日总奶量锚点（出生天数 → ml/日）已上移到 ai_engine.NEWBORN_DAILY_ML /
+# ai_engine.newborn_daily_ml()：首页奶量卡与对话回答（_answer_feeding / analyze_feeding）
+# 必须是同一份数值 —— 第四十八轮之前两处各存一份（本文件插值 60/240/420/600/700/800，
+# AI 侧固定 60×8=480），同一个 20 天宝宝首页说 770ml、AI 说 480ml。
+# 这里保留旧变量名作只读别名，表本身只有 ai_engine 一份。
+_NEONATAL_DAILY_ML = NEWBORN_DAILY_ML
 
 
 def _estimate_milk_target(baby, latest_growth):
@@ -83,27 +95,47 @@ def _estimate_milk_target(baby, latest_growth):
     age_days = (datetime.date.today() - birth).days
     if age_days < 0:
         return None
-    age_m = round(age_days / 30.44, 1)
+    age_months = get_age_months(birthday)      # 日历月口径，与疫苗/辅食档位同源
+    age_m = round(age_days / 30.4375, 1)       # 仅用于文案展示
     weight = (latest_growth.get("weight") if latest_growth else None) or None
 
-    # 6 月龄以上：奶量随辅食占比递减，与体重脱钩
-    if age_days > 365:
-        target, detail = 500, f"1 岁以上：辅食为主，奶量约 500ml/天（月龄 {age_m:g}）"
-    elif age_days > 180:
-        target = max(800 - 30 * int(age_m - 6), 600)
-        detail = f"{int(age_m)} 月龄：辅食渐入，奶量约 {target}ml/天"
+    # 6 月龄以上：奶量随辅食占比递减，与体重脱钩。
+    # 直接取 AI 侧同一份月龄档（每次量×次数），不再自造 "800 − 30×(月龄−6)" 的
+    # 线性公式 —— 那条与月龄档最多差 20ml，两处数字不同会让家长在首页奶量卡
+    # 和 AI 回答里看到两个目标，反而不知道该按哪个喂。
+    # ⚠ 档位必须用**满月龄**（日历月），不能用 int(天/30.44)：2 月出生的宝宝
+    # 满 6 月龄是第 181 天，181/30.44=5.94 → 取到 5 月龄档（900ml），比实际多 100ml。
+    # ⚠ 门槛 12 = 满 1 周岁，与 ai_engine.analyze_feeding 的 is_toddler、_answer_feeding
+    # 同一道门槛。三处曾分别为 12 / 13 / 12：刚过生日的宝宝首页奶量卡写 500ml，
+    # AI 回答却说 600ml（12 月龄档 200×3）。指南的「7–12 月龄」到满 12 个月为止。
+    if age_months >= 12:
+        # 按月龄取档（12~24 / 25~71 / ≥72），与 ai_engine.analyze_feeding、_answer_feeding
+        # 同一个 milk_band()。第三十九轮之前这里对 12 月龄以上一律 500ml 且写「辅食为主」：
+        # 4 岁孩子的首页奶量目标仍是「辅食为主 500ml」，6 岁孩子也照样按 500 算进度。
+        band = milk_band(age_months)
+        target, detail = band['target'], (
+            f"{band['label']}：奶量{band['ref_text']}/天（月龄 {age_m:g}）")
+    elif age_months >= 6:
+        per_feed, times, _note = FEEDING_GUIDELINES[min(age_months, 12)]
+        target = per_feed * times
+        detail = f"{age_months} 月龄：辅食渐入，奶量约 {target}ml/天"
     else:
         if not weight or weight <= 0:
-            # 没体重按月龄给固定中位参考
-            fallback = {0: 60, 1: 300, 3: 600, 7: 750}.get(
-                min((age_days + 9) // 30, 7), 800
-            ) if age_days > 28 else {0: 60, 1: 240, 3: 420, 7: 600, 14: 700, 28: 800}.get(
-                age_days, 800
-            )
+            # 没体重时的兜底：**不另造一张口径**，直接复用 AI 侧同一份月龄档
+            # （每次量 × 每日次数），首页奶量卡与 AI 回答才不会互相打脸。
+            # 新生儿（≤28 天）例外，按天给：第 1 天总奶量也就 60ml（胃容量 5–7ml），
+            # 拿"满月 480ml/日"套第 3 天会高 7 倍。
+            if age_days <= 28:
+                fallback = newborn_daily_ml(age_days)
+                detail = f"{_stage_label(age_days, birthday)}（未录入体重，按出生天数参考）"
+            else:
+                per_feed, times, _note = FEEDING_GUIDELINES[min(age_months, 12)]
+                fallback = per_feed * times
+                detail = f"{age_months} 月龄（未录入体重，按月龄中位参考值）"
             return {
-                "target_ml": fallback,
+                "target_ml": round(fallback),
                 "method": "no-weight",
-                "detail": f"{_stage_label(age_days)}（未录入体重，按月龄中位参考值）",
+                "detail": detail,
             }
         for max_day, coeff, fixed, label in _MILK_STAGE_COEFFS:
             if age_days <= max_day:
@@ -121,12 +153,26 @@ def _estimate_milk_target(baby, latest_growth):
     return {"target_ml": round(target), "method": "auto", "detail": detail}
 
 
-def _stage_label(age_days):
+def _stage_label(age_days, birthday=None):
+    """文案用的阶段名。
+
+    ⚠ 不能用 age_days // 30 反推月龄：天数 / 30 与「满几个月」不是一回事
+    （2 月出生满 6 月龄是第 181 天，181/30 = 6.03 → 6 ✓；但满 3 月龄只有 89 天 → 2 ✗）。
+    有生日就按日历月算（与疫苗/辅食/奶量档位同源），没有才退回平均月长四舍五入。
+    """
     if age_days <= 7:
         return "新生儿期"
     if age_days <= 28:
         return "月内宝宝"
-    return f"{int(age_days // 30)} 月龄"
+    months = None
+    if birthday:
+        try:
+            months = growth_utils.age_months_floor(birthday)
+        except Exception:
+            months = None
+    if months is None:
+        months = int(round(age_days / 30.4375))
+    return f"{int(months)} 月龄"
 
 
 def _milk_target_payload(db, baby, latest_growth, feeding):
@@ -165,18 +211,32 @@ def _parse_datetime(value):
 
 
 def _calc_feeding_interval(db, baby_id):
-    """计算喂奶间隔（供仪表盘调用）"""
+    """计算喂奶间隔（供仪表盘调用）。
+
+    ⚠ 只统计奶类记录（MILK_TYPES_SQL），不把辅食算进「喂奶间隔」。
+    辅食 amount 单位是克，且与奶在时间上交替出现：8 月龄「07:00 奶 / 08:00 辅食 /
+    11:00 奶 / 12:00 辅食 / 15:00 奶」若一起算，差值变成 60/180/60/180 分钟，
+    均价 2 小时 → 卡片写「平均每 2 小时喂奶一次」，下次喂奶被预测在刚吃完辅食
+    2 小时后，而真实奶间隔是 4 小时（间隔越短越容易诱导过度喂养）。
+    「上次喂奶」也必须是奶，否则 last_amount 会把 100g 米糊当 100ml 显示。
+    """
     week_ago = (datetime.date.today() - datetime.timedelta(days=7)).strftime("%Y-%m-%d")
     # 同上：直接比 start_time，让 (baby_id, start_time) 索引可用
     feedings = db.execute(
-        """SELECT start_time, feeding_type, amount FROM feeding_records
+        f"""SELECT start_time, feeding_type, amount FROM feeding_records
            WHERE baby_id = ? AND start_time >= ?
+             AND feeding_type IN {MILK_TYPES_SQL}
            ORDER BY start_time DESC LIMIT 50""",
         (baby_id, week_ago),
     ).fetchall()
 
     if not feedings or len(feedings) < 2:
-        return {"avg_interval_minutes": 0, "next_feeding": None, "last_feeding": None, "pattern": "数据不足"}
+        # 字段形状必须与正常分支一致：缺 key 时前端渲染成 undefined
+        return {"avg_interval_minutes": 0, "median_interval_minutes": 0,
+                "interval_samples": 0, "avg_interval_text": "",
+                "next_feeding": None, "next_feeding_minutes": None,
+                "last_feeding": None, "last_feeding_type": None,
+                "last_amount": None, "pattern": "数据不足"}
 
     intervals = []
     for i in range(len(feedings) - 1):
@@ -185,10 +245,17 @@ def _calc_feeding_interval(db, baby_id):
         if t1 is None or t2 is None:
             continue
         diff = abs((t1 - t2).total_seconds() / 60)
-        if diff < 600:
+        # 下限必须设：同一顿记录被拆成两条（记一次奶、再补一条"加了 30ml"）时
+        # diff 会是 0~2 分钟，这类"间隔"会把平均值硬拽到一小时以内，
+        # 于是"下次喂奶"被预测在刚喂完 40 分钟后 —— 家长照着喂就是过度喂养。
+        # 上限 600 分钟挡隔夜/跨天录入。
+        if 10 <= diff < 600:
             intervals.append(diff)
 
     avg_interval = sum(intervals) / len(intervals) if intervals else 180
+    # 中位数同时给出：新生儿"集群喂养"（傍晚连喂 3~4 顿 + 夜里睡 5 小时）时
+    # 均值会被那一次长间隔拉高，中位数才是家长实际感受到的节奏。
+    median_interval = statistics.median(intervals) if intervals else 180
     last = feedings[0]
     last_time = _parse_datetime(last["start_time"])
     if last_time is None:
@@ -199,6 +266,8 @@ def _calc_feeding_interval(db, baby_id):
 
     return {
         "avg_interval_minutes": round(avg_interval),
+        "median_interval_minutes": round(median_interval),
+        "interval_samples": len(intervals),
         "avg_interval_text": f"{int(avg_interval // 60)}小时{int(avg_interval % 60)}分钟",
         "next_feeding": next_time.strftime("%H:%M"),
         "next_feeding_minutes": round(minutes_until_next),
@@ -237,13 +306,16 @@ def _calc_diaper_interval(db, baby_id):
     intervals = []
     for i in range(1, len(times)):
         interval_minutes = (times[i] - times[i - 1]).total_seconds() / 60
-        if interval_minutes < 240:
+        # 下限 10 分钟：连点两次「已换」或补录会造出 0~3 分钟的"间隔"，
+        # 平均值被拉到十几分钟后，"下次提醒"就变成一个没有意义的时刻。
+        if 10 <= interval_minutes < 240:
             intervals.append(interval_minutes)
 
     if not intervals:
         return None
 
     avg_interval = sum(intervals) / len(intervals)
+    median_interval = statistics.median(intervals)
     last_time = times[-1]
     predicted_next = last_time + datetime.timedelta(minutes=avg_interval)
 
@@ -257,6 +329,8 @@ def _calc_diaper_interval(db, baby_id):
 
     return {
         "avg_interval_minutes": round(avg_interval, 1),
+        "median_interval_minutes": round(median_interval, 1),
+        "interval_samples": len(intervals),
         "total_records": len(records),
         "today_count": today_count,
         "predicted_next": predicted_next.strftime("%H:%M"),
@@ -281,7 +355,12 @@ def _get_dashboard_ai_insights(db, baby_id):
 
 
 def _format_age(birthday_str):
-    """根据生日返回中文年龄字符串（如 8个月 / 2岁3个月）"""
+    """根据生日返回中文年龄字符串（如 8个月 / 2岁3个月）
+
+    ⚠ 原来自己按「日」比较（today.day < birth.day 就减一个月），月末出生的宝宝
+    在月末这几天会少显示一个月：1/31 出生、2/28 已经满 1 个月，却显示「0个月」。
+    现在统一走 growth_utils.age_months_floor（日历月锚点口径）。
+    """
     if not birthday_str:
         return ""
     try:
@@ -291,13 +370,10 @@ def _format_age(birthday_str):
     today = datetime.date.today()
     if today < birth:
         return "未出生"
-    years = today.year - birth.year
-    months = today.month - birth.month
-    if today.day < birth.day:
-        months -= 1
-    if months < 0:
-        years -= 1
-        months += 12
+    total = growth_utils.age_months_floor(birth, today)
+    if total is None:
+        return ""
+    years, months = total // 12, total % 12
     if years <= 0:
         return f"{months}个月"
     return f"{years}岁{months}个月"
@@ -483,7 +559,7 @@ def _get_recent_records(db, baby_id, limit=6):
 
 
 def _get_who_percentile(sex, age_in_days, weight=None, height=None, bmi=None, head_circumference=None):
-    """计算 WHO 百分位（使用 growth_utils 插值 + 分档）"""
+    """计算 WHO 百分位（growth_utils 插值 + z 空间百分位）。"""
     db = get_db()
     result = {}
 
@@ -495,6 +571,9 @@ def _get_who_percentile(sex, age_in_days, weight=None, height=None, bmi=None, he
     }
     field_map = {"weight": weight, "height": height, "bmi": bmi, "head_circumference": head_circumference}
 
+    # 性别统一口径（'other'/未填按女童曲线，但不再静默：见 growth_utils.resolve_who_sex）
+    sex, _unknown = growth_utils.resolve_who_sex(sex)
+
     for metric, value in field_map.items():
         if value is None:
             continue
@@ -502,10 +581,12 @@ def _get_who_percentile(sex, age_in_days, weight=None, height=None, bmi=None, he
             f"SELECT age_in_days, p3, p15, p50, p85, p97 FROM {table_map[metric]} WHERE sex = ? ORDER BY age_in_days",
             (sex,),
         ).fetchall()
-        ref = growth_utils.interpolate_reference(rows, age_in_days)
+        # clamp=False：超过 WHO 表覆盖范围（约 5 岁）时不给结论，不用端点顶替
+        ref = growth_utils.interpolate_reference(rows, age_in_days, clamp=False)
         if ref:
             result[metric] = {
                 "value": value,
+                "percentile": growth_utils.percentile_from_ref(value, ref),
                 "classification": growth_utils.classify_percentile(value, ref),
                 "z_score": growth_utils.z_score_approx(value, ref),
                 "reference": ref,
@@ -1197,15 +1278,69 @@ def get_who_reference():
 
 
 # 达标判定容差（小时）：日均与建议值相差不超过 2 小时都算正常。
-# 与 ai_engine.analyze_sleep 的判定完全一致，改这里要同步改那边。
+# 仅在拿不到分龄区间（WHO 2019 / galland_band）时作为兜底，见 _build_sleep_reference。
+# 与 ai_engine.analyze_sleep 的判定口径一致，改这里要同步改那边。
 SLEEP_TOLERANCE_HOURS = 2
 
+# 一天 1440 分钟、入睡钟点是一个**环**（23:50 和 00:10 只差 20 分钟）。
+# 以 18:00 为原点折算成偏移量再做圆周统计：夜间入睡几乎都落在这个点的"后半圈"，
+# 原点取 18:00 能让偏移量远离 ±720 的对跖点，数值更稳。
+BEDTIME_ORIGIN_MIN = 18 * 60
 
-def _build_sleep_reference(db, baby_id, total_minutes, days):
+
+def _circular_mean_minutes(values, origin_min=BEDTIME_ORIGIN_MIN):
+    """一天内钟点（0~1439 分钟）的圆周均值，返回 0~1439 的整数分钟。
+
+    ⚠ 为什么不能用线性平均：23:20 / 23:50 / 00:10 / 00:40 的线性均值是 720
+    分钟（中午 12:00），而真实均值是 00:00。标准差更夸张（约 695 分钟，
+    相当于"入睡时间完全随机"），于是「作息规律性」永远显示为极差，
+    越接近规律作息的宝宝反而越差。
+    """
+    vals = [int(v) for v in values if v is not None]
+    if not vals:
+        return None
+    sin_sum = 0.0
+    cos_sum = 0.0
+    for v in vals:
+        ang = 2 * math.pi * ((v - origin_min) % 1440) / 1440.0
+        sin_sum += math.sin(ang)
+        cos_sum += math.cos(ang)
+    if abs(sin_sum) < 1e-12 and abs(cos_sum) < 1e-12:
+        # 样本在环上均匀铺开（比如一半 00:00、一半 12:00），没有可用的"平均钟点"
+        return None
+    ang = math.atan2(sin_sum, cos_sum)
+    return int(round(origin_min + ang / (2 * math.pi) * 1440)) % 1440
+
+
+def _circular_sd_minutes(values, mean_min):
+    """相对均值钟点的圆周离散度（分钟，RMS 最短环距离）。
+
+    用"到均值的最短环距离"而不是线性差：这样 23:55 与 00:05 的距离是 10 分钟，
+    而不是 1430 分钟。
+    """
+    vals = [int(v) for v in values if v is not None]
+    if not vals or mean_min is None:
+        return None
+    sq = 0.0
+    for v in vals:
+        d = ((v - mean_min + 720) % 1440) - 720
+        sq += d * d
+    return round((sq / len(vals)) ** 0.5, 1)
+
+
+def _build_sleep_reference(db, baby_id, total_minutes, days, data_days=None):
     """按宝宝月龄算出「建议睡多久」和达标情况。
 
-    建议值取自 ai_engine.SLEEP_GUIDELINES（表只到 12 月龄，更大的宝宝沿用 12 月档），
-    判定用 ±2 小时容差。没有生日（算不出月龄）时返回 None，前端就不显示这张卡。
+    ⚠ 两个口径修正，都直接决定家长会不会看到「睡眠不足」四个字：
+
+    1. 日均必须除以**有记录的天数**，不是窗口天数。7 天窗口只记了 3 天、
+       每天实睡 13 小时，除以 7 得 5.6 小时 → 判「严重不足」。
+       漏掉的是记录，不是睡眠 —— 这会让记性好的家长反而被报异常。
+    2. 判定用**分龄区间**，不是「单值 ±2 小时」。AASM/WHO 给的是区间
+       （如 4-11 月龄 12-16 小时、0-3 月龄 14-17 小时），落在区间内即正常。
+       用 14±2 会把睡 12.5 小时的宝宝判成"不足"，而 12.5 完全在 12-16 内。
+
+    没有生日（算不出月龄）时返回 None，前端就不显示这张卡。
     """
     try:
         baby = db.execute("SELECT birthday FROM babies WHERE id = ?", (baby_id,)).fetchone()
@@ -1219,14 +1354,76 @@ def _build_sleep_reference(db, baby_id, total_minutes, days):
 
     age_months = get_age_months(baby["birthday"])
     guide = SLEEP_GUIDELINES.get(min(age_months, 12), SLEEP_GUIDELINES[12])
-    suggested_hours = guide[0]
 
-    actual_hours = round((total_minutes or 0) / days / 60, 1) if days else 0.0
-    if not total_minutes:
+    # 优先用分龄区间（sleep_utils.galland_band 的 who_24h 来自 WHO 2019 婴幼儿睡眠指南）；
+    # 月龄未知/超范围时退回旧的单值±容差，至少不报错。
+    band = galland_band(age_months) or {}
+    who_range = band.get("who_24h")
+    if who_range:
+        low_h, high_h = float(who_range[0]), float(who_range[1])
+        suggested_hours = round((low_h + high_h) / 2, 1)
+    else:
+        low_h = guide[0] - SLEEP_TOLERANCE_HOURS
+        high_h = guide[0] + SLEEP_TOLERANCE_HOURS
+        suggested_hours = guide[0]
+
+    denom = data_days if data_days else days
+    actual_hours = round((total_minutes or 0) / denom / 60, 1) if denom else 0.0
+    # AASM 2016 共识**明确不对 4 月龄以下给推荐时长**（原文：Recommendations for
+    # infants younger than 4 months are not included due to the wide range of
+    # normal variation…）。0–3 月龄照 14–17 h 判"偏少/偏多"是伪精确：新生儿睡
+    # 11 小时和 19 小时都可能是正常的。这里只给区间与实际值，判定置
+    # not_applicable，前端显示"不判定 + 观察重点"。
+    note = None
+    # 5 岁以上的区间、文案与小睡次数统一从 sleep_utils.sleep_judge_band 取
+    # （AASM 2016：3-5 岁 10-13 / 6-12 岁 9-12 / 13-18 岁 8-10）。不覆盖时这些字段
+    # 会从 SLEEP_GUIDELINES[12]（12 月龄那一档）带出「10-14 小时 / 白天小睡 1 次 /
+    # 夜间连续 10-12 小时」—— 卡片画的区间跟文案说的 10-13 自相矛盾，还把 1 岁的
+    # 小睡次数当成 6 岁的建议。
+    # ⚠ 第四十三轮两处修正：
+    #   a) 13 岁以上（>155 月龄）此前继续套「6-12 岁 9-12 小时」：表到 6-12 岁为止，
+    #      代码却当它也管 14 岁。AASM 2016 对 13-18 岁明写 8-10 小时。
+    #   b) >215 月龄（18 岁以上）已超出所有儿科指南，整张卡不显示（return None），
+    #      不再拿学龄期的 9-12 小时去套成人。
+    _aasm_band = sleep_judge_band(age_months) if (age_months is not None and age_months > 59) else None
+    if age_months is not None and age_months > 59:
+        if _aasm_band is None:
+            return None
+        low_h, high_h = float(_aasm_band[0]), float(_aasm_band[1])
+        _aasm_text = f"{_aasm_band[2]}：一般每天 {low_h:g}–{high_h:g} 小时"
+        suggested_hours = round((low_h + high_h) / 2, 1)
+        # 夜间连续睡眠不在 AASM 的推荐项里（它只给 24h 总量），留空不编；
+        # 前端对空值不渲染，0 也不渲染，所以 nap_times=0 不会显示成「小睡 0 次」。
+        night_stretch_override = None
+        # 3-5 岁多数仍保留 1 次午睡，6 岁起多数已不睡（AASM 只给总量，此项仅作展示）
+        nap_times_override = 1 if age_months <= 71 else 0
+    else:
+        _aasm_text = None
+        nap_times_override = None
+        night_stretch_override = None
+
+    if age_months is not None and age_months < 4:
+        status = "not_applicable" if total_minutes else "none"
+        note = "0–3 月龄睡眠个体差异极大，不做达标判定；以吃奶量、尿量、精神反应为观察重点"
+    elif age_months is not None and age_months > 59:
+        # 5 岁以上按 AASM 2016 判定，不再置 not_applicable：WHO 2019 表到 59 月龄为止，
+        # 但 AASM 覆盖 5-18 岁。第四十三轮前这里一律「不判定」，而成长页关联卡对同一份
+        # 数据已经用 sleep_judge_band 直接判 —— 同一份记录，一张卡说「不判定」、
+        # 另一张说「偏少」。现在两边同一个 band、同一个结论。
+        note = _aasm_text
+        if not total_minutes:
+            status = "none"
+        elif actual_hours < low_h:
+            status = "low"
+        elif actual_hours > high_h:
+            status = "high"
+        else:
+            status = "ok"
+    elif not total_minutes:
         status = "none"      # 这段时间压根没记录，谈不上达标
-    elif actual_hours < suggested_hours - SLEEP_TOLERANCE_HOURS:
+    elif actual_hours < low_h:
         status = "low"
-    elif actual_hours > suggested_hours + SLEEP_TOLERANCE_HOURS:
+    elif actual_hours > high_h:
         status = "high"
     else:
         status = "ok"
@@ -1234,11 +1431,16 @@ def _build_sleep_reference(db, baby_id, total_minutes, days):
     return {
         "age_months": age_months,
         "suggested_hours": suggested_hours,
+        "range_hours": [low_h, high_h],
         "actual_hours": actual_hours,
         "status": status,
+        "note": note,
         "days": days,
-        "nap_times": guide[1],          # 白天小睡建议次数
-        "night_stretch": guide[2],      # 夜间连续睡眠建议
+        "data_days": denom,
+        # 白天小睡次数 / 夜间连续睡眠：5 岁以上按上面 AASM 段的覆盖值走，
+        # 其余月龄仍取 SLEEP_GUIDELINES（12 月龄那一档兜底）。
+        "nap_times": nap_times_override if nap_times_override is not None else guide[1],
+        "night_stretch": night_stretch_override if age_months is not None and age_months > 59 else guide[2],
     }
 
 
@@ -1309,27 +1511,25 @@ def get_sleep_analysis(baby_id):
         (baby_id, start_date),
     ).fetchall()
 
-    # 入睡时间分析（夜间睡眠）——入睡钟点仍看 start_time，但样本按睡眠日圈
-    bedtime_stats = db.execute(
-        f"""SELECT AVG(CAST(strftime('%H', start_time) AS INTEGER) * 60 + CAST(strftime('%M', start_time) AS INTEGER)) as avg_bedtime_minutes
-           FROM sleep_records
-           WHERE baby_id = ? AND {SLEEP_DAY_EXPR} >= ? AND COALESCE(is_nap, 0) = 0 AND start_time IS NOT NULL""",
-        (baby_id, start_date),
-    ).fetchone()
-
-    # 睡眠规律性（入睡时间的标准差）
-    bedtime_variance = None
-    if bedtime_stats and bedtime_stats["avg_bedtime_minutes"]:
-        bedtime_rows = db.execute(
+    # 入睡时间分析（夜间睡眠）——入睡钟点按环处理，不做线性平均。
+    # 23:20/23:50/00:10/00:40 线性均值会算成 12:00、标准差 695 分钟（见辅助函数注释）。
+    bedtime_minutes = [
+        int(r["bedtime_minutes"])
+        for r in db.execute(
             f"""SELECT CAST(strftime('%H', start_time) AS INTEGER) * 60 + CAST(strftime('%M', start_time) AS INTEGER) as bedtime_minutes
                FROM sleep_records
                WHERE baby_id = ? AND {SLEEP_DAY_EXPR} >= ? AND COALESCE(is_nap, 0) = 0 AND start_time IS NOT NULL""",
             (baby_id, start_date),
         ).fetchall()
-        if bedtime_rows and len(bedtime_rows) > 1:
-            avg_bt = bedtime_stats["avg_bedtime_minutes"]
-            variance = sum((r["bedtime_minutes"] - avg_bt) ** 2 for r in bedtime_rows) / len(bedtime_rows)
-            bedtime_variance = round(variance ** 0.5, 1)  # 标准差（分钟）
+        if r["bedtime_minutes"] is not None
+    ]
+    avg_bedtime_min = _circular_mean_minutes(bedtime_minutes)
+    bedtime_stats = {"avg_bedtime_minutes": avg_bedtime_min} if avg_bedtime_min is not None else None
+
+    # 睡眠规律性（入睡时间的圆周标准差，分钟）
+    bedtime_variance = None
+    if avg_bedtime_min is not None and len(bedtime_minutes) > 1:
+        bedtime_variance = _circular_sd_minutes(bedtime_minutes, avg_bedtime_min)
 
     # 构建质量分布字典
     quality_map = {"good": 0, "normal": 0, "poor": 0}
@@ -1337,9 +1537,9 @@ def get_sleep_analysis(baby_id):
         if q["sleep_quality"] in quality_map:
             quality_map[q["sleep_quality"]] = q["count"]
 
-    # 平均入睡时间
+    # 平均入睡时间（0 点是合法的均值：00:00 在 Python 里是 falsy，不能直接判断真假）
     avg_bedtime_str = ""
-    if bedtime_stats and bedtime_stats["avg_bedtime_minutes"]:
+    if bedtime_stats and bedtime_stats["avg_bedtime_minutes"] is not None:
         bt_min = int(bedtime_stats["avg_bedtime_minutes"])
         avg_bedtime_str = f"{bt_min // 60:02d}:{bt_min % 60:02d}"
 
@@ -1371,7 +1571,10 @@ def get_sleep_analysis(baby_id):
     avg_wakeful = (sum_wakeful / wake_days_with_data) if wake_days_with_data else None
     avg_total_min = (sum_total_for_bisq / wake_days_with_data) if wake_days_with_data else None
     screening = evaluate_bisq(avg_wakes, avg_wakeful, avg_total_min)
-    reference = _build_sleep_reference(db, baby_id, stats["sum_total"] or 0, days)
+    # 日均按「有记录的天数」摊，不按窗口天数（见 _build_sleep_reference 注释）
+    reference = _build_sleep_reference(
+        db, baby_id, stats["sum_total"] or 0, days, wake_days_with_data
+    )
     bands = galland_band(reference["age_months"] if reference else None)
 
     return jsonify({
@@ -1383,7 +1586,14 @@ def get_sleep_analysis(baby_id):
             "bands": bands,
             "convention": "wake-day",
             "averages": {
+                # ⚠ avg_duration 是「每次睡眠的平均时长」，不是日均：一周 25 段、
+                # 单段约 1h53m，前端把「平均睡眠」直接绑到这个字段，家长读成
+                # 「一天只睡不到 2 小时」。日均必须按「有记录天数」摊（与
+                # reference、BISQ 共用同一分母），单列成 avg_daily_minutes。
                 "avg_duration": round(stats["avg_duration"] or 0, 1),
+                "avg_daily_minutes": round(
+                    (stats["sum_total"] or 0) / wake_days_with_data, 0
+                ) if wake_days_with_data else 0,
                 "avg_nap": round(stats["avg_nap"] or 0, 1),
                 "avg_night": round(stats["avg_night"] or 0, 1),
                 "avg_night_wakes": round(avg_wakes, 2) if avg_wakes is not None else None,
@@ -1517,25 +1727,39 @@ def get_sleep_prediction(baby_id):
 
     peak_hours = sorted(hour_counts.items(), key=lambda x: x[1], reverse=True)[:3]
     last_sleep = sleep_starts[0] if sleep_starts else None
-    last_duration = records[0]["duration_minutes"] if records else 0
 
     prediction = None
     if intervals and last_sleep:
         avg_interval = sum(intervals) / len(intervals)
-        if last_duration > 0:
-            last_end = last_sleep + datetime.timedelta(minutes=last_duration)
-            next_sleep = last_end + datetime.timedelta(hours=avg_interval)
-        else:
-            next_sleep = last_sleep + datetime.timedelta(hours=avg_interval)
+
+        # intervals 是「入睡 → 下一次入睡」的间隔（由 sleep_starts 相邻相减得到），
+        # 所以下一次入睡 = 上次**入睡时刻** + 平均间隔。
+        # 原实现用 last_end（上次入睡 + 时长）再加间隔，等于把一个睡眠时长算了两遍，
+        # 预测系统性偏晚约一整段小睡（90 分钟）——家长按这个时间等，永远等不到。
+        next_sleep = last_sleep + datetime.timedelta(hours=avg_interval)
+
+        # 与"高峰入睡钟点"对齐时必须用**环距离**：23 点与 1 点差 2 小时，不是 22 小时。
+        # 线性 abs(h1-h2) 会让 23:30 的预测被强行拉到"夜里 0 点"这个高峰上。
+        def _hour_gap(a, b):
+            d = abs(a - b) % 24
+            return min(d, 24 - d)
 
         next_hour = next_sleep.hour
-        closest_peak = min(peak_hours, key=lambda x: abs(x[0] - next_hour))
-        if abs(closest_peak[0] - next_hour) > 2:
+        closest_peak = min(peak_hours, key=lambda x: _hour_gap(x[0], next_hour))
+        # 吸附只在"几乎重合"（≤1 小时）时做，不再"离得远就强行拉过去"。
+        # 原逻辑 gap>2 就改写：预测 20:00、最近高峰 14:00 会被拉回下午 2 点。
+        # peak 只是历史最常见钟点，不能覆盖"距上次入睡已过 N 小时"这个更强的时间信号。
+        if _hour_gap(closest_peak[0], next_hour) <= 1:
             next_sleep = next_sleep.replace(hour=closest_peak[0], minute=0)
 
         prediction = {
             "next_sleep_time": next_sleep.strftime("%H:%M"),
-            "confidence": min(90, max(30, int(100 - len(intervals) * 2))),
+            "next_sleep_date": next_sleep.strftime("%Y-%m-%d"),
+            # 置信度必须随样本量**单调上升**：样本越多越可信。
+            # 原式 100 - len*2 是反向的 —— 记满 30 次反而只剩 40%，
+            # 恰好惩罚了最用心记录的家长。
+            "confidence": min(90, 40 + len(intervals) * 5),
+            "sample_size": len(intervals),
             "avg_interval_hours": round(avg_interval, 1),
             "avg_duration_minutes": round(avg_duration, 0),
             "peak_sleep_hours": [h[0] for h in peak_hours],

@@ -137,6 +137,69 @@ def get_clinic_summary(baby_id):
     return jsonify({'success': True, 'data': summary})
 
 
+# 各测量部位的发热界值（℃）。依据 2016《中国 0-5 岁儿童病因不明急性发热
+# 诊断和处理若干问题循证指南》：腋温 37.5 / 口温 37.8 / 耳温 38.0 / 肛温 38.0。
+FEVER_THRESHOLDS = {'armpit': 37.5, 'ear': 38.0, 'oral': 37.8, 'rectal': 38.0}
+# 口径定调（第三十三轮）：不改成 37.6。37.5 有上面这份循证指南的明确出处，而
+# 37.6 与 37.5 只差 0.1℃，落在腋温测量的重复性误差（约 ±0.1~0.5℃）之内 ——
+# 换个数不改变任何处置建议，却让「发热」这条判据失去可引用的指南依据。
+
+# 发热分级（按腋温口径，与临床分度一致）：低热 37.5~38.0、中等热 38.1~38.9、
+# 高热 39.0~40.9、超高热 ≥41.0。分级只用于提示处置强度，不做诊断。
+_FEVER_LEVELS = (
+    (41.0, 'super_high', '超高热', '立即就医'),
+    (39.0, 'high', '高热', '尽快就医，退热药按医嘱或体重计量'),
+    (38.1, 'moderate', '中等热', '多饮水、少包裹、注意休息，观察精神状态，必要时就医'),
+    (37.5, 'low', '低热', '多饮水、少包裹，重点观察精神与进食'),
+)
+
+
+def classify_fever(temp):
+    """按体温给出发热分级。返回 {'code','label','advice'}；正常时 code='normal'。
+
+    ⚠ 分级不是诊断：新生儿/小婴儿只要 ≥38.0 就属急诊指征，
+    这一条不放进通用分级（否则会被"低热"二字淡化），改由 urgent_referral() 单独判。
+    """
+    try:
+        t = float(temp)
+    except (TypeError, ValueError):
+        return {'code': 'normal', 'label': '正常', 'advice': ''}
+    for threshold, code, label, advice in _FEVER_LEVELS:
+        if t >= threshold:
+            return {'code': code, 'label': label, 'advice': advice}
+    return {'code': 'normal', 'label': '正常', 'advice': ''}
+
+
+# 月龄分层的"必须就医"阈值。依据 AAP《Febrile Infants 8–60 Days》(2021) 与
+# NICE NG143：≤28 天 ≥38.0 属高危、29–90 天 ≥38.0 需评估、3–6 月龄 ≥39.0 就医。
+# 单列成规则而不是并进发热分级：分级只说"烧多高"，这里说"这个月龄必须去医院"，
+# 两件事不能混——3 月龄以下 38.2°C 在通用分级里只是"低热"，但它是急诊指征。
+_URGENT_RULES = (
+    (0, 90, 38.0, '3 月龄以下体温 ≥38.0°C 属必须就医指征，请立即前往儿科或急诊'),
+    (90, 180, 39.0, '3–6 月龄体温 ≥39.0°C，建议当日就医评估'),
+)
+
+
+def urgent_referral(age_days, temp):
+    """是否属"必须就医"指征。返回 (bool, 说明)。月龄未知时只按超高热判。
+
+    月龄未知不猜：宁可只给通用分级，也不能凭默认月龄把婴儿往"不用去"或
+    "必须去"任一侧推。
+    """
+    try:
+        t = float(temp)
+    except (TypeError, ValueError):
+        return False, ''
+    if t >= 41.0:
+        return True, '超高热（≥41.0°C）请立即急诊'
+    if age_days is None:
+        return False, ''
+    for lo, hi, threshold, reason in _URGENT_RULES:
+        if lo <= age_days < hi and t >= threshold:
+            return True, reason
+    return False, ''
+
+
 # ==================== API: 体温记录 ====================
 
 @bp.route('/api/babies/<int:baby_id>/temperatures', methods=['POST'])
@@ -153,9 +216,14 @@ def add_temperature(baby_id):
     if not (30.0 <= temp <= 45.0):   # NaN 比较恒 False，not(False) 会把它拦下
         return jsonify({'success': False, 'message': '温度数值不合理'}), 400
 
-    # 自动判断发热（腋温 >= 37.3，耳温 >= 37.5，口温 >= 37.6，肛温 >= 38.0）
-    # 测量方式必须走白名单：野字符串以前原样入库，发热阈值却悄悄按耳温 37.5 算，
-    # 于是「腋下 37.4」这种应报警的被存成不报警，界面还显示不出方式中文。
+    # 自动判断发热。阈值按测量部位区分，依据《中国 0 至 5 岁儿童病因不明急性发热
+    # 诊断和处理若干问题循证指南（2016）》：腋温 ≥37.5、口温 ≥37.8、耳温 ≥38.0、
+    # 肛温 ≥38.0 ℃ 为发热。
+    #
+    # ⚠ 原值（腋温 37.3 / 耳温 37.5）偏低 0.2~0.5℃：37.3 是"正常体温上限"，
+    # 不是发热界值。按 37.3 判，一个 37.4℃ 的腋温会被标红成"发热"，
+    # 家长据此喂退热药 —— 这是过度干预，而且退热药有肝肾负担。
+    # 测量方式必须走白名单：野字符串以前原样入库，发热阈值却悄悄按耳温算。
     ok_m, method, merr = validate_enum(data.get('measure_method') or 'ear',
                                        {'armpit', 'ear', 'oral', 'rectal'}, '测量方式')
     if not ok_m:
@@ -163,8 +231,7 @@ def add_temperature(baby_id):
     ok_n, note, nerr = validate_text_length(data.get('note'), NOTE_MAX_LENGTH, '备注')
     if not ok_n:
         return jsonify({'success': False, 'message': nerr}), 400
-    fever_thresholds = {'armpit': 37.3, 'ear': 37.5, 'oral': 37.6, 'rectal': 38.0}
-    threshold = fever_thresholds.get(method, 37.5)
+    threshold = FEVER_THRESHOLDS.get(method, FEVER_THRESHOLDS['ear'])
     is_fever = 1 if temp >= threshold else 0
 
     # measure_time 以前是原样入库：前端 datetime-local 给的 '2026-09-16T14:30' 会带着 T 写进去，
@@ -176,6 +243,17 @@ def add_temperature(baby_id):
         return jsonify({'success': False, 'message': terr}), 400
 
     db = get_db()
+    # 月龄用于「必须就医」分层判定；取不到就不判（见 urgent_referral 的说明）
+    age_days = None
+    try:
+        _baby = db.execute('SELECT birthday FROM babies WHERE id = ?', (baby_id,)).fetchone()
+        _birthday = row_to_dict(_baby).get('birthday') if _baby else None
+        if _birthday:
+            _b = datetime.datetime.strptime(str(_birthday)[:10], '%Y-%m-%d').date()
+            age_days = (datetime.date.today() - _b).days
+    except (ValueError, TypeError, sqlite3.Error):
+        age_days = None
+
     db.execute(
         '''INSERT INTO temperature_records (baby_id, temperature, measure_time, measure_method, is_fever, note, author)
            VALUES (?, ?, ?, ?, ?, ?, ?)''',
@@ -184,10 +262,20 @@ def add_temperature(baby_id):
     db.commit()
 
     msg = '体温记录已保存'
+    level = classify_fever(temp)
+    urgent, urgent_reason = urgent_referral(age_days, temp)
     if is_fever:
-        msg += f' [!] 发热警报！{temp}°C 超过 {threshold}°C 阈值'
+        msg += (f' [!] {level["label"]}：{temp}°C 已达发热界值'
+                f'（该测量方式 {threshold}°C）。{level["advice"]}')
+    if urgent:
+        # 放在最前面：3 月龄以下 38.2°C 在分级里只是"低热"，但它是急诊指征，
+        # 不能让"低热"这两个字把它压到句末。
+        msg = f'[!] {urgent_reason}。' + msg
 
-    return jsonify({'success': True, 'message': msg, 'is_fever': is_fever})
+    # 同时返回分级与就医指征，前端不必再自己维护一份温度/月龄对照表
+    return jsonify({'success': True, 'message': msg, 'is_fever': is_fever,
+                    'fever_level': level, 'age_days': age_days,
+                    'urgent_referral': urgent, 'urgent_reason': urgent_reason})
 
 
 @bp.route('/api/temperatures/<int:temp_id>', methods=['DELETE'])
@@ -235,8 +323,11 @@ def update_temperature(baby_id, temp_id):
     ok_n, note, nerr = validate_text_length(data.get('note'), NOTE_MAX_LENGTH, '备注')
     if not ok_n:
         return jsonify({'success': False, 'message': nerr}), 400
-    fever_thresholds = {'armpit': 37.3, 'ear': 37.5, 'oral': 37.6, 'rectal': 38.0}
-    threshold = fever_thresholds.get(method, 37.5)
+    # 阈值必须与新增接口共用 FEVER_THRESHOLDS：这里以前留着一份自己的旧表
+    # （腋温 37.3 / 耳温 37.5 / 口温 37.6 / 肛温 38.0，是"正常体温上限"而不是
+    # 发热界值）。结果是同一条 37.4℃ 的腋温：记的时候判「不发烧」，改一下
+    # 备注就变成「发热警报」。一份数据两条路两个结论，家长只会按响的那个走。
+    threshold = FEVER_THRESHOLDS.get(method, FEVER_THRESHOLDS['ear'])
     is_fever = 1 if temp >= threshold else 0
 
     ok, measure_time, terr = validate_datetime(data.get('measure_time'), '测量时间', default_now=True)

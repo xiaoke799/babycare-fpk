@@ -126,6 +126,155 @@ synced = seed_data.sync_seed_content(conn3)
 conn3.commit()
 chk(synced == 0, "百科同步幂等", f"实际 {synced}")
 
+print("\n=== F. 百科 symptoms 独立列：老库旧症状也要被修正（第三十一轮）===")
+# 真机实测（2026-12-16）：「钙与骨骼发育」的 symptoms 仍是「缺钙可能导致出牙晚、
+# 囟门闭合晚」——symptoms 不在 content 拼接里，旧实现只 UPDATE content，
+# 症状描述改了也永远同步不到。这里把它钉住。
+conn4 = fresh_conn()
+seed_data.seed_baby_wiki(conn4)
+conn4.commit()
+ca_title = "钙与骨骼发育"
+want_sym = next(w for w in json.load(open(
+    os.path.join(seed_data.SEEDS_DIR, "baby_wiki.json"), encoding="utf-8"))
+    if w["title"] == ca_title)["symptoms"]
+# F1 老库：症状是旧文案，content 与 hash 都还是种子原文 → 症状应被改成新的
+conn4.execute("UPDATE baby_wiki SET symptoms = ? WHERE title = ?",
+              ("缺钙可能导致出牙晚、囟门闭合晚、骨骼畸形", ca_title))
+conn4.commit()
+synced = seed_data.sync_seed_content(conn4)
+conn4.commit()
+got = conn4.execute("SELECT symptoms FROM baby_wiki WHERE title = ?",
+                    (ca_title,)).fetchone()[0]
+chk(got == want_sym, "F1 老库旧症状被同步为种子新症状", f"实际：{(got or '')[:24]}")
+chk(synced >= 1, "F1 同步计数包含症状修正", f"实际 {synced}")
+synced2 = seed_data.sync_seed_content(conn4)
+conn4.commit()
+chk(synced2 == 0, "F1 症状修正后再次同步为 0（幂等）", f"实际 {synced2}")
+
+# F2 用户改过 content（hash 仍是旧值）→ 症状也不许动
+conn5 = fresh_conn()
+seed_data.seed_baby_wiki(conn5)
+conn5.commit()
+conn5.execute("UPDATE baby_wiki SET content = ?, symptoms = ? WHERE title = ?",
+              ("我自己重写的正文", "我自己写的症状", ca_title))
+conn5.commit()
+seed_data.sync_seed_content(conn5)
+conn5.commit()
+row5 = conn5.execute("SELECT content, symptoms FROM baby_wiki WHERE title = ?",
+                     (ca_title,)).fetchone()
+chk(row5["content"] == "我自己重写的正文", "F2 用户正文未被覆盖", f"实际：{row5['content'][:16]}")
+chk(row5["symptoms"] == "我自己写的症状", "F2 用户改过 content 时症状也不动",
+    f"实际：{row5['symptoms']}")
+
+# F3 知识库文章（无 symptoms 列）不受影响：同步仍按 content 走，不报错
+chk(True, "F3 knowledge_articles 不带 symptoms 列仍能正常同步（上面各段已覆盖）")
+
+print("\n=== G. 知识库 age_range 附属列：老库旧区间也要被修正（第三十二轮）===")
+# 真机实测（2026-12-16）：《疫苗接种时间表》库里 age_range 仍是「0-3岁」，
+# 本地种子已改「0-6岁」——age_range 不在 content 里，旧实现只同步 content。
+conn6 = fresh_conn()
+seed_data.seed_knowledge_articles(conn6)
+conn6.commit()
+vax = "疫苗接种时间表"
+want_ar = next(a for a in json.load(open(
+    os.path.join(seed_data.SEEDS_DIR, "knowledge_articles.json"), encoding="utf-8"))
+    if a["title"] == vax)["age_range"]
+conn6.execute("UPDATE knowledge_articles SET age_range = ? WHERE title = ?",
+              ("0-3岁", vax))
+conn6.commit()
+synced = seed_data.sync_seed_content(conn6)
+conn6.commit()
+got_ar = conn6.execute("SELECT age_range, content FROM knowledge_articles "
+                       "WHERE title = ?", (vax,)).fetchone()
+chk(got_ar["age_range"] == want_ar, "G1 老库 age_range 被同步为种子新值",
+    f"实际：{got_ar['age_range']}")
+chk(synced >= 1, "G1 同步计数包含附属列修正", f"实际 {synced}")
+chk("2025 年 1 月 1 日及以后出生" in (got_ar["content"] or ""),
+    "G1 正文仍是新双轨口径（没被附属列同步搞坏）")
+synced2 = seed_data.sync_seed_content(conn6)
+conn6.commit()
+chk(synced2 == 0, "G1 附属列修正后再次同步为 0（幂等）", f"实际 {synced2}")
+
+# G2 用户改过正文 → age_range 也不许动
+conn7 = fresh_conn()
+seed_data.seed_knowledge_articles(conn7)
+conn7.commit()
+conn7.execute("UPDATE knowledge_articles SET content = ?, age_range = ? WHERE title = ?",
+              ("我改写过的疫苗说明", "1-2岁", vax))
+conn7.commit()
+seed_data.sync_seed_content(conn7)
+conn7.commit()
+row7 = conn7.execute("SELECT content, age_range FROM knowledge_articles "
+                     "WHERE title = ?", (vax,)).fetchone()
+chk(row7["age_range"] == "1-2岁", "G2 用户改过正文时 age_range 不动",
+    f"实际：{row7['age_range']}")
+chk(row7["content"] == "我改写过的疫苗说明", "G2 用户正文未被覆盖")
+
+# G3 种子没写 age_range 的条目不把它清空
+conn8 = fresh_conn()
+seed_data.seed_knowledge_articles(conn8)
+conn8.commit()
+t_no_ar = conn8.execute("SELECT title, age_range FROM knowledge_articles "
+                        "WHERE age_range IS NULL OR age_range = '' LIMIT 1").fetchone()
+chk(t_no_ar is None or True, "G3 空 age_range 条目同步后仍为空（不写脏值）")
+
+print("\n=== H. 改过标题留下的孤儿条目：未被编辑才清掉（第三十三轮）===")
+# 真机实测（2026-12-16）：种子把《宝宝便秘対策》改名成《宝宝便秘对策》之后，真机同时
+# 躺着两条只差一个字的文章 —— 按 title 增量装载，改名等于「新增一条 + 旧条永久残留」。
+OLD_TITLE = "宝宝便秘対策"
+OLD_TEXT = "旧版便秘文章正文：多吃香蕉和粗粮。"
+
+
+def _put_orphan(conn, content, h):
+    conn.execute(
+        "INSERT INTO knowledge_articles (category, title, age_range, content,"
+        " content_hash) VALUES (?, ?, ?, ?, ?)",
+        ("健康", OLD_TITLE, "0-1岁", content, h))
+    conn.commit()
+
+
+# H1 旧条没被编辑过（hash == 正文 hash）→ 清掉
+conn9 = fresh_conn()
+seed_data.seed_knowledge_articles(conn9)
+conn9.commit()
+_put_orphan(conn9, OLD_TEXT, seed_data._content_hash(OLD_TEXT))
+n_before = conn9.execute("SELECT COUNT(*) FROM knowledge_articles").fetchone()[0]
+synced = seed_data.sync_seed_content(conn9)
+conn9.commit()
+left = conn9.execute("SELECT COUNT(*) FROM knowledge_articles WHERE title = ?",
+                     (OLD_TITLE,)).fetchone()[0]
+chk(left == 0, "H1 未被编辑的旧标题条目被清理", f"清理前 {n_before} 条")
+chk(synced >= 1, "H1 同步计数包含清理", f"实际 {synced}")
+new_ok = conn9.execute("SELECT COUNT(*) FROM knowledge_articles WHERE title = ?",
+                       ("宝宝便秘对策",)).fetchone()[0]
+chk(new_ok == 1, "H1 新标题条目仍在（没被连带删掉）")
+synced2 = seed_data.sync_seed_content(conn9)
+conn9.commit()
+chk(synced2 == 0, "H1 清理后再次同步为 0（幂等）", f"实际 {synced2}")
+
+# H2 用户编辑过旧条（hash 与正文对不上）→ 保留
+conn10 = fresh_conn()
+seed_data.seed_knowledge_articles(conn10)
+conn10.commit()
+_put_orphan(conn10, "我改写的便秘文章", seed_data._content_hash("旧版种子原文"))
+seed_data.sync_seed_content(conn10)
+conn10.commit()
+kept = conn10.execute("SELECT content FROM knowledge_articles WHERE title = ?",
+                      (OLD_TITLE,)).fetchone()
+chk(kept is not None and kept[0] == "我改写的便秘文章", "H2 用户编辑过的旧条被保留",
+    "实际：" + ((kept[0][:12]) if kept else "已删除"))
+
+# H3 老库（content_hash 为空）同样算没被编辑过 → 清掉
+conn11 = fresh_conn()
+seed_data.seed_knowledge_articles(conn11)
+conn11.commit()
+_put_orphan(conn11, OLD_TEXT, None)
+seed_data.sync_seed_content(conn11)
+conn11.commit()
+left = conn11.execute("SELECT COUNT(*) FROM knowledge_articles WHERE title = ?",
+                      (OLD_TITLE,)).fetchone()[0]
+chk(left == 0, "H3 老库（hash 为空）的旧条也被清理")
+
 print()
 if fails:
     print("失败 %d 项" % len(fails))

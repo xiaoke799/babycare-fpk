@@ -7,11 +7,11 @@
     <title>育儿宝 - 飞牛 fnOS 育儿助手</title>
     <!-- 关键内联兜底样式：即使外部 main.css 因路径/前缀/打包问题未能加载，也强制隐藏非激活页面与弹窗，避免出现"纯文本堆叠、无法点击" -->
     <style>
-      html,body{margin:0;background:#FFF7F2;color:#3A2B2B;font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;line-height:1.6}
+      html,body{margin:0;background:var(--bg-color);color:var(--text-primary);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;line-height:1.6}
       #app{display:flex;flex-direction:column;min-height:100vh}
       .page:not(.active){display:none!important}
       .modal-overlay:not(.show){display:none!important}
-      .app-nav{position:fixed;bottom:0;left:0;right:0;z-index:1000;background:#fff;border-top:1px solid #F0E4DC}
+      .app-nav{position:fixed;bottom:0;left:0;right:0;z-index:1000;background:var(--card-bg);border-top:1px solid var(--border-color)}
       /* 登录拦截：未认证时隐藏主内容，只显示认证遮罩 */
       #authOverlay{position:fixed;top:0;left:0;right:0;bottom:0;z-index:9999;background:linear-gradient(135deg,#FFAD7A,#FF86A1);display:none;align-items:center;justify-content:center}
       #authOverlay.show{display:flex!important}
@@ -20,16 +20,16 @@
       body.auth-pending #app{visibility:hidden}
       body.auth-pending .app-nav{display:none!important}
       .nav-groups{display:flex;height:56px;border-top:1px solid #F0E4DC}
-      .nav-tab{flex:1;border:none;background:transparent;color:#B5A8A0;font-size:11px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px}
-      .nav-tab.active{color:#D15A7A;font-weight:600}
+      .nav-tab{flex:1;border:none;background:transparent;color:var(--text-light);font-size:11px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px}
+      .nav-tab.active{color:var(--primary-strong-text);font-weight:600}
       .app-header{display:flex;align-items:center;justify-content:space-between;height:56px;padding:0 16px;background:linear-gradient(135deg,#FFAD7A,#FF86A1);color:#fff}
     .record-page-header{display:flex;align-items:center;justify-content:space-between;padding:16px 16px 8px}
     .record-header-actions{display:flex;gap:8px}
     .record-stats-bar{display:flex;gap:8px;padding:0 16px 12px;flex-wrap:wrap}
-    .stat-chip{background:#FFF3E0;border-radius:12px;padding:6px 12px;font-size:12px;color:#8D6E63}
-    .stat-chip strong{color:#D84315;margin-left:4px}
+    .stat-chip{background:var(--tint-warning);border-radius:12px;padding:6px 12px;font-size:12px;color:var(--text-secondary)}
+    .stat-chip strong{color:var(--warning-text);margin-left:4px}
     .skin-condition-bar{display:flex;align-items:center;gap:6px;padding:8px 16px;flex-wrap:wrap}
-    .skin-label{font-size:12px;color:#8D6E63;margin-right:4px}
+    .skin-label{font-size:12px;color:var(--text-secondary);margin-right:4px}
     .skin-btn{padding:4px 10px;border:1px solid #E0E0E0;border-radius:12px;background:#FAFAFA;font-size:11px;cursor:pointer;transition:all 0.2s}
     .skin-btn:hover{border-color:#FF86A1;background:#FFF0F5}
     .skin-btn.active{background:#FF86A1;color:#fff;border-color:#FF86A1}
@@ -1590,6 +1590,8 @@
                         <div class="llm-field-head">
                             <label class="llm-field-label" for="llmModel">模型名称</label>
                             <span class="llm-field-hint-inline" id="llmModelHint">选择具体使用的模型</span>
+                            <button type="button" class="btn btn-text btn-sm" id="llmFetchModelsBtn"
+                                    title="向所选厂商查询它现在真正提供的模型，不用自己记模型名">从厂商获取</button>
                         </div>
                         <select id="llmModel" class="settings-select settings-select-block"></select>
                         <!-- 自定义模型输入 -->
@@ -1654,6 +1656,13 @@
                         <div class="llm-field">
                             <label class="llm-field-label" for="llmTimeout">请求超时（秒）</label>
                             <input type="number" id="llmTimeout" class="settings-input" min="5" max="120" step="5" value="30">
+                        </div>
+
+                        <div class="llm-field">
+                            <label class="llm-field-label" for="llmFallbackModels">备用模型（按顺序，选填）</label>
+                            <input type="text" id="llmFallbackModels" class="settings-input" list="llmFallbackOptions" placeholder="例如 deepseek-chat, deepseek-reasoner（最多 3 个，逗号分隔）">
+                            <datalist id="llmFallbackOptions"></datalist>
+                            <p class="llm-field-desc">主模型超时、报错或熔断时自动按顺序切到下一个；需与该厂商同一个 Key 可用</p>
                         </div>
 
                         <div class="llm-field">
@@ -2849,6 +2858,11 @@
                         <label for="babyDueDate">预产期（选填）</label>
                         <input type="date" id="babyDueDate">
                         <p style="margin:4px 0 0;font-size:12px;color:var(--text-light);">早产宝宝填写后，生长曲线将按纠正月龄评估</p>
+                    </div>
+                    <div class="form-group">
+                        <label for="babyBirthWeight">出生体重（kg，选填）</label>
+                        <input type="number" id="babyBirthWeight" step="0.01" min="0.4" max="8" placeholder="如 3.25">
+                        <p style="margin:4px 0 0;font-size:12px;color:var(--text-light);">填了才能判断「是否已回到出生体重」</p>
                     </div>
                     <div class="form-group">
                         <label for="babyGender">性别</label>

@@ -8,6 +8,7 @@ AI 客户端韧性层。
 """
 
 import json
+import re
 import logging
 import time
 import hashlib
@@ -236,7 +237,171 @@ def _make_cache_key(question: str, baby_context: Optional[str] = None, history: 
 # ==================== 全局实例 ====================
 
 _llm_cache = LRUCache(max_size=200, ttl_seconds=7200)  # 2小时TTL
-_circuit_breaker = CircuitBreaker(failure_threshold=5, recovery_timeout=120.0)
+
+# 熔断器**按 provider|model 隔离**（2026-12-16，参照 magpie 的 routing=order 改造）：
+# 以前全局只有一个熔断器 —— 主模型 401/超时连续 5 次之后，连"还从没试过的备用模型"
+# 也被一起拦掉，等于把唯一的退路和故障点绑在了同一根线上。现在谁失败谁自己熔断。
+_breakers: Dict[str, CircuitBreaker] = {}
+_breakers_lock = threading.Lock()
+
+# 最近一次真实调用最终落在哪个模型上：主模型挂了切到备用时，界面要能说清"这答案是谁答的"
+_LAST_USED_MODEL = ''
+_LAST_FALLBACK_USED = False
+
+
+def _breaker_key(provider, model) -> str:
+    return '%s|%s' % (provider or '', model or '')
+
+
+def _breaker_for(provider, model) -> CircuitBreaker:
+    """取（或首次创建）某个 provider+model 的熔断器"""
+    key = _breaker_key(provider, model)
+    with _breakers_lock:
+        b = _breakers.get(key)
+        if b is None:
+            b = CircuitBreaker(failure_threshold=5, recovery_timeout=120.0)
+            _breakers[key] = b
+        return b
+
+
+def _candidate_models(model: Optional[str]) -> list:
+    """本次调用的候选模型链：主模型在前，备用模型按配置顺序排后（去重、去空）。
+
+    语义参照 magpie 的 routing=order：先问第一个，答不上来再问下一个。
+    一个候选都没有（未选模型 = 用厂商默认模型）时返回 [None]，仍然要试一次。
+    """
+    chain = []
+    try:
+        from ai_engine import LLM
+        primary = (model or LLM.get('model') or '').strip()
+        fallbacks = LLM.get('fallback_models') or []
+    except Exception:
+        primary = (model or '').strip()
+        fallbacks = []
+    if primary:
+        chain.append(primary)
+    if isinstance(fallbacks, str):
+        fallbacks = re.split(r'[,，;；\n]+', fallbacks)
+    if isinstance(fallbacks, (list, tuple)):
+        for m in fallbacks:
+            name = str(m or '').strip()
+            if name and name not in chain:
+                chain.append(name)
+    return chain or [None]
+
+
+def _set_last_used(provider, model, fallback_used) -> None:
+    global _LAST_USED_MODEL, _LAST_FALLBACK_USED
+    _LAST_USED_MODEL = '%s|%s' % (provider or '', model or '')
+    _LAST_FALLBACK_USED = bool(fallback_used)
+
+
+def get_last_used_model() -> Tuple[str, bool]:
+    """最近一次成功调用用的模型（provider|model）与"是否切换到了备用模型" """
+    return _LAST_USED_MODEL, _LAST_FALLBACK_USED
+
+
+# ==================== 候选链失败留痕 ====================
+# 背景（2026-12-16）：主备链上线后，失败提示只剩「最后一个模型的最后一次错误」。
+#   主模型超时、备用模型名写错时，家长看到的是 404 model not found —— 他去查主模型
+#   怎么查都对，因为那个 404 根本不是主模型报的；反过来主模型的错也会被最后一跳盖掉。
+#   参照 magpie「每次尝试都留痕」，这里把每个候选模型各自的结局都记下来，
+#   失败提示能逐条说清是谁的错、错在哪。
+_LAST_CHAIN_FAILURES: list = []
+_MAX_CHAIN_FAILURES = 5
+
+
+def _last_error_text() -> str:
+    """取 ai_engine 记下的本次真实报错（已脱敏、一行化、160 字上限）"""
+    try:
+        from ai_engine import get_last_llm_error
+        return (get_last_llm_error() or '').strip()[:160]
+    except Exception:
+        return ''
+
+
+def reset_chain_failures() -> None:
+    del _LAST_CHAIN_FAILURES[:]
+
+
+def _record_chain_failure(model, index, kind, error='') -> None:
+    """记一个候选模型的结局：kind ∈ error / exception / breaker"""
+    if len(_LAST_CHAIN_FAILURES) >= _MAX_CHAIN_FAILURES:
+        return
+    text = str(error or '')[:160]
+    try:
+        from ai_engine import _sanitize_llm_error
+        text = _sanitize_llm_error(text)
+    except Exception:
+        pass
+    _LAST_CHAIN_FAILURES.append({
+        'model': str(model or ''),
+        'index': int(index or 0),
+        'kind': str(kind or 'error'),
+        'error': text,
+    })
+
+
+def get_last_chain_failures() -> list:
+    """最近一次调用里各候选模型的失败明细（成功返回时也保留，用于排查「为什么切过去了」）"""
+    return [dict(x) for x in _LAST_CHAIN_FAILURES]
+
+
+def summarize_chain_failures(failures=None, limit: int = 3) -> str:
+    """把候选链的逐模型失败拼成一句人能直接照着排查的话。
+
+    返回值约定（调用方据此决定要不要用）：
+      ''            → 没什么可补充的：单模型的一次失败交给 get_last_llm_error() 的旧文案，
+                      逐字不变（避免为了多模型把单模型的老提示改坏）
+      '所有候选…'    → 每个候选都在熔断中、一个请求都没发出去
+      '主模型…；备用1…' → 多候选各自的错，按链上顺序
+    """
+    items = get_last_chain_failures() if failures is None else list(failures or [])
+    if not items:
+        return ''
+    if all(str(i.get('kind') or '') == 'breaker' for i in items):
+        return '所有候选模型都在熔断中，本次未发起任何请求（约 2 分钟后自动恢复）'
+    if len(items) == 1:
+        return ''
+    parts = []
+    for it in items[:limit]:
+        idx = int(it.get('index') or 0)
+        name = str(it.get('model') or '') or '(厂商默认模型)'
+        label = '主模型' if idx == 0 else '备用%d' % idx
+        if str(it.get('kind') or '') == 'breaker':
+            parts.append('%s %s：熔断中，本次跳过' % (label, name))
+        else:
+            parts.append('%s %s：%s' % (label, name,
+                                        str(it.get('error') or '') or '调用失败（未给出原因）'))
+    text = '；'.join(parts)
+    if len(items) > limit:
+        text += '；另有 %d 个候选略' % (len(items) - limit)
+    return text
+
+
+def _attempt_once(question, baby_context, history, model, tools, execute_tool_fn,
+                  max_tool_rounds, max_tokens, trace_id):
+    """按候选模型真正打一次（工具调用 / 普通对话两条路）"""
+    if tools:
+        from ai_engine_tooling import call_llm_with_tools
+        from ai_engine import LLM, SYSTEM_PROMPT
+
+        messages = [{'role': 'system', 'content': LLM.get('system_prompt') or SYSTEM_PROMPT}]
+        if baby_context:
+            messages.append({'role': 'system', 'content': f'宝宝数据：{baby_context}'})
+        if history:
+            messages.extend(history)
+        messages.append({'role': 'user', 'content': question})
+        return call_llm_with_tools(
+            messages,
+            tools,
+            model_override=model,
+            execute_tool_fn=execute_tool_fn,
+            max_rounds=max_tool_rounds,
+            trace_id=trace_id,
+        )
+    return _call_llm_with_retry(question, baby_context, history, model,
+                                max_tokens=max_tokens, trace_id=trace_id)
 
 
 # ==================== 带韧性的 LLM 调用 ====================
@@ -255,21 +420,22 @@ def call_llm_with_resilience(
 ) -> Tuple[bool, Optional[str]]:
     """
     带完整韧性保护的 LLM 调用（支持工具调用 / Function Calling）。
-    
-    流程：缓存查询 → 熔断检查 → 重试调用 → 结果缓存
-    
+
+    流程：候选链（主模型 → 备用模型）逐个试，每个候选内部：
+          缓存查询 → 该模型自己的熔断检查 → 重试调用 → 结果缓存
+
     Args:
         model: 临时指定本次调用的模型（如 AI 对话页选择），不同模型缓存互不命中
         tools: 工具定义列表（OpenAI function calling 格式）
         execute_tool_fn: (tool_name, args_dict) -> dict 的执行回调
         max_tool_rounds: 工具调用最大循环次数
-        trace_id: 本次调用的链路 id；不传就自动生成。**重试也复用它**，
-                  这样一个 trace id 就能 grep 出同一趟调用的全部日志（含重试）。
-    
+        trace_id: 本次调用的链路 id；不传就自动生成。**切换备用模型与重试都复用它**，
+                  这样一个 trace id 就能 grep 出同一趟调用的全部日志。
+
     Returns:
         (success, answer)
     """
-    # 本趟调用的链路 id：往下贯穿到重试与底层 HTTP，日志可用 grep 'llm#<id>' 一次捞全
+    # 本趟调用的链路 id：往下贯穿到重试、备用切换与底层 HTTP，日志可用 grep 'llm#<id>' 一次捞全
     if not trace_id:
         try:
             from ai_engine import _new_trace_id
@@ -277,78 +443,80 @@ def call_llm_with_resilience(
         except Exception:
             trace_id = None
 
-    # 1. 缓存命中（仅当无工具调用时才使用缓存，因为工具结果可能受时间影响）
-    if use_cache and not tools:
-        try:
-            from ai_engine import LLM
-            _provider = LLM.get('provider') or ''
-        except Exception:
-            _provider = ''
-        cache_key = _make_cache_key(question, baby_context, history, model, _provider, max_tokens)
-        cached = _llm_cache.get(cache_key)
-        if cached is not None:
-            logger.debug("LLM 缓存命中: %s...", question[:30])
-            _trace('⓪', '缓存命中（provider=%s model=%s）→ 直接返回旧答案，未发起真实调用'
-                   % (_provider or '(空)', model or '(默认)'), trace_id)
-            return True, cached
-
-    # 2. 熔断检查
-    if not _circuit_breaker.can_execute():
-        logger.warning("熔断器断开，跳过 LLM 调用")
-        _trace('②', '熔断器状态=OPEN，跳过本次调用（连续失败达阈值后约 %ss 自动恢复）'
-               % getattr(_circuit_breaker, '_recovery_timeout', '?'), trace_id)
-        return False, None
-
-    # 3. 实际调用（带重试）
     try:
-        if tools:
-            # 走工具调用流程（多轮对话，失败不回退到单次调用因为工具调用是明确指定的）
-            from ai_engine_tooling import call_llm_with_tools
-            from ai_engine import LLM, SYSTEM_PROMPT
+        from ai_engine import LLM
+        provider = LLM.get('provider') or ''
+    except Exception:
+        provider = ''
 
-            # 构建基础消息
-            messages = [{'role': 'system', 'content': LLM.get('system_prompt') or SYSTEM_PROMPT}]
-            if baby_context:
-                messages.append({'role': 'system', 'content': f'宝宝数据：{baby_context}'})
-            if history:
-                messages.extend(history)
-            messages.append({'role': 'user', 'content': question})
+    candidates = _candidate_models(model)
+    # 每趟调用重置留痕：上一趟的失败不能算到这一趟头上
+    reset_chain_failures()
+    if len(candidates) > 1:
+        _trace('②', '模型主备链：%s（按顺序切换，前一个答不上来才问下一个）'
+               % ' → '.join(str(c or '(厂商默认)') for c in candidates), trace_id)
 
-            ok, answer = call_llm_with_tools(
-                messages,
-                tools,
-                model_override=model,
-                execute_tool_fn=execute_tool_fn,
-                max_rounds=max_tool_rounds,
-                trace_id=trace_id,
-            )
-            if ok and answer:
-                _circuit_breaker.record_success()
-                return True, answer
-            _circuit_breaker.record_failure()
-            _trace('⑦', '工具调用分支失败（ok=%s answer=%s）→ 记录一次熔断失败计数，当前状态=%s'
-                   % (ok, bool(answer), _circuit_breaker.state), trace_id)
-            return False, None
-        else:
-            ok, answer = _call_llm_with_retry(question, baby_context, history, model,
-                                              max_tokens=max_tokens, trace_id=trace_id)
-            if ok:
-                _circuit_breaker.record_success()
-                # 缓存结果
-                if use_cache and answer:
-                    _llm_cache.put(cache_key, answer)
-                return True, answer
-            else:
-                _circuit_breaker.record_failure()
-                _trace('⑦', '重试后仍未成功 → 记录一次熔断失败计数，当前状态=%s'
-                       % _circuit_breaker.state, trace_id)
-                return False, None
-    except Exception as e:
-        _circuit_breaker.record_failure()
-        logger.error("LLM 调用最终失败: %s", e)
-        _trace('✗', '韧性层异常中止 %s: %s → 熔断失败计数，当前状态=%s'
-               % (type(e).__name__, e, _circuit_breaker.state), trace_id)
-        return False, None
+    # 1. 缓存预检：整条候选链一起查（仅当无工具调用时）
+    #    ⚠ 必须"先全查再开打"：主模型已经坏了的时候，如果逐个边打边查，
+    #      每次都要先白打一遍主模型（连重试 + 退避）才轮到备用模型的缓存。
+    #    ⚠ 缓存键带候选模型：切到备用模型后不会命中主模型留下的答案。
+    if use_cache and not tools:
+        for idx, cand in enumerate(candidates):
+            cached = _llm_cache.get(_make_cache_key(question, baby_context, history, cand,
+                                                    provider, max_tokens))
+            if cached is not None:
+                logger.debug("LLM 缓存命中: %s...", question[:30])
+                _trace('⓪', '缓存命中（provider=%s model=%s）→ 直接返回旧答案，未发起真实调用'
+                       % (provider or '(空)', cand or '(默认)'), trace_id)
+                _set_last_used(provider, cand, idx > 0)
+                return True, cached
+
+    for idx, cand in enumerate(candidates):
+        # 2. 该候选模型自己的熔断检查（别的模型挂了不该连累它）
+        breaker = _breaker_for(provider, cand)
+        if not breaker.can_execute():
+            logger.warning("模型 %s 熔断中，跳过", cand or '(默认)')
+            _trace('②', '模型 %s 熔断中（连续失败达阈值，约 %ss 后自动半开试探）→ 跳过，试下一个'
+                   % (cand or '(厂商默认)', getattr(breaker, '_recovery_timeout', '?')), trace_id)
+            _record_chain_failure(cand, idx, 'breaker')
+            continue
+
+        # 3. 实际调用（带重试）
+        try:
+            ok, answer = _attempt_once(question, baby_context, history, cand, tools,
+                                       execute_tool_fn, max_tool_rounds, max_tokens, trace_id)
+        except Exception as e:
+            breaker.record_failure()
+            logger.error("LLM 调用异常(model=%s): %s", cand, e)
+            _trace('✗', '模型 %s 韧性层异常中止 %s: %s → 熔断失败计数 %s，试下一个'
+                   % (cand or '(默认)', type(e).__name__, e, breaker.state), trace_id)
+            # 重试装饰器抛的只是「LLM 调用未成功」这类壳子异常，真实原因在 ai_engine
+            # 记下的 _LAST_LLM_ERROR 里，优先用它
+            _record_chain_failure(cand, idx, 'exception',
+                                  _last_error_text() or ('%s: %s' % (type(e).__name__, e)))
+            continue
+
+        if ok and answer:
+            breaker.record_success()
+            if use_cache:
+                _llm_cache.put(_make_cache_key(question, baby_context, history, cand,
+                                               provider, max_tokens), answer)
+            _set_last_used(provider, cand, idx > 0)
+            if idx > 0:
+                _trace('⑦', '✓ 主模型没答上来，已切到备用模型 %s 并成功（第 %d 个候选）'
+                       % (cand, idx + 1), trace_id)
+            return True, answer
+
+        breaker.record_failure()
+        _record_chain_failure(cand, idx, 'error',
+                              _last_error_text() or '厂商没有返回可用内容')
+        _trace('⑦', '模型 %s 未成功 → 熔断失败计数（当前状态=%s）%s'
+               % (cand or '(默认)', breaker.state,
+                  '，试下一个候选' if idx + 1 < len(candidates) else '，候选链已到头'),
+               trace_id)
+
+    _trace('⑦', '候选链全部失败（共试 %d 个模型）→ 交给上层回退规则引擎' % len(candidates), trace_id)
+    return False, None
 
 
 @retry_with_backoff(max_retries=1, base_delay=0.5, max_delay=2.0,
@@ -397,10 +565,26 @@ def _call_llm_with_retry(
 # ==================== 管理接口 ====================
 
 def get_ai_client_stats() -> dict:
-    """获取 AI 客户端运行统计"""
+    """获取 AI 客户端运行统计
+
+    `circuit_breaker` 保持旧字段语义：**当前主模型**那一个熔断器的状态
+    （界面上的"熔断中"说的就是主模型）；`breakers` 给出每个模型的明细。
+    """
+    try:
+        from ai_engine import LLM
+        provider, model = LLM.get('provider') or '', LLM.get('model') or ''
+    except Exception:
+        provider, model = '', ''
+    with _breakers_lock:
+        detail = {k: b.stats for k, b in _breakers.items()}
+        primary = _breakers.get(_breaker_key(provider, model))
     return {
         "cache": _llm_cache.stats,
-        "circuit_breaker": _circuit_breaker.stats,
+        "circuit_breaker": primary.stats if primary else
+        {"state": CircuitBreaker.CLOSED, "failure_count": 0, "success_count": 0},
+        "breakers": detail,
+        "last_used_model": _LAST_USED_MODEL,
+        "fallback_used": _LAST_FALLBACK_USED,
     }
 
 
@@ -411,7 +595,8 @@ def clear_ai_cache() -> None:
 
 
 def reset_circuit_breaker() -> None:
-    """手动重置熔断器"""
-    global _circuit_breaker
-    _circuit_breaker = CircuitBreaker(failure_threshold=5, recovery_timeout=120.0)
-    logger.info("熔断器已重置")
+    """手动重置所有模型的熔断器（改配置后必须调，否则"改完像没生效"）"""
+    global _breakers
+    with _breakers_lock:
+        _breakers = {}
+    logger.info("熔断器已重置（全部模型）")

@@ -477,9 +477,10 @@ chk("有 _disk_needs_coercion（判断磁盘值是否会被收口改掉）",
 chk("回灌路径真的按它决定要不要落盘（不是写死 persist=True）",
     "_dirty = _disk_needs_coercion(cfg)" in ai_src and "_apply(persist=True)" in ai_src,
     "回灌没有接上脏值检测")
-chk("回写时用内存里的**密文**而不是明文（api_key 单独换回来）",
-    "to_save['api_key'] = LLM.get('api_key')" in ai_src,
-    "回写路径没有换回密文 —— 会写出明文 Key")
+chk("回写时 api_key 用磁盘原值（既不写明文、也不重加密一遍）",
+    "to_save['api_key'] = cfg.get('api_key')" in ai_src
+    and "to_save['api_key'] = LLM.get('api_key')" not in ai_src,
+    "回写路径没把 api_key 换回磁盘原值 —— 可能写出明文，或把密文换成另一种加密形态")
 
 print()
 print("=" * 62)

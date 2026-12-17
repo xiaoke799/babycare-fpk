@@ -212,28 +212,54 @@ def get_growth_velocity(baby_id):
 
     result = {"days_diff": days_diff}
 
-    # 体重速度 (kg/day)
-    if latest["weight"] and previous["weight"]:
-        weight_diff = latest["weight"] - previous["weight"]
-        result["weight_velocity"] = round(weight_diff / days_diff, 4)
-        result["weight_diff"] = round(weight_diff, 2)
-        # 评估：按（纠正）月龄分档，速度带见 growth_utils._WEIGHT_BANDS
-        daily_g = weight_diff * 1000 / days_diff
-        result["weight_assessment"] = growth_utils.assess_weight_velocity(daily_g, age_months_latest)
+    # 速度一律用**多时点最小二乘**，不再用"末两条相减"。
+    # 末两条往往只隔 1~3 天（家长连着量），除出来的是秤的噪声：
+    # 家用秤 ±50g，两点差 100g / 2 天 = 50g/天，而婴儿真实速度是 20~35g/天，
+    # 于是"增重偏快"和"增重偏慢"会在相邻两天互相翻转。
+    # 跨度不足 14 天时只给数值、不给结论（reliable=False）。
+    # 各指标的日速与"末两条差"都从这里算；返回片段，由调用处显式写字段。
+    # ⚠ 字段名必须是字面量：前端读的是 weight_/height_/head_ 三套前缀，
+    #   先前用 f"{metric_key}_velocity" 拼串，既让 head 落成 head_circumference_*
+    #   （前端 v.head_velocity 恒 undefined，卡片永不显示），也让字段名静态判据
+    #   （.workbuddy/scripts/verify_field_names.py）扫不到、只能报假阳性。
+    def _velocity_core(col, scale, assess_fn):
+        pts = [(r["record_date"], r[col]) for r in records if r[col]]
+        vel = growth_utils.velocity_from_points(pts)
+        if not vel:
+            return None
+        payload = {
+            "velocity": round(vel["daily"], 4),                        # kg/天 或 cm/天
+            "diff": round(vel["daily"] * vel["span_days"], 2),
+            "basis": {
+                "n": vel["n"],
+                "span_days": vel["span_days"],
+                "reliable": vel["reliable"],
+            },
+            "assessment": "记录跨度不足 14 天，暂不评估",
+        }
+        if vel["reliable"] and age_months_latest is not None:
+            payload["assessment"] = assess_fn(vel["daily"] * scale, age_months_latest)
+        return payload
 
-    # 身高速度 (cm/day)
-    if latest["height"] and previous["height"]:
-        height_diff = latest["height"] - previous["height"]
-        result["height_velocity"] = round(height_diff / days_diff, 4)
-        result["height_diff"] = round(height_diff, 1)
-        daily_cm = height_diff / days_diff
-        result["height_assessment"] = growth_utils.assess_height_velocity(daily_cm, age_months_latest)
+    w = _velocity_core("weight", 1000.0, growth_utils.assess_weight_velocity)
+    if w:
+        result["weight_velocity"] = w["velocity"]
+        result["weight_diff"] = w["diff"]
+        result["weight_basis"] = w["basis"]
+        result["weight_assessment"] = w["assessment"]
 
-    # 头围速度 (cm/day)
-    if latest["head_circumference"] and previous["head_circumference"]:
-        head_diff = latest["head_circumference"] - previous["head_circumference"]
-        result["head_velocity"] = round(head_diff / days_diff, 4)
-        result["head_diff"] = round(head_diff, 1)
+    h = _velocity_core("height", 1.0, growth_utils.assess_height_velocity)
+    if h:
+        result["height_velocity"] = h["velocity"]
+        result["height_diff"] = h["diff"]
+        result["height_basis"] = h["basis"]
+        result["height_assessment"] = h["assessment"]
+
+    hc = _velocity_core("head_circumference", 1.0, lambda d, m: "正常")
+    if hc:
+        result["head_velocity"] = hc["velocity"]
+        result["head_diff"] = hc["diff"]
+        result["head_basis"] = hc["basis"]
 
     # 总增长（从第一条记录开始）
     if len(records) > 2:
@@ -257,7 +283,32 @@ def get_growth_velocity(baby_id):
 
 @bp.route("/api/babies/<int:baby_id>/record-growth-correlation", methods=["GET"])
 def get_record_growth_correlation(baby_id):
-    """获取记录与成长的关联统计数据（喂养/睡眠与体重增长的关系）"""
+    """获取记录与成长的关联统计数据（喂养/睡眠与体重增长的关系）
+
+    ⚠ 这个卡片过去在前端写死了三组阈值，全部忽略年龄，会给出**错误警告**：
+
+      1) 体重增速：`weight_velocity >= 15 / >= 10 / else 偏慢`，单位是 g/天。
+         那是 0–3 月龄的口径；1–2 岁真实增速只有 4~12g/天、2 岁以上 3~9g/天，
+         于是**任何一个幼儿正常的增重都会被判「体重增长偏慢，建议增加喂养量或咨询医生」**。
+         且原值来自「末两条相减 / 间隔」：家长连量两天，家用秤 ±50g 的误差
+         会放大成 ±25g/天 的"速度"，相邻两天结论互相翻转。
+         现在一律走 growth_utils.velocity_from_points（多时点最小二乘 + 14 天跨度门槛）
+         + assess_weight_velocity（分龄正常带），与 /growth-velocity、AI 同源。
+
+      2) 睡眠：前端拿「30 天总睡眠 / 30」比固定 14/12 小时。没记满 30 天的家庭
+         被除小（记 10 天也除以 30），且 14/12 是 1–2 岁的口径：3 岁睡 11 小时
+         （WHO 2019 3–4 岁 10–13h）会被报「睡眠偏少，可能影响生长发育」。
+         现在分母是「有睡眠记录的天数」，区间由 sleep_utils.sleep_judge_band 分龄给
+         （0-59 月龄 WHO 2019，60 月龄起 AASM 2016）。
+
+      3) 喂养：前端写死 600/400ml/天。6 岁孩子按《中国学龄儿童平衡膳食宝塔（2022）》
+         「每天至少 300g 奶及奶制品」本就达标，300ml 会被判「日均喂养量偏低」。
+         现在 ≥12 月龄走 ai_engine.milk_band（13–24 月 500 / 2–5 岁 350~500 / ≥6 岁
+         至少 300），<12 月龄按逐月档（每次量 × 次数）±30% 判；
+         分母是「有喝奶记录的天数」，只记饭的那几天不算"喝了 0ml"。
+    """
+    import sleep_utils
+
     db = get_db()
     today = datetime.date.today()
     month_ago = (today - datetime.timedelta(days=30)).strftime("%Y-%m-%d")
@@ -271,28 +322,68 @@ def get_record_growth_correlation(baby_id):
                                     THEN amount ELSE 0 END), 0) as total_amount,
                   COALESCE(AVG(CASE WHEN feeding_type IN ('breast','bottle','bottle_breast','mixed')
                                     THEN amount END), 0) as avg_amount,
-                  COUNT(DISTINCT date(start_time)) as active_days
+                  COUNT(DISTINCT date(start_time)) as active_days,
+                  COUNT(DISTINCT CASE WHEN feeding_type IN ('breast','bottle','bottle_breast','mixed')
+                                      THEN date(start_time) END) as milk_days
            FROM feeding_records
            WHERE baby_id = ? AND date(start_time) >= ?""",
         (baby_id, month_ago),
     ).fetchone()
 
-    # 近30天睡眠统计
+    # 近30天睡眠统计（多一列 active_days：日均睡眠的分母）
     sleep_stats = db.execute(
         """SELECT COALESCE(SUM(duration_minutes), 0) as total_minutes,
                   COALESCE(AVG(duration_minutes), 0) as avg_session,
-                  COUNT(*) as total_sessions
+                  COUNT(*) as total_sessions,
+                  COUNT(DISTINCT date(start_time)) as active_days
            FROM sleep_records
            WHERE baby_id = ? AND date(start_time) >= ?""",
         (baby_id, month_ago),
     ).fetchone()
 
-    # 最近两次成长记录（用于计算增长）
+    # 最近两次成长记录（用于算「变化量」）与全部记录（用于算速度）
     growth_records = db.execute(
         """SELECT * FROM growth_records
            WHERE baby_id = ? ORDER BY record_date DESC LIMIT 2""",
         (baby_id,),
     ).fetchall()
+    all_growth = db.execute(
+        """SELECT record_date, weight, height FROM growth_records
+           WHERE baby_id = ? ORDER BY record_date ASC""",
+        (baby_id,),
+    ).fetchall()
+
+    # 月龄：以最新成长记录当天为准（早产儿走纠正月龄，与成长页同一口径）；
+    # 算不出月龄就不下任何分龄结论 —— 宁可不说，也不能拿错档去判。
+    age_months = None
+    baby_row = db.execute('SELECT birthday, due_date FROM babies WHERE id = ?',
+                          (baby_id,)).fetchone()
+    if baby_row and baby_row['birthday']:
+        _ref = growth_records[0]['record_date'] if growth_records else None
+        try:
+            age_months, _ = growth_utils.corrected_age_months(
+                baby_row['birthday'], baby_row['due_date'], _ref)
+        except Exception:
+            age_months = None
+
+    # 体重增速：多时点最小二乘（g/天）+ 分龄正常带
+    weight_velocity = None
+    weight_assessment = None
+    weight_basis = None
+    _pts = [(r['record_date'], r['weight']) for r in all_growth if r['weight']]
+    _vel = growth_utils.velocity_from_points(_pts)
+    if _vel:
+        weight_velocity = round(_vel['daily'] * 1000, 1)
+        weight_basis = {'n': _vel['n'], 'span_days': _vel['span_days'],
+                        'reliable': _vel['reliable']}
+        if not _vel['reliable']:
+            weight_assessment = ('记录跨度不足 %d 天，暂不评估增重速度'
+                                 % growth_utils.VELOCITY_MIN_SPAN_DAYS)
+        elif age_months is None:
+            weight_assessment = '月龄未知，暂不评估增重速度'
+        else:
+            weight_assessment = growth_utils.assess_weight_velocity(
+                _vel['daily'] * 1000, age_months)
 
     growth_data = None
     if len(growth_records) >= 2:
@@ -316,25 +407,77 @@ def get_record_growth_correlation(baby_id):
                 "latest_height": latest["height"],
                 "previous_height": previous["height"],
                 "height_diff": round((latest["height"] or 0) - (previous["height"] or 0), 1) if latest["height"] and previous["height"] else None,
-                "weight_velocity": round(((latest["weight"] or 0) - (previous["weight"] or 0)) / days_diff * 1000, 1) if latest["weight"] and previous["weight"] else None,
+                "weight_velocity": weight_velocity,
+                "weight_basis": weight_basis,
+                "weight_assessment": weight_assessment,
             }
 
-    # 最新成长数据
+    # 睡眠：日均值分母是「有睡眠记录的天数」
+    _sleep_days = sleep_stats["active_days"] or 0
+    daily_sleep = (sleep_stats["total_minutes"] / 60.0 / _sleep_days) if _sleep_days else None
+    sleep_assessment = None
+    sleep_reference = None
+    _sband = sleep_utils.sleep_judge_band(age_months)
+    if daily_sleep is not None:
+        if _sband is None:
+            sleep_assessment = '月龄超出参考范围，暂不评估'
+        else:
+            _lo, _hi, _src = _sband
+            sleep_reference = '%g-%g 小时/天（%s）' % (_lo, _hi, _src)
+            if daily_sleep < _lo:
+                sleep_assessment = '偏少'
+            elif daily_sleep > _hi:
+                sleep_assessment = '偏多'
+            else:
+                sleep_assessment = '正常'
+
+    # 喂养：奶量分龄档，分母是「有喝奶记录的天数」
+    _milk_days = feeding_stats["milk_days"] or 0
+    daily_milk = (feeding_stats["total_amount"] / _milk_days) if _milk_days else None
+    feeding_assessment = None
+    feeding_reference = None
+    if daily_milk is not None and age_months is not None:
+        from ai_engine import FEEDING_GUIDELINES, milk_band
+        _band = milk_band(int(age_months))
+        if _band:
+            _low, _high = _band['low'], _band['high']
+            feeding_reference = '%s每天%s' % (_band['label'], _band['ref_text'])
+        else:
+            _per, _times, _note = FEEDING_GUIDELINES[min(int(age_months), 12)]
+            _target = _per * _times
+            _low, _high = _target * 0.7, _target * 1.3
+            feeding_reference = '%d 月龄每天约 %dml' % (int(age_months), _target)
+        if daily_milk < _low:
+            feeding_assessment = '偏低'
+        elif _high is not None and daily_milk > _high:
+            feeding_assessment = '偏高'
+        else:
+            feeding_assessment = '正常'
+
     latest_growth = growth_records[0] if growth_records else None
 
     return jsonify({
         "success": True,
         "data": {
+            "age_months": round(age_months, 1) if age_months is not None else None,
             "feeding_30d": {
                 "total_count": feeding_stats["total_count"],
                 "total_amount": feeding_stats["total_amount"],
                 "avg_amount": round(feeding_stats["avg_amount"], 1),
                 "active_days": feeding_stats["active_days"],
+                "milk_days": _milk_days,
+                "daily_milk": round(daily_milk, 0) if daily_milk is not None else None,
+                "reference": feeding_reference,
+                "assessment": feeding_assessment,
             },
             "sleep_30d": {
                 "total_hours": round(sleep_stats["total_minutes"] / 60, 1),
                 "avg_session_minutes": round(sleep_stats["avg_session"], 1),
                 "total_sessions": sleep_stats["total_sessions"],
+                "active_days": _sleep_days,
+                "daily_hours": round(daily_sleep, 1) if daily_sleep is not None else None,
+                "reference": sleep_reference,
+                "assessment": sleep_assessment,
             },
             "growth_trend": growth_data,
             "latest": {

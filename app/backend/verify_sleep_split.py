@@ -236,7 +236,12 @@ chk(sc.get("should_consult") is True, "BISQ should_consult=True", str(sc))
 chk("不是诊断" in (sc.get("note") or ""), "BISQ 文案声明不是诊断", sc.get("note"))
 bands = dd.get("bands") or {}
 chk(bands.get("total_h") and bands.get("who_24h"), "10 月龄有 Galland/WHO 参考带", str(bands.get("age_band")))
-chk(bands.get("age_band") == "7-11m", "10 月龄落在 7-11m 带", bands.get("age_band"))
+# 300 天＝9~10 月龄，落在 Galland 的 ≤9 月与 ≤12 月两点之间（原文没有 7-11 月这一档，
+# 旧的 "7-11m" 是自造档名，已废）。这里只断言「取的是这两点之间的档」。
+chk(bands.get("age_band") in ("9m", "10m", "11m"),
+    "300 天宝宝取 ≤9↔≤12 月之间的档（不再有自造的 7-11m）", bands.get("age_band"))
+chk(12.6 <= (bands.get("total_h") or [0])[0] <= 12.9,
+    "总睡眠均值落在 ≤9 月 12.6 与 ≤12 月 12.9 之间", bands.get("total_h"))
 
 # 负向：单段长夜觉 + 充足小睡 → 不触发 BISQ
 with app.app_context():

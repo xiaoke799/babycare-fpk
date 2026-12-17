@@ -25,8 +25,10 @@ from validators import as_text, as_flag
 bp = Blueprint("consent", __name__, url_prefix="/api/consent")
 
 # 政策版本号：内容有**实质性变更**时必须 +1，前端会据此重新征求同意
+# 中文协议与隐私政策都改时两边一起升（正文里的版本号在 USER_AGREEMENT.md /
+# PRIVACY.md 表头，三处必须同值，否则用户点开看到的版本与同意记录对不上）
 TERMS_VERSION = "1.2"
-PRIVACY_VERSION = "2026-10-03"
+PRIVACY_VERSION = "1.2"
 
 DOC_BASE = "/legal"
 

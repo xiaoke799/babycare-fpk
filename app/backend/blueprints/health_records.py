@@ -281,12 +281,17 @@ _WHO_ANCHORS = (('p3', 3.0), ('p15', 15.0), ('p50', 50.0), ('p85', 85.0), ('p97'
 def _calc_percentile(value, age_months, metric='height', gender='boy'):
     """按 WHO 参考表估算百分位（0-100 的数值，前端直接展示成"N 分位"）。
 
-    做法与 analytics._get_who_percentile 保持一致：
-      1. 从 who_*_percentiles 取该性别的参考点；
-      2. growth_utils.interpolate_reference 按日龄线性插值出 p3/p15/p50/p85/p97；
-      3. 在这 5 个锚点之间线性插值，得到数值百分位。
+    流程：
+      1. WHO 表取该性别逐日参考点（0~1856 天全覆盖，无需外推）；
+      2. `interpolate_reference` 按日龄线性插值出 p3/p15/p50/p85/p97；
+      3. `percentile_from_ref` 在 **z 空间**插值出精确百分位。
 
-    说明：性别只认 boy/girl，其余（如未填写的 'other'）沿用旧行为按女孩曲线估算。
+    ⚠ 第 3 步不能改成"数值空间线性插值"：p3/p15/p50/p85/p97 对应的 z 依次是
+    -1.88/-1.04/0/+1.04/+1.88，数值轴上间距不等，直接连直线会把中段压平，
+    实测中位附近偏差 2 个百分点以上（详见 growth_utils.percentile_from_ref）。
+
+    ⚠ 性别映射统一走 growth_utils.resolve_who_sex：'other'/未填不再静默当女童
+    而不留痕迹，is_unknown 为真时上层应标注「性别未填，按女童曲线估算」。
     """
     if value is None or age_months is None:
         return None
@@ -294,7 +299,7 @@ def _calc_percentile(value, age_months, metric='height', gender='boy'):
     if not table:
         return None
 
-    sex = 'boy' if gender == 'boy' else 'girl'
+    sex, _unknown = growth_utils.resolve_who_sex(gender)
     # 参考表以"天"为键，这里用平均月长换算，避免 //30 的累计误差
     age_in_days = float(age_months) * 30.4375
 
@@ -304,27 +309,11 @@ def _calc_percentile(value, age_months, metric='height', gender='boy'):
         'WHERE sex = ? ORDER BY age_in_days',
         (sex,)
     ).fetchall()
-    ref = growth_utils.interpolate_reference(rows, age_in_days)
+    # clamp=False：超出 0~1856 天（约 5 岁）不给结论，而不是拿端点曲线硬套
+    ref = growth_utils.interpolate_reference(rows, age_in_days, clamp=False)
     if not ref:
         return None
-
-    anchors = [(ref.get(k), pct) for k, pct in _WHO_ANCHORS if ref.get(k) is not None]
-    if len(anchors) < 2:
-        return None
-
-    v = float(value)
-    # 低于 P3 / 高于 P97 一律钳到端点，不做不可靠外推
-    if v <= anchors[0][0]:
-        return anchors[0][1]
-    if v >= anchors[-1][0]:
-        return anchors[-1][1]
-
-    for (v0, p0), (v1, p1) in zip(anchors, anchors[1:]):
-        if v0 <= v <= v1:
-            if v1 == v0:
-                return round(p0, 1)
-            return round(p0 + (v - v0) / (v1 - v0) * (p1 - p0), 1)
-    return None
+    return growth_utils.percentile_from_ref(float(value), ref)
 
 
 # ==================== 综合概览 ====================
@@ -438,7 +427,7 @@ def health_summary(baby_id):
             if latest_weight:
                 weight_percentile = round(_calc_percentile(latest_weight, age_m, 'weight', gender), 1)
 
-        # 最近体温 / 是否发热（38.0 起算发热，概览一眼能看到）
+        # 最近体温 / 是否发热（按该条记录的测量部位阈值判，概览一眼能看到）
         # 表名是 temperature_records（不是 temperatures）
         latest_temp = db.execute(
             "SELECT temperature, measure_time, measure_method, is_fever FROM temperature_records "
@@ -450,11 +439,17 @@ def health_summary(baby_id):
             if latest_temp and latest_temp["temperature"] is not None else None
         )
         temperature_time = latest_temp["measure_time"] if latest_temp else None
-        # 优先信库里的 is_fever 标记；没有就按 38.0 阈值现算
+        # 优先信库里的 is_fever 标记；没有（历史行 / 外部导入）就按**该条记录的测量部位**
+        # 阈值现算。原来这里写死 38.0：写入侧用的是 FEVER_THRESHOLDS（腋温 37.5 /
+        # 口温 37.8 / 耳温 38.0 / 肛温 38.0），于是 is_fever 为空时一条 37.6℃ 腋温
+        # 记录（已经算发烧）在概览里被判成「不发热」，与录入页的结论自相矛盾。
         if latest_temp is not None and latest_temp["is_fever"] is not None:
             has_fever = bool(int(latest_temp["is_fever"]))
         else:
-            has_fever = bool(latest_temperature is not None and latest_temperature >= 38.0)
+            from blueprints.health import FEVER_THRESHOLDS  # 延迟导入，避免 Blueprint 循环依赖
+            _method = (latest_temp["measure_method"] if latest_temp else None) or "ear"
+            _threshold = FEVER_THRESHOLDS.get(_method, FEVER_THRESHOLDS["ear"])
+            has_fever = bool(latest_temperature is not None and latest_temperature >= _threshold)
 
         return jsonify({
             'success': True,
@@ -1080,9 +1075,12 @@ def milestones_template_init(baby_id):
         ('motor_sit_alone', '独坐', 'motor', 6),
         ('motor_crawl', '爬行', 'motor', 8),
         ('motor_stand_support', '扶站', 'motor', 9),
-        ('motor_stand_alone', '独站', 'motor', 11),
-        ('motor_walk', '独走', 'motor', 12),
-        ('motor_run', '跑', 'motor', 18),
+        ('motor_stand_alone', '独站', 'motor', 12),
+        # 独走按 CDC/AAP 2022「walks alone = 18 月龄（75% 儿童能完成）」定档。
+        # 原写 12 月龄，与本项目红黄旗数据「满 18 个月还不会独走」(guidance_data.py)
+        # 自相矛盾：12 月龄就暗示"该会走了"，真正该转诊的 18 月龄反而被淹没。
+        ('motor_walk', '独走', 'motor', 18),
+        ('motor_run', '跑', 'motor', 24),
         ('motor_jump', '双脚跳', 'motor', 24),
         ('motor_climb', '上下楼梯', 'motor', 24),
         # 精细运动 (fine_motor)
@@ -1553,43 +1551,165 @@ def feeding_summary_generate(baby_id):
 # ==================== 疫苗计划管理 ====================
 
 # 国家免疫规划疫苗程序表（一类疫苗）
-VACCINE_SCHEDULE = [
-    {'name': '乙肝疫苗', 'dose': 1, 'scheduled_days': 0, 'type': 'free', 'note': '出生24小时内'},
-    {'name': '卡介苗', 'dose': 1, 'scheduled_days': 0, 'type': 'free', 'note': '出生时'},
-    {'name': '乙肝疫苗', 'dose': 2, 'scheduled_days': 30, 'type': 'free', 'note': '1月龄'},
-    {'name': '脊灰疫苗', 'dose': 1, 'scheduled_days': 60, 'type': 'free', 'note': '2月龄'},
-    {'name': '脊灰疫苗', 'dose': 2, 'scheduled_days': 90, 'type': 'free', 'note': '3月龄'},
-    {'name': '百白破疫苗', 'dose': 1, 'scheduled_days': 90, 'type': 'free', 'note': '3月龄'},
-    {'name': '脊灰疫苗', 'dose': 3, 'scheduled_days': 120, 'type': 'free', 'note': '4月龄'},
-    {'name': '百白破疫苗', 'dose': 2, 'scheduled_days': 120, 'type': 'free', 'note': '4月龄'},
-    {'name': '百白破疫苗', 'dose': 3, 'scheduled_days': 150, 'type': 'free', 'note': '5月龄'},
-    {'name': '乙肝疫苗', 'dose': 3, 'scheduled_days': 180, 'type': 'free', 'note': '6月龄'},
-    {'name': 'A群流脑多糖疫苗', 'dose': 1, 'scheduled_days': 180, 'type': 'free', 'note': '6月龄'},
-    {'name': '麻腮风疫苗', 'dose': 1, 'scheduled_days': 240, 'type': 'free', 'note': '8月龄'},
-    {'name': '乙脑减毒活疫苗', 'dose': 1, 'scheduled_days': 240, 'type': 'free', 'note': '8月龄'},
-    {'name': 'A群流脑多糖疫苗', 'dose': 2, 'scheduled_days': 270, 'type': 'free', 'note': '9月龄'},
-    {'name': '甲肝灭活疫苗', 'dose': 1, 'scheduled_days': 540, 'type': 'free', 'note': '18月龄'},
-    {'name': '百白破疫苗', 'dose': 4, 'scheduled_days': 540, 'type': 'free', 'note': '18月龄'},
-    {'name': '麻腮风疫苗', 'dose': 2, 'scheduled_days': 540, 'type': 'free', 'note': '18月龄'},
-    {'name': '甲肝灭活疫苗', 'dose': 2, 'scheduled_days': 720, 'type': 'free', 'note': '2岁'},
-    {'name': '乙脑减毒活疫苗', 'dose': 2, 'scheduled_days': 720, 'type': 'free', 'note': '2岁'},
-    {'name': 'A群C群流脑多糖疫苗', 'dose': 1, 'scheduled_days': 1080, 'type': 'free', 'note': '3岁'},
-    {'name': '脊灰疫苗', 'dose': 4, 'scheduled_days': 1440, 'type': 'free', 'note': '4岁'},
-    {'name': '白破疫苗', 'dose': 1, 'scheduled_days': 2160, 'type': 'free', 'note': '6岁'},
-    {'name': 'A群C群流脑多糖疫苗', 'dose': 2, 'scheduled_days': 2160, 'type': 'free', 'note': '6岁'},
+#
+# ⚠ 两个硬约束，改表前务必读完：
+#
+# 1) **版本必须双轨**。2025-01-01 起全国执行新百白破程序（国疾控卫免发〔2024〕20 号）：
+#    百白破由 3/4/5 月龄 + 18 月龄（4 剂）改为 **2/4/6 月龄 + 18 月龄 + 6 周岁（5 剂）**，
+#    原 6 周岁白破被百白破替代。但对 2025 年前出生的孩子，其已接种的 3/4/5 月龄剂次
+#    是按旧程序打的，若统一按新表展示，会把"已完成"判成"漏种 2 月龄那针"。
+#    因此按生日分版本：出生日期 >= 2025-01-01 用新版，之前用 2021 版。
+#
+# 2) **日期必须按日历月算，不能用"N × 30 天"**。月长 28~31 天不等，
+#    +30×6=180 天，而"满 6 月龄"在 8 月出生时是 184 天、2 月出生是 181 天，
+#    于是 2 月出生的孩子会在还差 1 天满 6 月龄时被提示"今天该打第 3 针乙肝"。
+#    本表只存 `months`（月龄），实际日期一律由 growth_utils.add_calendar_months 推。
+#    `scheduled_days` 仅为兼容旧字段保留（= months×30），**不得用于算日期**。
+#
+# 3) **6 周岁那一针不是"老程序就打白破"**。同一份通知的技术方案写明衔接规则：
+#    「2025-01-01 起，未满 7 周岁儿童，如 6 周岁尚未接种白破疫苗，应在 6 周岁接种 1 剂
+#     百白破疫苗，不再接种白破疫苗；如 6 周岁已接种白破疫苗，不再接种百白破疫苗。」
+#    也就是说按生日一刀切（<2025-01-01 全走白破）会算错：2024 年出生的孩子 2030 年才满 6 岁，
+#    那时早该打百白破第 5 剂，标成"白破"会让家长照着错名字去打针，
+#    且完成判定按（名称+剂次）配对，真种了百白破第 5 剂也匹配不上、反被判漏种。
+#    所以老程序的 6 周岁针再按"满 6 周岁是否落在 2025-01-01 之后"细分一次：
+#    生日 >= 2019-01-01 的，6 周岁针改为百白破第 5 剂。
+VACCINE_SWITCH_DATE = datetime.date(2025, 1, 1)
+
+# 6 周岁针的衔接分界（见上面第 3 条）：生日在这天及以后，6 周岁必然在 2025-01-01 之后。
+# 2019-01-01 之前出生的孩子，6 周岁已在旧程序下完成，仍是白破。
+DT_SIX_YEAR_SWITCH_BIRTH = datetime.date(2019, 1, 1)
+
+
+def _vax(name, dose, months, note, type_='free'):
+    """构造一条免疫程序条目。months 是唯一权威时点，scheduled_days 只是兼容值。"""
+    return {
+        'name': name,
+        'dose': dose,
+        'months': months,
+        'scheduled_days': months * 30,
+        'type': type_,
+        'note': note,
+    }
+
+
+# 2025 版（2025-01-01 及以后出生）
+VACCINE_SCHEDULE_2025 = [
+    _vax('乙肝疫苗', 1, 0, '出生24小时内'),
+    _vax('卡介苗', 1, 0, '出生时'),
+    _vax('乙肝疫苗', 2, 1, '1月龄'),
+    _vax('脊灰疫苗', 1, 2, '2月龄（灭活）'),
+    _vax('百白破疫苗', 1, 2, '2月龄'),
+    _vax('脊灰疫苗', 2, 3, '3月龄（灭活）'),
+    _vax('脊灰疫苗', 3, 4, '4月龄（减毒活）'),
+    _vax('百白破疫苗', 2, 4, '4月龄'),
+    _vax('百白破疫苗', 3, 6, '6月龄'),
+    _vax('乙肝疫苗', 3, 6, '6月龄'),
+    _vax('A群流脑多糖疫苗', 1, 6, '6月龄'),
+    _vax('麻腮风疫苗', 1, 8, '8月龄'),
+    _vax('乙脑减毒活疫苗', 1, 8, '8月龄'),
+    _vax('A群流脑多糖疫苗', 2, 9, '9月龄'),
+    _vax('甲肝灭活疫苗', 1, 18, '18月龄'),
+    _vax('百白破疫苗', 4, 18, '18月龄'),
+    _vax('麻腮风疫苗', 2, 18, '18月龄'),
+    _vax('甲肝灭活疫苗', 2, 24, '2岁'),
+    _vax('乙脑减毒活疫苗', 2, 24, '2岁'),
+    _vax('A群C群流脑多糖疫苗', 1, 36, '3岁'),
+    _vax('脊灰疫苗', 4, 48, '4岁（减毒活）'),
+    _vax('百白破疫苗', 5, 72, '6周岁'),
+    _vax('A群C群流脑多糖疫苗', 2, 72, '6岁'),
 ]
 
-# 常见自费疫苗推荐
-PAID_VACCINES = [
-    {'name': '五联疫苗', 'doses': [60, 90, 120, 540], 'type': 'paid', 'note': '替代百白破+脊灰+Hib'},
-    {'name': '十三价肺炎疫苗', 'doses': [90, 120, 150, 360], 'type': 'paid', 'note': '2/4/6月龄+加强'},
-    {'name': '五价轮状病毒疫苗', 'doses': [60, 90, 120], 'type': 'paid', 'note': '口服，6周龄起'},
-    {'name': '手足口疫苗(EV71)', 'doses': [180, 210], 'type': 'paid', 'note': '6月龄后，2针'},
-    {'name': '水痘疫苗', 'doses': [360, 1080], 'type': 'paid', 'note': '1岁+4岁'},
-    {'name': '流感疫苗', 'doses': [180], 'type': 'paid', 'note': '6月龄后每年接种'},
-    {'name': 'AC结合流脑疫苗', 'doses': [90, 120, 150], 'type': 'paid', 'note': '替代A群流脑'},
-    {'name': 'Hib疫苗', 'doses': [60, 90, 120, 540], 'type': 'paid', 'note': '2/4/6月龄+加强'},
+# 2021 版（2024-12-31 及以前出生）：百白破 3/4/5 月龄 + 18 月龄，6 周岁为白破
+VACCINE_SCHEDULE_2021 = [
+    _vax('乙肝疫苗', 1, 0, '出生24小时内'),
+    _vax('卡介苗', 1, 0, '出生时'),
+    _vax('乙肝疫苗', 2, 1, '1月龄'),
+    _vax('脊灰疫苗', 1, 2, '2月龄（灭活）'),
+    _vax('脊灰疫苗', 2, 3, '3月龄（灭活）'),
+    _vax('百白破疫苗', 1, 3, '3月龄'),
+    _vax('脊灰疫苗', 3, 4, '4月龄（减毒活）'),
+    _vax('百白破疫苗', 2, 4, '4月龄'),
+    _vax('百白破疫苗', 3, 5, '5月龄'),
+    _vax('乙肝疫苗', 3, 6, '6月龄'),
+    _vax('A群流脑多糖疫苗', 1, 6, '6月龄'),
+    _vax('麻腮风疫苗', 1, 8, '8月龄'),
+    _vax('乙脑减毒活疫苗', 1, 8, '8月龄'),
+    _vax('A群流脑多糖疫苗', 2, 9, '9月龄'),
+    _vax('甲肝灭活疫苗', 1, 18, '18月龄'),
+    _vax('百白破疫苗', 4, 18, '18月龄'),
+    _vax('麻腮风疫苗', 2, 18, '18月龄'),
+    _vax('甲肝灭活疫苗', 2, 24, '2岁'),
+    _vax('乙脑减毒活疫苗', 2, 24, '2岁'),
+    _vax('A群C群流脑多糖疫苗', 1, 36, '3岁'),
+    _vax('脊灰疫苗', 4, 48, '4岁（减毒活）'),
+    _vax('白破疫苗', 1, 72, '6岁'),
+    _vax('A群C群流脑多糖疫苗', 2, 72, '6岁'),
 ]
+
+# 兼容旧引用：默认给"当前适用"的新版。判断某宝宝该用哪版，用 vaccine_schedule_for()
+VACCINE_SCHEDULE = VACCINE_SCHEDULE_2025
+
+
+def vaccine_schedule_for(birthday):
+    """返回某出生日期适用的免疫程序，并为每剂算出**实际计划日**。
+
+    返回 list[dict]，键含 name/dose/months/scheduled_days/type/note/scheduled_date。
+    scheduled_date 由日历月加算得出（保证"计划日 >= 满月龄当天"），生日不可解析时为 None。
+    """
+    b = growth_utils.parse_date(birthday)
+    table = VACCINE_SCHEDULE_2021 if (b is not None and b < VACCINE_SWITCH_DATE) else VACCINE_SCHEDULE_2025
+    # 老程序的 6 周岁针按衔接规则细分（见文件头第 3 条硬约束）
+    dt5_at_six = (b is not None and table is VACCINE_SCHEDULE_2021
+                  and b >= DT_SIX_YEAR_SWITCH_BIRTH)
+    out = []
+    for v in table:
+        item = dict(v)
+        if dt5_at_six and item['name'] == '白破疫苗' and item['months'] == 72:
+            item = _vax('百白破疫苗', 5, 72,
+                        '6周岁（国疾控卫免发〔2024〕20号衔接：改种百白破第5剂；'
+                        '若已按旧程序种过白破，以接种证为准、忽略本项）')
+        d = growth_utils.add_calendar_months(b, item['months']) if b is not None else None
+        item['scheduled_date'] = d.strftime('%Y-%m-%d') if d else None
+        out.append(item)
+    return out
+
+# 常见自费疫苗推荐
+#
+# ⚠ 时点一律用 `months`（月龄）表达，`doses` 只是 `months × 30` 的兼容派生值，
+#   和上面免费表同一条规矩：**日期只能由日历月推，N×30 天不是月龄**。
+#   此前这里只存天数（60/90/120…），入口再 round(days/30) 折回月龄，
+#   看着不出错，但只要有人拿 `doses` 直接加天数，2 月出生的孩子就会早 1~3 天。
+#
+# ⚠ 每条 note 必须与本条 months 自洽。改表时先看下面三处曾经的矛盾：
+#   1) 十三价肺炎：months 原为 90/120/150 天（=3/4/5 月龄），note 却写「2/4/6月龄」。
+#      说明书（沛儿13、康泰 13 价）常规程序是 **2、4、6 月龄基础免疫 3 剂 + 12~15 月龄加强 1 剂**，
+#      3/4/5 是 7 价时代的对照程序，现行 13 价说明书里没有。已改为 2/4/6 + 12 月龄。
+#   2) 水痘：months 为 12/36 月龄（=3 周岁）与中国疾控现行程序一致
+#      （12 月龄第 1 剂、3 周岁第 2 剂），note 却写「1岁+4岁」，家长会以为要等到 4 岁。
+#   3) Hib：months 为 2/3/4 月龄，note 写「2/4/6月龄」。已按说明书改为 2/4/6 + 18 月龄。
+PAID_VACCINES = [
+    {'name': '五联疫苗', 'months': [2, 3, 4, 18], 'type': 'paid',
+     'note': '替代百白破+脊灰+Hib；2/3/4 月龄基础 3 剂，18 月龄加强'},
+    {'name': '十三价肺炎疫苗', 'months': [2, 4, 6, 12], 'type': 'paid',
+     'note': '2/4/6 月龄基础 3 剂 + 12~15 月龄加强 1 剂（说明书程序）'},
+    {'name': '五价轮状病毒疫苗', 'months': [2, 3, 4], 'type': 'paid',
+     'note': '口服；6~12 周龄首剂，每剂间隔 4~10 周，第 3 剂不晚于 32 周龄'},
+    {'name': '手足口疫苗(EV71)', 'months': [6, 7], 'type': 'paid',
+     'note': '6 月龄~5 岁，2 剂，间隔 1 个月'},
+    {'name': '水痘疫苗', 'months': [12, 36], 'type': 'paid',
+     'note': '12 月龄第 1 剂、3 周岁第 2 剂（部分地区按 4 岁，两剂至少间隔 3 个月）'},
+    {'name': '流感疫苗', 'months': [6], 'type': 'paid',
+     'note': '6 月龄起每年接种；6 月龄~8 岁首次接种需 2 剂，间隔≥4 周'},
+    {'name': 'AC结合流脑疫苗', 'months': [3, 4, 5], 'type': 'paid',
+     'note': '替代 A 群流脑；3 月龄起 3 剂，间隔 1 个月'},
+    {'name': 'Hib疫苗', 'months': [2, 4, 6, 18], 'type': 'paid',
+     'note': '2/4/6 月龄基础 3 剂 + 18 月龄加强'},
+]
+
+# 兼容派生：`doses` = months × 30。只作旧字段残留，**不得用于算日期**。
+for _p in PAID_VACCINES:
+    _p.setdefault('doses', [m * 30 for m in _p['months']])
 
 
 @bp.route('/api/health/vaccine/schedule/<int:baby_id>', methods=['GET'])
@@ -1617,20 +1737,22 @@ def vaccine_schedule_get(baby_id):
             key = f"{v['vaccine_name']}_{v['dose_number']}"
             completed_map[key] = row_to_dict(v)
 
-        # 生成疫苗计划
+        # 生成疫苗计划：程序版本按生日选（2025-01-01 前后百白破程序不同），
+        # 计划日由 vaccine_schedule_for 用日历月算，保证不早于满月龄当天
+        today = datetime.date.today()
         schedule = []
-        for v in VACCINE_SCHEDULE:
-            try:
-                scheduled_date = birth + datetime.timedelta(days=v['scheduled_days'])
-            except (OverflowError, ValueError):
+        for v in vaccine_schedule_for(birth_date):
+            sdate = growth_utils.parse_date(v['scheduled_date'])
+            if sdate is None:
                 return jsonify({'success': False, 'message': '宝宝出生日期超出可计算范围'}), 400
             key = f"{v['name']}_{v['dose']}"
             completed_record = completed_map.get(key)
-            status = 'completed' if completed_record else ('overdue' if scheduled_date < datetime.date.today() else 'pending')
+            status = 'completed' if completed_record else ('overdue' if sdate < today else 'pending')
             schedule.append({
                 'vaccine_name': v['name'],
                 'dose': v['dose'],
-                'scheduled_date': scheduled_date.strftime('%Y-%m-%d'),
+                'months': v['months'],
+                'scheduled_date': v['scheduled_date'],
                 'type': v['type'],
                 'note': v['note'],
                 'status': status,
@@ -1643,7 +1765,7 @@ def vaccine_schedule_get(baby_id):
             'birthday': birth_date,
             'schedule': schedule,
             'completed_count': len(completed),
-            'total_count': len(VACCINE_SCHEDULE),
+            'total_count': len(schedule),
         })
     except Exception as e:
         import logging
@@ -1674,17 +1796,15 @@ def vaccine_schedule_init(baby_id):
             return jsonify({'success': False, 'message': '已存在疫苗记录，不会覆盖'}), 400
 
         count = 0
-        for v in VACCINE_SCHEDULE:
-            try:
-                scheduled_date = birth + datetime.timedelta(days=v['scheduled_days'])
-            except (OverflowError, ValueError):
+        for v in vaccine_schedule_for(birth_date):
+            if not v['scheduled_date']:
                 db.rollback()
                 return jsonify({'success': False, 'message': '宝宝出生日期超出可计算范围'}), 400
             db.execute(
                 """INSERT INTO vaccine_details 
                    (baby_id, vaccine_name, vaccine_type, dose_number, scheduled_date, status)
                    VALUES (?, ?, ?, ?, ?, 'pending')""",
-                (baby_id, v['name'], v['type'], v['dose'], scheduled_date.strftime('%Y-%m-%d'))
+                (baby_id, v['name'], v['type'], v['dose'], v['scheduled_date'])
             )
             count += 1
 
@@ -1713,7 +1833,8 @@ def growth_percentile(baby_id):
         if not baby:
             return jsonify({'success': False, 'message': '宝宝不存在'}), 404
 
-        gender = baby['gender'] if baby['gender'] in ('boy', 'girl') else 'boy'
+        sex, sex_unknown = growth_utils.resolve_who_sex(baby['gender'])
+        birth = growth_utils.parse_date(baby['birthday'])
 
         # 获取所有生长记录
         rows = db.execute(
@@ -1729,35 +1850,52 @@ def growth_percentile(baby_id):
         bmi_data = []
 
         for r in rows:
-            age = r['age_months']
-            if age is None:
-                continue
+            # 日龄由 record_date − 生日 现算。
+            # ⚠ 不能读 health_records.age_months：这张表的所有写入路径
+            # （health_records.py / ai_tools.py / health.py 的 INSERT）都不写该列，
+            # 建表默认 NULL，于是 age 恒为 None → 每行 continue → 本接口永远返回
+            # 三个空数组，「生长曲线百分位」整块功能实际是死的。
+            # 仅当生日缺失时才退回到 age_months（老库兼容）。
+            age_days = None
+            if birth is not None:
+                rd = growth_utils.parse_date(r['record_date'])
+                if rd is not None:
+                    age_days = max((rd - birth).days, 0)
+            if age_days is None:
+                if r['age_months'] is None:
+                    continue
+                age_days = float(r['age_months']) * 30.4375
+
+            age = round(age_days / 30.4375, 1)
             if r['height']:
-                pct = _calc_percentile(r['height'], age, 'height', gender)
+                pct = _calc_percentile(r['height'], age, 'height', sex)
                 height_data.append({
                     'date': r['record_date'],
                     'age_months': age,
                     'value': r['height'],
-                    'percentile': round(pct, 1) if pct else None,
+                    'percentile': pct,
                 })
             if r['weight']:
-                pct = _calc_percentile(r['weight'], age, 'weight', gender)
+                pct = _calc_percentile(r['weight'], age, 'weight', sex)
                 weight_data.append({
                     'date': r['record_date'],
                     'age_months': age,
                     'value': r['weight'],
-                    'percentile': round(pct, 1) if pct else None,
+                    'percentile': pct,
                 })
             if r['bmi']:
+                pct = _calc_percentile(r['bmi'], age, 'bmi', sex)
                 bmi_data.append({
                     'date': r['record_date'],
                     'age_months': age,
                     'value': r['bmi'],
+                    'percentile': pct,
                 })
 
         return jsonify({
             'success': True,
-            'gender': gender,
+            'gender': sex,
+            'gender_unknown': sex_unknown,
             'height_data': height_data,
             'weight_data': weight_data,
             'bmi_data': bmi_data,
@@ -1770,87 +1908,134 @@ def growth_percentile(baby_id):
 
 # ==================== 生长速度分析 ====================
 
+# 口径与真值源（本轮统一，勿再在调用方写阈值）：
+#   · 体重速度正常带 growth_utils._WEIGHT_BANDS（g/天）：0-3 月 20-35、3-6 月 10-25、
+#     6-12 月 6-18、12-24 月 4-12、24 月+ 3-9；
+#   · 身高速度正常带 growth_utils._HEIGHT_BANDS（cm/天）：0-3 月 0.07-0.13、
+#     3-6 月 0.045-0.09、6-12 月 0.030-0.065、12-24 月 0.020-0.045、24 月+ 0.014-0.035。
+#   分档与数值依据 WHO Child Growth Standards（WHO, 2006）的月龄分档及 WHO 生长速度
+#   参考（0-3 月龄约 20-35 g/天、2-4 cm/月，随月龄逐档递减）。
+#   本端点与 blueprints/growth.py::get_record_growth_correlation 调用同一批函数，
+#   防止「同一份数据、两个页面两个结论」。
+#
+# 旧实现的两个致命问题（本轮修掉）：
+#   1) 速度 = 末两条相减 / 间隔 × 30。家长连量两天，家用秤 ±50g、身长 ±0.5cm 的测量
+#      误差被放大成「±50g/天」「0.5cm/天」，结论逐次翻转，还会触发「增长偏慢，建议
+#      咨询医生」这种让家长半夜睡不着的话。现在一律走
+#      growth_utils.velocity_from_points（多时点最小二乘），且总跨度 <
+#      VELOCITY_MIN_SPAN_DAYS（14 天）不出结论，只回「跨度不足，暂不评估」。
+#   2) 阈值写死且只覆盖 0-12 月龄：身高 <2 / <1 cm/月、体重 <400 / <200 g/月，
+#      13 月龄以上完全不判（2 岁真正常 90~270 g/月，涨 900 g/月也不提示）；
+#      而「>5cm/月」「>1500g/月」这类上界又不分年龄。现在上下界都来自
+#      growth_utils.velocity_band(kind, age_months) 同一张分档表。
+
 @bp.route('/api/health/growth/velocity/<int:baby_id>', methods=['GET'])
 def growth_velocity(baby_id):
-    """分析生长速度（检测生长迟缓或过快）"""
+    """分析生长速度（身高/体重分别取点，按实际月龄分档判定）"""
     try:
         db = get_db()
         rows = db.execute(
             """SELECT record_date, age_months, height, weight
-               FROM health_records 
-               WHERE baby_id = ? AND height IS NOT NULL AND weight IS NOT NULL
+               FROM health_records
+               WHERE baby_id = ?
                ORDER BY record_date ASC""",
             (baby_id,)
         ).fetchall()
 
-        if len(rows) < 2:
+        # 身高、体重分别取点。旧 SQL 要求 height 和 weight 同时非空，
+        # 只记体重的家庭会被判「需要至少2条生长记录」，明明已有几十条体重数据。
+        height_points = [(r['record_date'], r['height']) for r in rows if r['height'] is not None]
+        weight_points = [(r['record_date'], r['weight']) for r in rows if r['weight'] is not None]
+        h_vel = growth_utils.velocity_from_points(height_points)
+        w_vel = growth_utils.velocity_from_points(weight_points)
+        if not h_vel and not w_vel:
             return jsonify({
                 'success': True,
                 'message': '需要至少2条生长记录才能分析速度',
                 'velocity': None,
             })
 
-        # 计算最近两次记录的生长速度
-        latest = rows[-1]
-        previous = rows[-2]
-
-        try:
-            date1 = datetime.datetime.strptime(previous['record_date'][:10], '%Y-%m-%d')
-            date2 = datetime.datetime.strptime(latest['record_date'][:10], '%Y-%m-%d')
-            days_diff = (date2 - date1).days
-        except (ValueError, TypeError):
-            return jsonify({'success': True, 'message': '记录日期格式有误，无法计算生长速度', 'velocity': None})
-
-        # 同一天的两条记录：间隔为 0。旧代码把 days_diff 悄悄改成 30，
-        # 「同一天长高 0.1cm」被摊成 0.1cm/月 → 误报「增长偏慢」。说清楚算不了。
-        if days_diff <= 0:
-            return jsonify({'success': True, 'message': '两次记录日期相同，无法计算生长速度', 'velocity': None})
-
-        height_velocity = ((latest['height'] - previous['height']) / days_diff * 30) if previous['height'] is not None and latest['height'] is not None else None
-        weight_velocity = ((latest['weight'] - previous['weight']) / days_diff * 30 * 1000) if previous['weight'] is not None and latest['weight'] is not None else None  # 转为g/月
-
-        # 生长速度评估：分档阈值只对 <=12 月龄有定义
-        # 月龄：先用记录里填的 age_months；没填按生日+记录日期推算（纠正月龄口径）。
-        # 旧代码 `or 0` 把「没填」当 0 月龄 —— 2 岁孩子 0.5cm/月 会被套进
-        # 「0-3 月龄 <2cm/月」误报增长偏慢。算不出月龄就不下月龄相关结论。
-        age_months = latest['age_months']
+        # 月龄：先取最近一条有数据记录里填的 age_months；没填就按生日+该记录日期
+        # 推算（早产儿走纠正月龄）。算不出月龄只给数值，不下分龄结论 ——
+        # 旧代码 `or 0` 把「没填」当 0 月龄，2 岁孩子的 0.5cm/月 会被套进
+        # 「0-3 月龄 <2cm/月」误报增长偏慢。
+        age_months = None
+        last_date = None
+        for r in reversed(rows):
+            if r['height'] is None and r['weight'] is None:
+                continue
+            if last_date is None:
+                last_date = r['record_date']
+            if r['age_months'] is not None:
+                age_months = r['age_months']
+                break
         if age_months is None:
             try:
-                baby = db.execute('SELECT birthday, due_date FROM babies WHERE id = ?', (baby_id,)).fetchone()
+                baby = db.execute('SELECT birthday, due_date FROM babies WHERE id = ?',
+                                  (baby_id,)).fetchone()
                 if baby and baby['birthday']:
                     age_months, _ = growth_utils.corrected_age_months(
-                        baby['birthday'], baby['due_date'], latest['record_date'])
+                        baby['birthday'], baby['due_date'], last_date)
             except Exception:
                 age_months = None
+
+        def _assess(vel, kind):
+            """返回 (结论, 参考带)。结论取值：正常/偏慢/偏快/跨度不足…/月龄未知…"""
+            if not vel:
+                return None, None
+            band = growth_utils.velocity_band(kind, age_months)
+            if not vel['reliable']:
+                return ('记录跨度不足 %d 天，暂不评估'
+                        % growth_utils.VELOCITY_MIN_SPAN_DAYS), band
+            if age_months is None or band is None:
+                return '月龄未知，暂不评估', band
+            daily = vel['daily'] * 1000 if kind == 'weight' else vel['daily']
+            fn = (growth_utils.assess_weight_velocity if kind == 'weight'
+                  else growth_utils.assess_height_velocity)
+            return fn(daily, age_months), band
+
+        height_assessment, height_band = _assess(h_vel, 'height')
+        weight_assessment, weight_band = _assess(w_vel, 'weight')
+
         alerts = []
+        if height_assessment == '偏慢':
+            alerts.append({'type': 'warning',
+                           'message': '身高增长低于同期正常带，建议咨询儿科医生评估'})
+        elif height_assessment == '偏快':
+            alerts.append({'type': 'info',
+                           'message': '身高增长较快；身长测量误差较大，建议 1~3 个月复测确认'})
+        if weight_assessment == '偏慢':
+            alerts.append({'type': 'warning',
+                           'message': '体重增长低于同期正常带，建议咨询儿科医生'})
+        elif weight_assessment == '偏快':
+            alerts.append({'type': 'warning',
+                           'message': '体重增长高于同期正常带，注意喂养量与活动量，必要时咨询医生'})
 
-        if height_velocity is not None:
-            if age_months is not None and age_months <= 3 and height_velocity < 2:
-                alerts.append({'type': 'warning', 'message': '0-3月龄身高增长偏慢（<2cm/月），建议咨询医生'})
-            elif age_months is not None and 3 < age_months <= 12 and height_velocity < 1:
-                alerts.append({'type': 'warning', 'message': '3-12月龄身高增长偏慢（<1cm/月），建议咨询医生'})
-            elif height_velocity > 5:
-                alerts.append({'type': 'info', 'message': '身高增长较快'})
-
-        if weight_velocity is not None:
-            if age_months is not None and age_months <= 3 and weight_velocity < 400:
-                alerts.append({'type': 'warning', 'message': '0-3月龄体重增长偏慢（<400g/月），建议咨询医生'})
-            elif age_months is not None and 3 < age_months <= 12 and weight_velocity < 200:
-                alerts.append({'type': 'warning', 'message': '3-12月龄体重增长偏慢（<200g/月），建议咨询医生'})
-            elif weight_velocity > 1500:
-                alerts.append({'type': 'warning', 'message': '体重增长过快，注意喂养量'})
-
+        # 兼容旧字段：height_cm_per_month / weight_g_per_month 仍按「每月」给值，
+        # 但值改为多时点最小二乘斜率 ×30（比末两条相减稳），period_days 是整个序列跨度。
+        _span = max([v['span_days'] for v in (h_vel, w_vel) if v] or [0])
+        _series = height_points if (h_vel and h_vel['span_days'] == _span) else weight_points
         return jsonify({
             'success': True,
             'velocity': {
-                # 用 `is not None`：体重刚好没变（velocity == 0.0）是有效结论，
+                # 用 `is not None`：体重刚好没变（0.0）是有效结论，
                 # 旧写法 `if height_velocity` 会把 0.0 当成「没算出来」返回 null
-                'height_cm_per_month': round(height_velocity, 2) if height_velocity is not None else None,
-                'weight_g_per_month': round(weight_velocity, 0) if weight_velocity is not None else None,
-                'period_days': days_diff,
-                'from_date': previous['record_date'],
-                'to_date': latest['record_date'],
+                'height_cm_per_month': round(h_vel['daily'] * 30, 2) if h_vel else None,
+                'weight_g_per_month': round(w_vel['daily'] * 30 * 1000, 0) if w_vel else None,
+                'period_days': _span,
+                'from_date': _series[0][0] if _series else None,
+                'to_date': _series[-1][0] if _series else None,
+                'n_points': {'height': len(height_points), 'weight': len(weight_points)},
             },
+            'age_months': age_months,
+            'height_assessment': height_assessment,
+            'weight_assessment': weight_assessment,
+            'basis': {
+                'height': h_vel,
+                'weight': w_vel,
+                'min_span_days': growth_utils.VELOCITY_MIN_SPAN_DAYS,
+            },
+            'reference': {'height': height_band, 'weight': weight_band},
             'alerts': alerts,
         })
     except Exception as e:
@@ -2022,13 +2207,36 @@ FOLLOWUP_SCHEDULE = [
 ]
 
 
+# 随访对账窗口：允许提前 15 天 / 延后 30 天。
+# 上限不宜再大：档位最小间隔是 3 个月（6→9 月龄），窗口超过 ±45 天就会开始互相抢记录。
+FOLLOWUP_MATCH_EARLY = 15
+FOLLOWUP_MATCH_LATE = 30
+
+
 def _followup_suggested_date(birthday, age_months):
-    """建议日期 = 出生 + 月龄 × 30.44 天，四舍五入到日。生日无效返回 None。"""
+    """建议日期 = 满 age_months 月龄当天（日历月加算），生日无效返回 None。
+
+    ⚠ 不再用 "出生 + 月龄×30.44 天"：随访档位是按**满月龄**定的，
+    +30.44×18 = +548 天，而满 18 月龄在 8 月出生是 +549 天，
+    差了 1 天就足够让「今天该去体检」提前一天弹出来。
+    档位里的 1.4 月龄（42 天早产随访）这种小数月，整数部分走日历月、
+    小数部分按 30.4375 天折算（1.4 → 满 1 月龄 + 12 天 = 42 天，正好对上）。
+    """
+    birth = growth_utils.parse_date(birthday)
+    if birth is None:
+        return None
     try:
-        birth = datetime.datetime.strptime((birthday or '')[:10], '%Y-%m-%d').date()
-        return birth + datetime.timedelta(days=round(age_months * 30.44))
-    except (ValueError, TypeError, OverflowError):
-        # OverflowError：历史脏生日 9999-12-31 + 月龄偏移超出 date 上限
+        whole = int(float(age_months))
+        frac = float(age_months) - whole
+    except (TypeError, ValueError):
+        return None
+    base = growth_utils.add_calendar_months(birth, whole)
+    if base is None:
+        return None
+    try:
+        return base + datetime.timedelta(days=round(frac * 30.4375))
+    except (OverflowError, ValueError):
+        # 历史脏生日 9999-12-31 + 偏移超出 date 上限
         return None
 
 
@@ -2037,9 +2245,9 @@ def build_followup_items(db, baby):
     构建随访清单（schedule 路由与 dashboard 共用，改口径两处一起变）。
     baby: babies 行（需 birthday / is_premature）。
 
-    对账规则：某档的建议日期窗口 [建议-15天, 建议+60天] 内存在任何体检记录
-    （health_records，_record_types 可对上随访语义的都算）→ 该档标记 done。
-    体检通常允许前后浮动，窗口放宽到 ±，避免「晚了一周去」被标成未完成。
+    对账规则：把体检记录「归给日期最接近的那一档」，窗口为 [建议-15天, 建议+30天]；
+    某档分到记录 → done。一条记录只算一档，避免同一次体检把相邻档一起点亮。
+    体检通常允许前后浮动，所以不自作主张要求"恰好当天"，但也拒绝一次体检顶多档。
     """
     birthday = (baby['birthday'] or '') if 'birthday' in baby.keys() else ''
     is_premature = bool(baby['is_premature']) if 'is_premature' in baby.keys() else False
@@ -2064,11 +2272,38 @@ def build_followup_items(db, baby):
         pass  # 表不可用时退化为「不对账」，清单照出
 
     today = datetime.date.today()
-    items = []
-    for slot in FOLLOWUP_SCHEDULE:
-        if slot['premature_only'] and not is_premature:
+
+    # 对账预分配：**一条体检记录只能算一档**，归给日期距离最近的那一档。
+    # 窗口 [-15, +30] 天：体检允许略早（社区常提前约）和略晚，但超出这个范围的
+    # 多半是"另一档"的体检 —— 原来每档各自用 [-15, +60] 去找，同一条记录
+    # 会把相邻几档一起点亮（0/1/2 月龄这种密集档尤其明显），随访清单一夜全绿。
+    slots = [
+        s for s in FOLLOWUP_SCHEDULE
+        if not (s['premature_only'] and not is_premature)
+    ]
+    suggested_map = {
+        i: _followup_suggested_date(birthday, slot['age_months'])
+        for i, slot in enumerate(slots)
+    }
+    assigned = {i: [] for i in range(len(slots))}
+    for d in checkup_dates:
+        rd = growth_utils.parse_date(d)
+        if rd is None:
             continue
-        suggested = _followup_suggested_date(birthday, slot['age_months'])
+        best = None  # (index, 距离天数)，取绝对距离最小者
+        for i, sug in suggested_map.items():
+            if sug is None:
+                continue
+            dist = (rd - sug).days
+            if -FOLLOWUP_MATCH_EARLY <= dist <= FOLLOWUP_MATCH_LATE:
+                if best is None or abs(dist) < abs(best[1]):
+                    best = (i, dist)
+        if best is not None:
+            assigned[best[0]].append(d)
+
+    items = []
+    for idx, slot in enumerate(slots):
+        suggested = suggested_map[idx]
         plan = plans.get(slot['age_months']) or {}
         planned = plan.get('planned_date') or ''
         anchor = planned[:10] if planned else (suggested.isoformat() if suggested else '')
@@ -2081,13 +2316,10 @@ def build_followup_items(db, baby):
             except (ValueError, TypeError):
                 days_left = None
 
-        # 对账：窗口内有体检记录 → 已完成
+        # 对账：本档分到了体检记录 → 已完成
         status = plan.get('status') or 'planned'
-        if suggested and checkup_dates:
-            lo = (suggested - datetime.timedelta(days=15)).isoformat()
-            hi = (suggested + datetime.timedelta(days=60)).isoformat()
-            if any(lo <= d <= hi for d in checkup_dates):
-                status = 'done'
+        if assigned.get(idx):
+            status = 'done'
 
         items.append({
             'label': slot['label'],

@@ -308,18 +308,16 @@ def get_recommended_recipes(baby_id):
     # 计算宝宝月龄
     # 注意列名是 birthday（不是 birth_date）——之前取错列名会 KeyError → 500，
     # 导致「按宝宝月龄推荐食谱」整个接口不可用。
+    # 月龄必须走日历月锚点（growth_utils.age_months_floor）：原来按「日」比较，
+    # 1/31 出生的宝宝在 2/28 已经满 1 个月却算成 0 个月，2-3 月龄的泥糊状食谱
+    # 会被推迟推荐一整月。
     birth_date = baby['birthday']
     if not birth_date:
         return jsonify({'success': True, 'data': [], 'message': '请先设置宝宝出生日期'})
 
-    try:
-        from datetime import datetime
-        birth = datetime.strptime(birth_date, '%Y-%m-%d')
-        now = datetime.now()
-        age_months = (now.year - birth.year) * 12 + (now.month - birth.month)
-        if now.day < birth.day:
-            age_months -= 1
-    except Exception:
+    import growth_utils
+    age_months = growth_utils.age_months_floor(birth_date)
+    if age_months is None:
         return jsonify({'success': True, 'data': [], 'message': '出生日期格式错误'})
 
     # 获取所有食谱

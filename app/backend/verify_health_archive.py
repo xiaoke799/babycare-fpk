@@ -319,8 +319,39 @@ check("两接口的疫苗清单完全一致（名称+剂次）",
       _live == _old,
       f"live {len(_live)} 条 / old {len(_old)} 条；只在一边: "
       f"{sorted(set(_live) ^ set(_old))[:4]}")
-check("清单里含「白破疫苗」（副本曾经漏掉的那条）",
-      any(n == "白破疫苗" for n, _ in _old), [n for n, _ in _old][-4:])
+# 2025-01-01 起，百白破程序改为 2/4/6/18 月龄 + 6 周岁共 5 剂（国疾控卫免发〔2024〕20 号），
+# 6 周岁白破被百白破第 5 剂替代。所以"清单里必须含白破"这条旧断言本身过期了，
+# 改成更强的版本断言：按出生日期选对版本，且两版各自自洽。
+import datetime as _dt
+import blueprints.health_records as _hrv
+_new_sched = _hrv.vaccine_schedule_for("2025-06-01")
+_old_sched = _hrv.vaccine_schedule_for("2024-06-01")
+_legacy_sched = _hrv.vaccine_schedule_for("2018-06-01")
+check("2025 年后出生用新版程序：百白破 2/4/6/18/72 月龄共 5 剂、无白破",
+      sorted(v['months'] for v in _new_sched if v['name'] == '百白破疫苗') == [2, 4, 6, 18, 72]
+      and not any(v['name'] == '白破疫苗' for v in _new_sched),
+      [(v['name'], v['months']) for v in _new_sched if '百白破' in v['name'] or '白破' in v['name']])
+# 衔接规则（国疾控卫免发〔2024〕20 号技术方案）：2025-01-01 起未满 7 周岁、尚未种白破的，
+# 6 周岁改种百白破第 5 剂。所以"2025 年前出生 → 6 周岁一定是白破"是错的口径。
+check("2019–2024 年出生：基础程序仍 3/4/5/18 月龄，但 6 周岁针改百白破第 5 剂（无白破）",
+      sorted(v['months'] for v in _old_sched if v['name'] == '百白破疫苗') == [3, 4, 5, 18, 72]
+      and not any(v['name'] == '白破疫苗' for v in _old_sched),
+      [(v['name'], v['months']) for v in _old_sched if '百白破' in v['name'] or '白破' in v['name']])
+check("2019 年前出生：6 周岁仍是白破 1 剂（旧程序下已种完）",
+      len([v for v in _legacy_sched if v['name'] == '百白破疫苗']) == 4
+      and [v['months'] for v in _legacy_sched if v['name'] == '白破疫苗'] == [72],
+      [(v['name'], v['months']) for v in _legacy_sched if '百白破' in v['name'] or '白破' in v['name']])
+
+# 计划日必须"满月龄之后"：用 28 天/月 作保守下限，独立于 add_calendar_months 实现。
+_early = []
+for _b, _tbl in (("2024-01-31", _old_sched), ("2025-03-31", _new_sched)):
+    _bd = _dt.date.fromisoformat(_b)
+    for _v in _tbl:
+        _sd = _dt.date.fromisoformat(_v['scheduled_date'])
+        if _sd < _bd + _dt.timedelta(days=28 * _v['months']):
+            _early.append((_v['name'], _v['months'], _v['scheduled_date']))
+check("每剂计划日都不早于满月龄的保守下限（月末生日含 1/31、3/31）",
+      not _early, _early[:3])
 _d_live = {v.get("vaccine_name"): v.get("scheduled_date") for v in (_r_live.get("schedule") or [])}
 _d_old = {v.get("vaccine_name"): v.get("scheduled_date") for v in (_r_old.get("standard") or [])}
 check("两接口同一天的日期也对得上（同源同算法）",
@@ -346,6 +377,88 @@ check("写路径 helper 是派生实现（源码引用权威常量，不再内�
 check("vaccines.py 里已无内联疫苗表副本",
       '脊灰灭活疫苗' not in open(_vac.__file__, encoding='utf-8').read(),
       "文件里仍出现副本专有名称「脊灰灭活疫苗」")
+
+# ===== 自费苗（二类）表：时点口径与说明书一致 =====
+# 免费表的硬规矩是「months 为权威、日期只按日历月推」。自费苗此前违背了这条：
+# 只存天数（60/90/120…），入口再 round(days/30) 折回月龄 —— 等于自己造了一份 ×30 的口径。
+print("\n=== 自费苗表：时点口径与说明书一致 ===")
+_paid = {p['name']: p for p in _hr.PAID_VACCINES}
+check("每条自费苗都用 months（月龄）表态时点，doses 由 months 派生（不再天数为源）",
+      all(p.get('months') for p in _hr.PAID_VACCINES)
+      and all(list(p['doses']) == [m * 30 for m in p['months']] for p in _hr.PAID_VACCINES),
+      [(p['name'], p.get('months'), p.get('doses')) for p in _hr.PAID_VACCINES])
+check("十三价肺炎按说明书 2/4/6 月龄基础 3 剂 + 12 月龄加强（不是 3/4/5）",
+      _paid['十三价肺炎疫苗']['months'] == [2, 4, 6, 12],
+      _paid['十三价肺炎疫苗']['months'])
+check("水痘疫苗 12/36 月龄（中国疾控：第 2 剂 3 周岁），note 不再写「1岁+4岁」",
+      _paid['水痘疫苗']['months'] == [12, 36]
+      and '3 周岁' in _paid['水痘疫苗']['note']
+      and '1岁+4岁' not in _paid['水痘疫苗']['note'],
+      (_paid['水痘疫苗']['months'], _paid['水痘疫苗']['note']))
+check("Hib 2/4/6 月龄基础 + 18 月龄加强，与 note 自洽",
+      _paid['Hib疫苗']['months'] == [2, 4, 6, 18] and '2/4/6' in _paid['Hib疫苗']['note'],
+      (_paid['Hib疫苗']['months'], _paid['Hib疫苗']['note']))
+check("流感疫苗 note 标明 6 月龄~8 岁首次接种需 2 剂",
+      '2 剂' in _paid['流感疫苗']['note'], _paid['流感疫苗']['note'])
+import growth_utils as _gu
+_bd = _dt.date(2025, 1, 31)
+check("自费苗计划日仍按日历月推（1/31 出生满 2 月龄 = 3/31，而不是 +60 天 = 4/1）",
+      _gu.add_calendar_months(_bd, 2) == _dt.date(2025, 3, 31)
+      and _bd + _dt.timedelta(days=60) == _dt.date(2025, 4, 1),
+      (_gu.add_calendar_months(_bd, 2), _bd + _dt.timedelta(days=60)))
+
+# ---------------------------------------------------------------------------
+# 概览的「是否发热」：is_fever 为空时原来写死 38.0，与写入侧的部位阈值脱节
+print("\n=== 概览 has_fever 按测量部位判（不写死 38.0）===")
+from blueprints.health import FEVER_THRESHOLDS as _FT2  # noqa: E402
+
+
+def _put_temp(temp, method, is_fever="NULL"):
+    """插一条体温；is_fever 给 NULL 是为了走「库里没有标记就现算」那条路。"""
+    _c = sqlite3.connect(TMP_DB)
+    _c.execute(
+        "INSERT INTO temperature_records (baby_id, temperature, measure_time,"
+        " measure_method, is_fever) VALUES (?,?,?,?,%s)" % is_fever,
+        (BABY, temp, TODAY + " 09:00:00", method),
+    )
+    _c.commit()
+    _c.close()
+
+
+def _summary_fever():
+    return (client.get(f"/api/health/summary/{BABY}").get_json() or {}).get("summary", {})
+
+
+_put_temp(37.6, "armpit")
+_s = _summary_fever()
+check("37.6℃ 腋温、is_fever 为空 → 概览判发热（旧代码按 38.0 会判「不发热」）",
+      _s.get("has_fever") is True,
+      _s.get("has_fever"))
+check("概览同时回传原始体温与部位，能对上号",
+      _s.get("latest_temperature") == 37.6, _s.get("latest_temperature"))
+
+_put_temp(37.6, "ear")
+_s = _summary_fever()
+check("37.6℃ 耳温（阈值 38.0）→ 概览判不发热（同值换部位结论就该变）",
+      _s.get("has_fever") is False, _s.get("has_fever"))
+
+_put_temp(38.1, "ear")
+_s = _summary_fever()
+check("38.1℃ 耳温 → 概览判发热", _s.get("has_fever") is True, _s.get("has_fever"))
+
+_put_temp(37.9, "oral")
+_s = _summary_fever()
+check("37.9℃ 口温（阈值 37.8）→ 概览判发热", _s.get("has_fever") is True,
+      _s.get("has_fever"))
+
+# 库里已经有标记时以标记为准（不能因为现算逻辑改了就把写入侧的结论推翻）
+_put_temp(36.5, "armpit", "1")
+_s = _summary_fever()
+check("is_fever=1 的 36.5℃ 记录仍按库里的标记判发热（现算只兜底，不覆盖标记）",
+      _s.get("has_fever") is True, _s.get("has_fever"))
+
+check("部位阈值仍是 2016 指南那四个值",
+      _FT2 == {"armpit": 37.5, "ear": 38.0, "oral": 37.8, "rectal": 38.0}, _FT2)
 
 print("\n" + "=" * 46)
 print(f"通过 {_passed} 项，失败 {_failed} 项")

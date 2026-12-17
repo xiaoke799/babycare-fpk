@@ -556,7 +556,7 @@ function initMascot() {
         noon: [
             '中午啦，宝宝该午睡了嘛？',
             '要不要趁宝宝睡着休息一下？',
-            '午后阳光好，带宝宝晒晒太阳补钙～',
+            '午后避开烈日，带宝宝出门走走，运动有助长高～',
             '宝宝今天吃奶情况怎么样？'
         ],
         evening: [
@@ -574,7 +574,6 @@ function initMascot() {
         care: [
             '记得给宝宝做抚触按摩哦～',
             '宝宝最近有没有新的进步？要不要记下来',
-            '喂奶后记得拍嗝，防止吐奶～',
             '观察宝宝的情绪，他/她在和你交流呢',
             '定期量身高体重，记录成长曲线'
         ],
@@ -1730,6 +1729,8 @@ function initBabySelector() {
         const birthday = document.getElementById('babyBirthday').value;
         const gender = document.getElementById('babyGender').value;
         const dueDate = document.getElementById('babyDueDate')?.value || null;
+        const bwRaw = (document.getElementById('babyBirthWeight')?.value || '').trim();
+        const birthWeight = bwRaw === '' ? null : Number(bwRaw);
 
         if (!name || !birthday) {
             showToast.warning('请填写完整信息');
@@ -1740,7 +1741,9 @@ function initBabySelector() {
         const url = isEdit ? `/api/babies/${editingBabyId}` : '/api/babies';
         api(url, {
             method: isEdit ? 'PUT' : 'POST',
-            body: JSON.stringify({ name, birthday, gender, due_date: dueDate })
+            body: JSON.stringify({
+                name, birthday, gender, due_date: dueDate, birth_weight: birthWeight
+            })
         }).then(res => {
             if (res.success) {
                 hideModal('addBabyModal');
@@ -1845,6 +1848,9 @@ function showEditBabyModal(babyId) {
     document.getElementById('babyGender').value = baby.gender || 'other';
     const due = document.getElementById('babyDueDate');
     if (due) due.value = baby.due_date || '';
+    const bw = document.getElementById('babyBirthWeight');
+    if (bw) bw.value = (baby.birth_weight === null || baby.birth_weight === undefined)
+        ? '' : baby.birth_weight;
 
     const title = document.getElementById('babyModalTitle');
     if (title) title.textContent = '编辑宝宝信息';
@@ -4653,7 +4659,9 @@ function loadSleepWeeklySummary() {
         if (!summaryEl) return;
 
         const avg = data.averages || {};
-        const avgDuration = avg.avg_duration || 0;
+        // 用日均（sum_total / 有记录天数），不是「每次睡眠的平均时长」：
+        // 后者会被读成「一天只睡这么点」，两者能差几个小时。
+        const avgDuration = avg.avg_daily_minutes || 0;
         const avgBedtime = data.avg_bedtime || '--';
         const totalSessions = avg.total_sessions || 0;
         const qualityDist = data.quality_distribution || {};
@@ -4664,7 +4672,7 @@ function loadSleepWeeklySummary() {
             qualityScore = Math.round(score) + '分';
         }
         summaryEl.innerHTML = `
-            <div class="weekly-stat-item"><span class="weekly-stat-label">平均睡眠</span><strong>${formatMinutes(avgDuration)}</strong></div>
+            <div class="weekly-stat-item"><span class="weekly-stat-label">日均睡眠</span><strong>${formatMinutes(avgDuration)}</strong></div>
             <div class="weekly-stat-item"><span class="weekly-stat-label">入睡时间</span><strong>${escapeHtml(String(avgBedtime))}</strong></div>
             <div class="weekly-stat-item"><span class="weekly-stat-label">睡眠次数</span><strong>${totalSessions}次</strong></div>
             <div class="weekly-stat-item"><span class="weekly-stat-label">质量评分</span><strong>${qualityScore}</strong></div>
@@ -4853,13 +4861,23 @@ function cancelSleepTimer() {
 }
 
 // ==================== 月龄睡眠参考 ====================
+// 档位与「判定」同源：0–59 月龄取 WHO 2019《5 岁以下儿童身体活动、久坐与睡眠指南》
+// （0-3 月 14-17 / 4-11 月 12-16 / 1-2 岁 11-14 / 3-4 岁 10-13），60 月龄起取
+// AASM 2016（3-5 岁 10-13 / 6-12 岁 9-12 / 13-18 岁 8-10），与后端
+// sleep_utils.sleep_judge_band 同一套分段。
+// ⚠ 旧表只到 36 月龄，找不到就回退最后一行：3 岁以上（含 5 岁多）一律显示
+// 「2-3 岁 · 10-13 小时 · 1 次小睡」；且 7-12 月龄写 11-15 小时、24-36 月龄写
+// 10-13 小时，都不是 WHO 的分段值（12-16、11-14）。夜间与小睡两列只有 Galland
+// 2 岁以内有观察值，2 岁以上不编，显示「—」。
 const SLEEP_REFERENCE = [
-    { maxMonths: 0, label: '新生儿', total: '15-18小时', night: '8-9小时', nap: '7-9小时', note: '每次2-4小时' },
-    { maxMonths: 3, label: '1-3月龄', total: '14-17小时', night: '9-10小时', nap: '4-5小时', note: '4-6次小睡' },
-    { maxMonths: 6, label: '4-6月龄', total: '12-16小时', night: '10-11小时', nap: '3-4小时', note: '3次小睡' },
-    { maxMonths: 12, label: '7-12月龄', total: '11-15小时', night: '10-12小时', nap: '2-3小时', note: '2次小睡' },
-    { maxMonths: 24, label: '1-2岁', total: '11-14小时', night: '10-12小时', nap: '1-3小时', note: '1-2次小睡' },
-    { maxMonths: 36, label: '2-3岁', total: '10-13小时', night: '10-12小时', nap: '0-2小时', note: '1次小睡' },
+    { maxMonths: 3, label: '0-3月龄', total: '14-17小时', night: '8-9小时', nap: '7-9小时', note: '每次2-4小时' },
+    { maxMonths: 11, label: '4-11月龄', total: '12-16小时', night: '10-11小时', nap: '3-4小时', note: '3次小睡' },
+    { maxMonths: 23, label: '1-2岁', total: '11-14小时', night: '10-12小时', nap: '1-3小时', note: '1-2次小睡' },
+    { maxMonths: 35, label: '2-3岁', total: '11-14小时', night: '10-12小时', nap: '1-2小时', note: '1次小睡（WHO 1-2 岁档）' },
+    { maxMonths: 59, label: '3-4岁', total: '10-13小时', night: '—', nap: '—', note: 'WHO 2019 3-4 岁档；夜间与小睡无统一参考' },
+    { maxMonths: 71, label: '5岁（3-5岁档）', total: '10-13小时', night: '—', nap: '—', note: 'AASM 2016：只给 24 小时总量' },
+    { maxMonths: 155, label: '6-12岁', total: '9-12小时', night: '—', nap: '—', note: 'AASM 2016：只给 24 小时总量' },
+    { maxMonths: 215, label: '13-18岁', total: '8-10小时', night: '—', nap: '—', note: 'AASM 2016：只给 24 小时总量' },
 ];
 
 function loadSleepReference() {
@@ -4876,7 +4894,13 @@ function loadSleepReference() {
         const now = new Date();
         const ageMonths = (now - birthday) / (1000 * 60 * 60 * 24 * 30.44);
 
-        const ref = SLEEP_REFERENCE.find(r => ageMonths <= r.maxMonths) || SLEEP_REFERENCE[SLEEP_REFERENCE.length - 1];
+        // 超出末档（>215 月龄 / 18 岁）不给参考：AASM 2016 的儿科分段到 18 岁为止，
+        // 再往上不是育儿场景，也不再回退到最后一行假装它是 13-18 岁。
+        const ref = SLEEP_REFERENCE.find(r => ageMonths <= r.maxMonths);
+        if (!ref) {
+            content.innerHTML = '<span>已超出 18 岁参考范围（AASM 2016 覆盖至 18 岁）</span>';
+            return;
+        }
 
         content.innerHTML = `
             <div class="sleep-ref-row"><span class="sleep-ref-label">月龄段</span><span class="sleep-ref-value">${ref.label}</span></div>
@@ -5166,6 +5190,11 @@ function showDiaperReportModal() {
             return `<div class="daily-bar" style="height:${height}px" title="${d.date}: ${d.total}次"><span>${date.getDate()}日</span></div>`;
         }).join('');
 
+        // 日均的分母是「有记录的天数」，不是 30 天窗口：只记 3 天的宝宝用 30 天做分母
+        // 会把日均稀释成 1/10。天数不足 30 时把天数写进标签，避免误读成「30 天都这样」。
+        const activeDays = data.days_counted || 0;
+        const avgLabel = activeDays && activeDays < 30 ? `（按 ${activeDays} 天有记录）` : '';
+
         const modal = document.createElement('div');
         modal.className = 'modal-overlay';
         modal.id = 'diaperReportModal';
@@ -5183,7 +5212,7 @@ function showDiaperReportModal() {
                         </div>
                         <div class="report-summary-card">
                             <div class="report-value">${data.avg_per_day}</div>
-                            <div class="report-label">日均次数</div>
+                            <div class="report-label">日均次数${avgLabel}</div>
                         </div>
                         <div class="report-summary-card">
                             <div class="report-value">${data.skin_issues}</div>
@@ -8111,7 +8140,7 @@ function loadGrowthVelocity() {
 
         // 参考标准
         detailsHtml += `<h4 class="subsection-title">参考标准</h4>`;
-        detailsHtml += `<div class="velocity-reference"><p>0-3月：25-30g/天 | 3-6月：15-20g/天 | 6-12月：10-15g/天</p><p>身高：新生儿≈50cm，1岁≈75cm，2岁≈87cm</p></div>`;
+        detailsHtml += `<div class="velocity-reference"><p>体重：0-3月：20-35g/天 | 3-6月：10-25g/天 | 6-12月：6-18g/天 | 1-2岁：4-12g/天 | 2岁以上：3-9g/天</p><p>身高：新生儿≈50cm，1岁≈75cm，2岁≈87cm</p></div>`;
         detailsHtml += '</div>';
 
         detailsEl.innerHTML = detailsHtml;
@@ -8236,31 +8265,41 @@ function loadCorrelationData() {
 
         // 智能洞察
         const insights = [];
-        if (trend && trend.weight_velocity) {
-            if (trend.weight_velocity >= 15) {
-                insights.push({ type: 'good', text: '体重增长良好，喂养充足' });
-            } else if (trend.weight_velocity >= 10) {
-                insights.push({ type: 'normal', text: '体重增长正常' });
+        // 判定只用后端的分龄结论：脚本里写死 15/10 g/天 是 0–3 月龄的口径，
+        // 1–2 岁正常增重 4~12g/天、2 岁以上 3~9g/天，会被一路判成「偏慢」。
+        if (trend && trend.weight_assessment) {
+            const wa = trend.weight_assessment;
+            if (wa === '偏慢') {
+                insights.push({ type: 'warn', text: '体重增速低于同龄正常带，建议咨询儿保医生' });
+            } else if (wa === '偏快') {
+                insights.push({ type: 'normal', text: '体重增速偏快，注意别过度喂养' });
+            } else if (wa === '正常') {
+                insights.push({ type: 'good', text: '体重增速在同龄正常带内' });
             } else {
-                insights.push({ type: 'warn', text: '体重增长偏慢，建议增加喂养量或咨询医生' });
+                insights.push({ type: 'normal', text: wa });
             }
         }
-        if (sleep.total_hours / 30 >= 14) {
-            insights.push({ type: 'good', text: '睡眠充足，有利于生长激素分泌' });
-        } else if (sleep.total_hours / 30 >= 12) {
-            insights.push({ type: 'normal', text: '睡眠量正常' });
-        } else if (sleep.total_sessions > 0) {
-            insights.push({ type: 'warn', text: '睡眠偏少，可能影响生长发育' });
+        // 分龄判定：分母是「有睡眠记录的天数」，区间由后端按 WHO 2019 / AASM 2016 给。
+        // 旧写法「30 天总睡眠/30 比 14/12 小时」既除少了天数，也是 1–2 岁的口径。
+        if (sleep.assessment === '偏少') {
+            insights.push({ type: 'warn', text: `日均睡眠低于参考区间（${sleep.reference || ''}），多记几天再看` });
+        } else if (sleep.assessment === '正常') {
+            insights.push({ type: 'good', text: `日均睡眠在参考区间内（${sleep.reference || ''}）` });
+        } else if (sleep.assessment === '偏多') {
+            insights.push({ type: 'normal', text: `日均睡眠高于参考区间（${sleep.reference || ''}）` });
+        } else if (sleep.assessment) {
+            insights.push({ type: 'normal', text: sleep.assessment });
         }
-        if (feeding.active_days > 0) {
-            const dailyAvg = feeding.total_amount / feeding.active_days;
-            if (dailyAvg >= 600) {
-                insights.push({ type: 'good', text: '日均喂养量充足' });
-            } else if (dailyAvg >= 400) {
-                insights.push({ type: 'normal', text: '日均喂养量适中' });
-            } else if (dailyAvg > 0) {
-                insights.push({ type: 'warn', text: '日均喂养量偏低' });
-            }
+        // 奶量按年龄分档（13–24 月 500 / 2–5 岁 350~500 / ≥6 岁 至少 300），
+        // 分母是「有喝奶记录的天数」；旧写死 600/400 会把学龄期达标的孩子判「偏低」。
+        if (feeding.assessment === '偏低') {
+            insights.push({ type: 'warn', text: `日均奶量偏低（${feeding.reference || ''}）` });
+        } else if (feeding.assessment === '正常') {
+            insights.push({ type: 'good', text: `日均奶量达标（${feeding.reference || ''}）` });
+        } else if (feeding.assessment === '偏高') {
+            insights.push({ type: 'normal', text: `日均奶量偏高（${feeding.reference || ''}）` });
+        } else if (feeding.assessment) {
+            insights.push({ type: 'normal', text: feeding.assessment });
         }
 
         if (insights.length > 0) {
@@ -8727,6 +8766,7 @@ let llmProviderGroups = [];  // 缓存厂商分组
 const LLM_KEY_LINKS = {
     openai: 'https://platform.openai.com/api-keys',
     anthropic: 'https://console.anthropic.com/settings/keys',
+    openrouter: 'https://openrouter.ai/keys',
     deepseek: 'https://platform.deepseek.com/api_keys',
     kimi: 'https://platform.moonshot.cn/console/api-keys',
     qwen: 'https://dashscope.console.aliyun.com/?apiKey=1',
@@ -8989,7 +9029,7 @@ if (saveBtn) {
         const provider = providerSelect?.value || '';
         if (!provider) {
             // 关闭 LLM
-            saveLLMConfig({ provider: '', api_key: '', model: '', api_url: '', base_url: '', custom_models: [], temperature: 0.7, max_tokens: 0, timeout: 30, system_prompt: '', consent_cloud: false, vision_enabled: false, vision_model: '' });
+            saveLLMConfig({ provider: '', api_key: '', model: '', api_url: '', base_url: '', custom_models: [], fallback_models: [], temperature: 0.7, max_tokens: 0, timeout: 30, system_prompt: '', consent_cloud: false, vision_enabled: false, vision_model: '' });
             return;
         }
 
@@ -9001,6 +9041,9 @@ if (saveBtn) {
             api_url: document.getElementById('llmApiUrl')?.value || '',
             base_url: document.getElementById('llmBaseUrl')?.value || '',
             custom_models: currentCustomModels || [],
+            // 备用模型链：用户手填的 "a, b" 拆成数组（后端还会再去空/去重/去主模型）
+            fallback_models: (document.getElementById('llmFallbackModels')?.value || '')
+                .split(/[,，;；\n]+/).map(s => s.trim()).filter(Boolean),
             temperature: parseFloat(document.getElementById('llmTemperature')?.value || '0.7') || 0.7,
             max_tokens: parseInt(document.getElementById('llmMaxTokens')?.value || '0', 10) || 0,
             timeout: parseInt(document.getElementById('llmTimeout')?.value || '30', 10) || 30,
@@ -9026,6 +9069,12 @@ if (saveBtn) {
     const testBtn = document.getElementById('testLLMBtn');
     if (testBtn) {
         testBtn.addEventListener('click', testLLMConnection);
+    }
+
+    // 从厂商获取模型清单
+    const fetchModelsBtn = document.getElementById('llmFetchModelsBtn');
+    if (fetchModelsBtn) {
+        fetchModelsBtn.addEventListener('click', fetchLLMModels);
     }
 }
 
@@ -9087,6 +9136,114 @@ function applyQuickPreset(preset) {
             showToast('请填写 ' + llmProviders[preset].name + ' 的 API Key');
         }
     }
+}
+
+// 「从厂商获取」到的模型清单（当前提供商）。只会由 fetchLLMModels / 设置回填写入。
+let llmDiscoveredModels = [];
+
+/**
+ * 重建「模型名称」下拉框与备用模型候选。
+ *
+ * 2026-12-16：以前下拉框只在 onProviderChange 里按内置清单填一次，于是
+ *   ① 从厂商获取到的模型没处显示；
+ *   ② 已保存的模型若不在内置清单里（自定义/厂商新上的），回填时选不中 ——
+ *      再点一次「保存」就把它换成了第一个选项，用户完全看不出来。
+ * 现在三个来源合并，并且**当前选中的值一定保留在下拉里**。
+ */
+function rebuildModelOptions(providerId, keepValue) {
+    const modelSelect = document.getElementById('llmModel');
+    if (!modelSelect) return;
+    const provider = llmProviders[providerId] || {};
+    const prev = (keepValue != null && keepValue !== '')
+        ? keepValue
+        : (modelSelect.value || '');
+
+    const names = [];
+    const seen = new Set();
+    const push = (m) => {
+        const n = String(m == null ? '' : m).trim();
+        if (n && !seen.has(n)) { seen.add(n); names.push(n); }
+    };
+    (provider.models || []).forEach(push);
+    (currentCustomModels || []).forEach(push);
+    (llmDiscoveredModels || []).forEach(push);
+    push(prev);   // 兜底：选中值必须留得住
+
+    modelSelect.innerHTML = '';
+    names.forEach(n => {
+        const opt = document.createElement('option');
+        opt.value = n;
+        opt.textContent = n;
+        modelSelect.appendChild(opt);
+    });
+    if (prev && seen.has(prev)) {
+        modelSelect.value = prev;
+    } else if (provider.default_model && seen.has(provider.default_model)) {
+        modelSelect.value = provider.default_model;
+    }
+
+    // 备用模型输入框的候选：同一份清单，省得手打错一个字母就变成"备用不存在"
+    const dl = document.getElementById('llmFallbackOptions');
+    if (dl) {
+        dl.innerHTML = '';
+        names.forEach(n => {
+            const opt = document.createElement('option');
+            opt.value = n;
+            dl.appendChild(opt);
+        });
+    }
+}
+
+/**
+ * 「从厂商获取」：问厂商要它真正服务的模型清单（学 magpie —— 清单以厂商为准）。
+ * 拿到就直接补进下拉框；取不到就退回内置推荐并说明原因，不让按钮变成死路。
+ */
+function fetchLLMModels() {
+    const providerId = document.getElementById('llmProvider')?.value || '';
+    if (!providerId) { showToast('请先选择提供商'); return; }
+    if (providerId === 'ollama') { loadOllamaLocalModels(); return; }
+    if (providerId === 'lmstudio') { loadLMStudioLocalModels(); return; }
+
+    const btn = document.getElementById('llmFetchModelsBtn');
+    const hint = document.getElementById('llmModelHint');
+    if (btn) { btn.disabled = true; btn.textContent = '获取中…'; }
+    if (hint) hint.textContent = '正在向厂商查询可用模型…';
+
+    api('/api/ai/llm/models', {
+        method: 'POST',
+        body: JSON.stringify({
+            provider: providerId,
+            api_url: document.getElementById('llmApiUrl')?.value || '',
+            // 自定义/中转厂商常常只填 Base URL，后端据此推导模型清单地址；
+            // 不带上的话会回「请先填写 API 地址」，用户明明填了。
+            base_url: document.getElementById('llmBaseUrl')?.value || '',
+            api_key: document.getElementById('llmApiKey')?.value || '',
+        })
+    }).then(res => {
+        const models = Array.isArray(res.models) ? res.models : [];
+        if (res.success) {
+            llmDiscoveredModels = models;
+            rebuildModelOptions(providerId, document.getElementById('llmModel')?.value || '');
+            if (hint) {
+                hint.textContent = '厂商清单 ' + models.length + ' 个'
+                    + (res.filtered_count ? '（已滤掉 ' + res.filtered_count + ' 个非对话模型）' : '');
+            }
+            showToast.success(res.message || ('获取到 ' + models.length + ' 个模型'));
+        } else {
+            if (models.length) {
+                // 取不到厂商清单时也别让下拉框空着：退回内置推荐
+                llmDiscoveredModels = [];
+                rebuildModelOptions(providerId, document.getElementById('llmModel')?.value || '');
+            }
+            if (hint) hint.textContent = '未取到厂商清单，仍用内置推荐';
+            showToast(res.message || '获取模型列表失败');
+        }
+    }).catch(() => {
+        if (hint) hint.textContent = '获取失败，仍用内置推荐';
+        showToast.error('获取模型列表失败，请检查网络');
+    }).finally(() => {
+        if (btn) { btn.disabled = false; btn.textContent = '从厂商获取'; }
+    });
 }
 
 function loadLMStudioLocalModels() {
@@ -9281,18 +9438,11 @@ function onProviderChange(providerId) {
 
     // 重置自定义模型列表（切换提供商时清空）
     currentCustomModels = [];
+    llmDiscoveredModels = [];
 
-    // 更新文本模型下拉
-    modelSelect.innerHTML = '';
-    for (const model of provider.models) {
-        const opt = document.createElement('option');
-        opt.value = model;
-        opt.textContent = model;
-        modelSelect.appendChild(opt);
-    }
-    if (provider.default_model) {
-        modelSelect.value = provider.default_model;
-    }
+    // 文本模型下拉：内置推荐 + 自定义 + 从厂商获取到的清单
+    // （2026-12-16：改成统一由一个函数拼，否则"从厂商获取"之后下拉框会对不上）
+    rebuildModelOptions(providerId, provider.default_model || '');
 
     // 推荐项必须**真的在下拉框里**才能推荐。
     // 模型名单前后端各维护一份（前端 LLM_MODELS_FEATURED / 后端 PROVIDER_TEMPLATES），
@@ -9368,14 +9518,22 @@ function onProviderChange(providerId) {
     }
 
     // 自动填充 API URL 和 Base URL
-    if (apiUrlInput && provider.api_url) {
-        apiUrlInput.value = provider.api_url;
+    // ⚠ 模板没有默认地址时（自定义/中转）必须**清空**，不能留着上一个厂商的地址：
+    //   否则切到「自定义」后框里还是 deepseek 的地址，保存后请求仍发到 deepseek，
+    //   现象是「填了新厂商的 Key，回话的还是旧厂商 / 直接 401」。
+    if (apiUrlInput) {
+        apiUrlInput.value = provider.api_url || '';
         if (apiUrlHint) {
-            apiUrlHint.textContent = '默认: ' + provider.api_url + '，可修改为代理地址';
+            apiUrlHint.textContent = provider.api_url
+                ? '默认: ' + provider.api_url + '，可修改为代理地址'
+                : '可留空：填下面的 Base URL 后会按它自动补 /chat/completions';
         }
     }
-    if (baseUrlInput && provider.base_url) {
-        baseUrlInput.value = provider.base_url;
+    if (baseUrlInput) {
+        baseUrlInput.value = provider.base_url || '';
+        if (!provider.base_url) {
+            baseUrlInput.placeholder = '如 https://api.example.com/v1（写到 /v1 即可）';
+        }
     }
 
     // 显示/隐藏相关字段
@@ -9431,6 +9589,8 @@ function loadLLMSettings() {
             if (mt && status.max_tokens != null) mt.value = status.max_tokens;
             const to = document.getElementById('llmTimeout');
             if (to && status.timeout != null) to.value = status.timeout;
+            const fbm = document.getElementById('llmFallbackModels');
+            if (fbm) fbm.value = Array.isArray(status.fallback_models) ? status.fallback_models.join(', ') : '';
             const sp = document.getElementById('llmSystemPrompt');
             if (sp && status.system_prompt != null) sp.value = status.system_prompt;
             const cs = document.getElementById('llmConsent');
@@ -9470,6 +9630,16 @@ function loadLLMSettings() {
             if (status.custom_models && status.custom_models.length > 0) {
                 currentCustomModels = status.custom_models;
                 renderCustomModelTags(status.provider);
+            }
+
+            // 回填「从厂商获取」到的清单，并把已保存的模型重新选中
+            // （2026-12-16：不重建这一步，用户上次挑的厂商新模型在下拉框里不存在，
+            //  再保存一次就会被换成第一个选项）
+            llmDiscoveredModels = Array.isArray(status.discovered_models) ? status.discovered_models : [];
+            rebuildModelOptions(status.provider, status.model || '');
+            if (status.discovered_models && status.discovered_models.length) {
+                const mh = document.getElementById('llmModelHint');
+                if (mh) mh.textContent = '厂商清单 ' + status.discovered_models.length + ' 个（点「从厂商获取」可刷新）';
             }
 
             // 本地服务加载本地模型列表
@@ -9523,6 +9693,13 @@ function saveLLMConfig(config) {
                     setTimeout(() => { tip.style.display = 'none'; }, 2000);
                 }
                 showToast.success('配置已保存');
+                // 保存后模型被后端改过 ⇒ 必须说出来。
+                // _resolve_model_choice 会把"不在清单里"的模型回落默认模型，
+                // 静默回落时界面还显示用户选的那个，下次提问其实用了另一个。
+                const savedModel = res.config && res.config.model;
+                if (savedModel && gated.model && savedModel !== gated.model) {
+                    showToast.error('模型 ' + gated.model + ' 不在厂商清单里，已改为 ' + savedModel);
+                }
             } else {
                 showToast.error(res.message || '保存失败');
             }
@@ -9677,6 +9854,9 @@ function testLLMConnection() {
         api_url: document.getElementById('llmApiUrl')?.value || '',
         base_url: document.getElementById('llmBaseUrl')?.value || '',
         timeout: parseInt(document.getElementById('llmTimeout')?.value || '15', 10),
+        // 备用模型也一起测：主模型能连、备用模型名写错，等于没有备用
+        fallback_models: (document.getElementById('llmFallbackModels')?.value || '')
+            .split(/[,，;；\n]+/).map(s => s.trim()).filter(Boolean),
     };
 
     // 云端厂商需先通过同意门控
@@ -9734,6 +9914,19 @@ function testLLMConnection() {
                 // 清单过期时把失效的名字也摆出来 —— 用户据此能自己判断该换哪个
                 if (catalogStale && res.stale_models && res.stale_models.length) {
                     detail += ` | 本应用内置但厂商已无: ${res.stale_models.slice(0, 4).join(', ')}`;
+                }
+                // 备用模型逐项结果：主模型能连、备用模型名写错，等于没有备用
+                const fbResults = res.fallback_results || [];
+                const fbBad = fbResults.filter(r => !r.ok);
+                if (fbResults.length) {
+                    detail += fbBad.length
+                        ? ` | 备用模型不可用: ${fbBad.map(r => r.model + '(' + r.message + ')').join('; ')}`
+                        : ` | 备用模型 ${fbResults.length} 个均可连接`;
+                    if (fbBad.length && !catalogStale) {
+                        testResult.className = 'llm-test-result warning';
+                        testResultIcon.textContent = '⚠';
+                        testResultText.textContent = '备用模型不可用';
+                    }
                 }
                 testResultDetail.textContent = detail;
             }
@@ -11931,7 +12124,7 @@ function loadSleepAnalysis() {
         const data = res.data;
 
         // 统计卡片
-        const avgDuration = data.averages.avg_duration;
+        const avgDuration = data.averages.avg_daily_minutes || 0;
         const avgNap = data.averages.avg_nap;
         const avgNight = data.averages.avg_night;
         const avgLsp = data.averages.avg_longest_night || 0;
@@ -11941,7 +12134,7 @@ function loadSleepAnalysis() {
         document.getElementById('sleepAnalysisStats').innerHTML = `
             <div class="sleep-stat-card">
                 <span class="sleep-stat-value">${formatMinutes(avgDuration)}</span>
-                <span class="sleep-stat-label">平均总睡眠</span>
+                <span class="sleep-stat-label">日均睡眠</span>
             </div>
             <div class="sleep-stat-card">
                 <span class="sleep-stat-value">${formatMinutes(avgLsp)}</span>
@@ -12116,21 +12309,29 @@ function renderSleepGoal(ref) {
         ok: { label: '达标', cls: 'ok' },
         low: { label: '偏少', cls: 'low' },
         high: { label: '偏多', cls: 'high' },
+        // 0–3 月龄：AASM 2016 不给推荐时长，后端只回区间，不判达标
+        not_applicable: { label: '不判定', cls: 'na' },
     };
     const st = STATUS[ref.status] || STATUS.ok;
     badge.textContent = st.label;
     badge.className = 'sleep-goal-badge ' + st.cls;
 
-    // 达标区间：建议值 ±2 小时（与后端 SLEEP_TOLERANCE_HOURS 一致）
-    band.style.left = pct(suggested - 2) + '%';
-    band.style.width = (pct(suggested + 2) - pct(suggested - 2)) + '%';
+    // 达标区间：优先后端给的分龄区间（range_hours，WHO 2019 / AASM 2016）；
+    // 老接口没有该字段时退回「建议值 ±2 小时」，与 SLEEP_TOLERANCE_HOURS 一致
+    const range = Array.isArray(ref.range_hours) && ref.range_hours.length === 2
+        ? ref.range_hours
+        : [suggested - 2, suggested + 2];
+    band.style.left = pct(range[0]) + '%';
+    band.style.width = (pct(range[1]) - pct(range[0])) + '%';
     fill.style.width = pct(actual) + '%';
-    fill.className = 'sleep-goal-fill ' + st.cls;
+    fill.className = 'sleep-goal-fill ' + (ref.status === 'not_applicable' ? 'ok' : st.cls);
     mark.style.left = pct(suggested) + '%';
 
     const diff = Math.abs(actual - suggested);
     let tail;
-    if (ref.status === 'ok') {
+    if (ref.status === 'not_applicable') {
+        tail = `建议区间 ${range[0]}–${range[1]} 小时，本阶段不做达标判定`;
+    } else if (ref.status === 'ok') {
         tail = `在建议范围内（差 ${diff.toFixed(1)} 小时）`;
     } else {
         tail = `${ref.status === 'low' ? '比建议少' : '比建议多'} ${diff.toFixed(1)} 小时`;
@@ -22785,9 +22986,10 @@ const AIW_TYPES = {
         },
         fields: [
             { key: 'temperature', label: '体温 (°C)', type: 'number' },
-            // prompt 的枚举比表单多一个 forehead；表单只有 4 项，认不出的落 armpit
+            // 表单 4 项与后端 FEVER_THRESHOLDS 的 4 个部位一一对应；缺省落 ear，
+            // 与手工体温表单（默认耳温枪）和后端 add_temperature 默认值统一
             // （确认表单里看得见，用户可改，不属于静默改数）
-            { key: 'measure_location', label: '测量方式', type: 'select', options: [['ear', '耳温枪'], ['armpit', '腋下'], ['oral', '口腔'], ['rectal', '肛温']], fallback: 'armpit' },
+            { key: 'measure_location', label: '测量方式', type: 'select', options: [['ear', '耳温枪'], ['armpit', '腋下'], ['oral', '口腔'], ['rectal', '肛温']], fallback: 'ear' },
             { key: 'note', label: '备注', type: 'text' },
         ],
         timeField: { key: 'measure_time', label: '测量时间', defaultNow: true },
@@ -22796,7 +22998,7 @@ const AIW_TYPES = {
                 method: 'POST',
                 body: JSON.stringify({
                     temperature: parseFloat(v.temperature),
-                    measure_method: v.measure_location || 'armpit',
+                    measure_method: v.measure_location || 'ear',
                     measure_time: aiwToDbTime(v.measure_time),
                     note: v.note || '',
                     author: readAuthor('aiwAuthor'),

@@ -295,6 +295,7 @@ def get_diaper_report(baby_id):
         return jsonify({"success": True, "data": {
             "total_changes": 0,
             "avg_per_day": 0,
+            "days_counted": 0,
             "wet_count": 0,
             "dirty_count": 0,
             "both_count": 0,
@@ -350,13 +351,16 @@ def get_diaper_report(baby_id):
         if r["stool_amount"]:
             amount_dist[r["stool_amount"]] = amount_dist.get(r["stool_amount"], 0) + 1
 
-    # 计算日均
-    days_span = max((datetime.datetime.strptime(records[-1]["change_time"][:10], "%Y-%m-%d") -
-                     datetime.datetime.strptime(records[0]["change_time"][:10], "%Y-%m-%d")).days, 1) + 1
+    # 计算日均：分母＝「有记录的天数」，不是「首末记录间隔 + 1」。
+    # 旧写法 max(span, 1) + 1 在只记一天的宝宝身上最小是 2 —— 8 次记录会被报成日均 4 次；
+    # 记录有断档时（记 5 天、空 20 天）也会把没记过的日子算进分母，日均被腰斩。
+    # 与 ai_engine 的「有记录天数」口径（第十三轮 _sum_by_active_day）保持一致。
+    active_days = len(daily_stats)
 
     return jsonify({"success": True, "data": {
         "total_changes": total,
-        "avg_per_day": round(total / days_span, 1),
+        "avg_per_day": round(total / active_days, 1) if active_days else 0,
+        "days_counted": active_days,
         "wet_count": wet_count,
         "dirty_count": dirty_count,
         "both_count": both_count,

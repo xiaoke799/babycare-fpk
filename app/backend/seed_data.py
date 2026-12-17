@@ -130,6 +130,47 @@ def _ensure_hash_column(conn, table):
         conn.execute(f"ALTER TABLE {table} ADD COLUMN content_hash TEXT")
 
 
+# 「不在 content 拼接内」的附属列：这些列改了 seeds 也不会随 content 一起同步，
+# 必须单独兜一遍，否则修正永远到不了已安装用户（2026-12-16 真机实测两例：
+#   百科《钙与骨骼发育》symptoms 仍是「缺钙可能导致出牙晚、囟门闭合晚」；
+#   知识库《疫苗接种时间表》age_range 仍是 0-3岁，本地种子已改 0-6岁）。
+EXTRA_SYNC_COLS = {
+    "knowledge_articles": ("age_range", "category"),
+    "baby_wiki": ("symptoms", "category"),
+}
+
+# 「改过标题」的旧条目：种子按 title 增量装载，**改标题 = 新增一条 + 旧条永久残留**。
+# 2026-12-16 真机实测：把《宝宝便秘対策》（日文汉字「対」）改成《宝宝便秘对策》之后，
+# 真机知识库里同时躺着两条只差一个字的文章，旧的那条带错字，按标题看像重复内容。
+# 这里登记「已知被改名的旧标题」，同步时清掉 —— 只删「确认没被用户编辑过」的那条。
+DEPRECATED_TITLES = {
+    "knowledge_articles": ("宝宝便秘対策",),
+}
+
+
+def _purge_deprecated_titles(conn, source, table):
+    """清掉改过标题后残留的旧条目；用户编辑过的一律保留。
+
+    判据与内容同步完全一致（content_hash 为空 = 旧库原文，或 hash == 当前正文的 hash
+    = 播种之后没被编辑过）。宁可留一条重复，也不删用户自己的内容。
+    """
+    removed = 0
+    for old_title in DEPRECATED_TITLES.get(table, ()):
+        row = conn.execute(
+            f"SELECT content, content_hash FROM {table} WHERE title = ?",
+            (old_title,)).fetchone()
+        if not row:
+            continue
+        cur_content, cur_hash = (row[0] or ""), (row[1] or "")
+        if cur_hash and cur_hash != _content_hash(cur_content):
+            logger.info("保留用户编辑过的旧条目: %s / %s", source, old_title)
+            continue
+        conn.execute(f"DELETE FROM {table} WHERE title = ?", (old_title,))
+        removed += 1
+        logger.info("清理改过标题的旧条目: %s / %s", source, old_title)
+    return removed
+
+
 def sync_seed_content(conn) -> int:
     """把「标题已存在、但内容与种子不一致」的条目更新为种子内容。
 
@@ -151,6 +192,10 @@ def sync_seed_content(conn) -> int:
     ):
         try:
             _ensure_hash_column(conn, table)
+            try:
+                total += _purge_deprecated_titles(conn, source, table)
+            except Exception as e:
+                logger.error("清理旧条目标题失败 %s: %s", table, e)
             items = _load_json(filename)
             if not items:
                 continue
@@ -165,6 +210,27 @@ def sync_seed_content(conn) -> int:
                 if not row:
                     continue
                 cur_content, cur_hash = (row[0] or ""), (row[1] or "")
+                # 附属列（symptoms / age_range / category）不在 content 拼接内，
+                # 既不被 content_hash 覆盖、也从来没被同步过。只在能确认
+                # 「这条没被用户改过」时才动它们 ——
+                #   cur_hash 为空（旧库，内容就是当年种子原文），或
+                #   cur_hash == hash(当前 content)（内容仍是种子原文）
+                untouched = (not cur_hash) or (cur_hash == _content_hash(cur_content))
+                if untouched:
+                    for col in EXTRA_SYNC_COLS.get(table, ()):
+                        if col not in it:
+                            continue
+                        want_v = it.get(col) or ""
+                        cur_v = conn.execute(
+                            f"SELECT {col} FROM {table} WHERE title = ?",
+                            (title,)).fetchone()
+                        cur_v = (cur_v[0] or "") if cur_v else ""
+                        if cur_v != want_v:
+                            conn.execute(
+                                f"UPDATE {table} SET {col} = ? WHERE title = ?",
+                                (want_v, title))
+                            total += 1
+                            logger.info("同步内置字段 %s: %s / %s", col, source, title)
                 if cur_content == want:
                     # 已一致，只把哈希补上（旧库第一次跑就是这种情况）
                     if cur_hash != _content_hash(want):

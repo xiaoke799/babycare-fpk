@@ -8,6 +8,7 @@ AI 相关路由 Blueprint。
 
 import datetime
 import json
+import re
 from flask import Blueprint, request, jsonify
 
 from utils import get_db, row_to_dict, _get_app_setting, _set_app_setting, json_body
@@ -56,7 +57,8 @@ def _disk_needs_coercion(cfg):
         from ai_engine import _coerce_llm_config_value, _resolve_model_choice
     except Exception:
         return False
-    for key in ('temperature', 'max_tokens', 'timeout'):
+    for key in ('temperature', 'max_tokens', 'timeout', 'fallback_models',
+                'api_url', 'base_url'):
         if key not in cfg:
             continue
         v, changed, _why = _coerce_llm_config_value(key, cfg.get(key))
@@ -122,6 +124,12 @@ def _ensure_llm_applied():
             """
             new_cfg = dict(cfg)
             new_cfg['api_key'] = disk_plain          # 明文进去，由 configure_llm 负责加密
+            # ⚠ 自定义模型要先落进内存、再 configure_llm：configure_llm 里的
+            #   「模型名存在性收口」查的正是内存里的 custom_models。晚一步补，
+            #   用户选中的自定义模型就会被判成"不在清单里"→ 回落默认模型，
+            #   于是重启（多 worker 各自回灌）后配置看着还是他选的，跑起来却是另一个。
+            if disk_custom and LLM.get('custom_models') != disk_custom:
+                LLM['custom_models'] = dict(disk_custom)
             configure_llm(new_cfg)
             # configure_llm 认不了 dict 形态的自定义模型，这里单独补
             if disk_custom and LLM.get('custom_models') != disk_custom:
@@ -135,9 +143,15 @@ def _ensure_llm_applied():
             except Exception:
                 pass
             if persist:
-                # 落盘时把 api_key 换回**密文**（见上方说明）
+                # 落盘时把 api_key 换回**磁盘原值**（见下方说明）
                 to_save = dict(LLM)
-                to_save['api_key'] = LLM.get('api_key') or ''
+                # 🔴 只回写「收口改过的字段」，api_key 必须是磁盘上那一份**原样**。
+                #   改前写的是 LLM['api_key']（本进程刚加密过的）：只要本进程的
+                #   cryptography 不可用（实测某些运行方式就是不可用，会退化成
+                #   `bcob1:` 混淆格式），key 就被**换成了另一种加密形态**，
+                #   下一次正常进程读回来是一串解不出的密文 —— 等于把用户的 Key 写坏。
+                #   收口逻辑根本没打算改 Key，就不该碰它。
+                to_save['api_key'] = cfg.get('api_key') or ''
                 if to_save != cfg:
                     try:
                         _save_llm_config(to_save)
@@ -164,9 +178,14 @@ def _ensure_llm_applied():
         if disk_custom and LLM.get('custom_models') != disk_custom:
             _apply()
             return
+        if isinstance(cfg.get('discovered_models'), dict) and \
+                LLM.get('discovered_models') != cfg.get('discovered_models'):
+            _apply()
+            return
         # 轻量指纹比较，不一致才重新应用
         for key in ('provider', 'model', 'api_url', 'consent_cloud', 'temperature',
-                    'max_tokens', 'timeout', 'system_prompt', 'vision_enabled', 'vision_model'):
+                    'max_tokens', 'timeout', 'system_prompt', 'vision_enabled', 'vision_model',
+                    'fallback_models', 'discovered_models'):
             if LLM.get(key) != cfg.get(key):
                 _apply()
                 return
@@ -308,6 +327,8 @@ def ai_chat():
                     key_ok,
                     breaker_state,
                     last_err,
+                    detail=_llm_failure_detail(),
+                    model_now=(LLM.get('model') or ''),
                 )
 
             # 可用性判定：与前端「能不能用」共用同一个判据（ai_engine.llm_usability），
@@ -408,6 +429,15 @@ def ai_chat():
             if llm_answered:
                 used_model = (model_sel or LLM.get('model')
                               or PROVIDER_TEMPLATES.get(LLM.get('provider', ''), {}).get('default_model', ''))
+                # 主模型没答上来、由**备用模型**答的这次，必须标真正答话的那个：
+                # 否则界面一直挂着主模型名，用户对比两次回答不一样时会以为是模型抽风。
+                try:
+                    from ai_client import get_last_used_model
+                    _used_id, _fb_used = get_last_used_model()
+                    if _fb_used and _used_id:
+                        used_model = _used_id.split('|', 1)[1] or used_model
+                except Exception:
+                    pass
             else:
                 # 不再标「规则引擎」：这次压根没用规则引擎回答问题。
                 # 留空是诚实的 —— 前端据 llm_used / llm_available 决定提示。
@@ -455,7 +485,8 @@ def ai_chat():
                                             model=model_sel or LLM.get('model') or ''))
         return jsonify(_ai_chat_payload(
             None, used=False, available=True, need_config=False,
-            reason=get_last_llm_error() or '大模型调用失败（未给出具体原因）'))
+            reason=_llm_failure_detail() or get_last_llm_error()
+                   or '大模型调用失败（未给出具体原因）'))
     except Exception as e:
         import logging
         logging.getLogger(__name__).error("AI chat error: %s", e, exc_info=True)
@@ -551,6 +582,17 @@ def _ai_write_fail(default_msg='无法识别，请手动填写或换一种描述
     except Exception:
         reason = ''
 
+    # 多候选（主模型 + 备用模型）都失败时，逐条说清是谁的错：
+    # 只说最后一跳的错，用户会去改那个根本没问题的模型。
+    detail = _llm_failure_detail()
+    if detail:
+        return jsonify({
+            'success': False,
+            'message': default_msg + '（大模型调用失败：' + detail + '）',
+            'llm_used': False,
+            'fallback_reason': detail,
+        }), 422
+
     # 熔断中要单独说，别把上一次的错误当成这次的原因：
     # 熔断打开时 call_llm_with_resilience 会**直接返回、根本不发请求**，
     # 于是 _LAST_LLM_ERROR 还是上一次的（例如 HTTP 500）—— 照着它去查，
@@ -575,6 +617,21 @@ def _ai_write_fail(default_msg='无法识别，请手动填写或换一种描述
                     'llm_used': False, 'fallback_reason': reason or None}), 422
 
 
+def _llm_failure_detail():
+    """多候选模型的逐模型失败摘要（没有可说的就返回 ''）。
+
+    为什么需要：主备链上线后，`get_last_llm_error()` 只保留**最后一跳**的错。
+    主模型超时、备用模型名写错时，家长看到的是 404 model not found —— 他去查主模型
+    怎么查都对，因为那个 404 根本不是主模型报的。单候选时本函数返回 ''，
+    调用方继续用 last_error 的旧文案（逐字不变，不给单模型用户改口径）。
+    """
+    try:
+        from ai_client import summarize_chain_failures
+        return summarize_chain_failures()
+    except Exception:
+        return ''
+
+
 def _safe_max_tool_rounds(v) -> int:
     try:
         n = int(v)
@@ -583,7 +640,8 @@ def _safe_max_tool_rounds(v) -> int:
     return max(1, min(n, 10))
 
 
-def _llm_fail_reason(provider_now, consent_cloud, api_key_set, breaker_state='', last_error=''):
+def _llm_fail_reason(provider_now, consent_cloud, api_key_set, breaker_state='', last_error='',
+                     detail='', model_now=''):
     """推断「这次为什么没走大模型」，随响应带回前端展示。
 
     此前 LLM 失败会静默回退规则引擎：用户配了厂商却没勾「数据外发同意」
@@ -592,6 +650,10 @@ def _llm_fail_reason(provider_now, consent_cloud, api_key_set, breaker_state='',
 
     last_error：最近一次调用的真实报错（来自 get_last_llm_error()）。
     401 / 模型不存在 / 超时 是完全不同的处境，只回一句"调用失败"用户没法排查。
+
+    detail：多候选（主模型 + 备用模型）时的逐模型失败摘要。只有这条链上**不止一个**
+    候选失败时才有值 —— 那时 last_error 只剩最后一跳的错，主模型的错会被盖掉，
+    照着它排查必然查错人。单候选时传空串，文案与改动前逐字一致。
     """
     provider_now = (provider_now or '').strip()
     if not provider_now:
@@ -604,6 +666,37 @@ def _llm_fail_reason(provider_now, consent_cloud, api_key_set, breaker_state='',
     if breaker_state == 'open':
         return '连续调用失败已熔断，约 2 分钟后自动恢复，可先检查网络与密钥'
     base = '调用失败（检查 API Key、模型名或 NAS 外网连通性）'
+    err_low = (last_error or '').lower()
+    # 状态码必须留给用户：只说「Key 无效」而不带 401，家长拿这句话去搜或找客服时
+    # 对不上号，也分不清是厂商拒了还是 NAS 出网被拦。文案仍以人话为主，码放括号里。
+    _m_code = re.search(r'http\s*(\d{3})', last_error or '', re.IGNORECASE)
+    code = _m_code.group(1) if _m_code else ''
+    # ---- 模型名不对，排在鉴权前面判（2026-12-17，上线前补）----
+    # 改前错在哪：鉴权分支匹配裸 'invalid'，而 DeepSeek 这类厂商模型名错的报错是
+    # 400 {"error":{"type":"invalid_request_error","message":"Model Not Exist"}} ——
+    # 于是「模型名写错」被读成「Key 无效」，家长按提示去换 Key，换几把都没用。
+    # 真机就是这么配的（库里存的是已退役的 deepseek-v4-flash），这条几乎必然会撞上。
+    _model_errs = ('model_not_found', 'model not exist', 'model does not exist',
+                   'no such model', 'invalid model', 'unsupported model', 'unknown model',
+                   '模型不存在', '模型未找到', '无效的模型')
+    if not detail and any(h in err_low for h in _model_errs):
+        name = ('「%s」' % model_now) if (model_now or '').strip() else '当前模型'
+        tag = ('HTTP %s 模型名错误' % code) if code else '厂商回的是模型名错误'
+        return ('模型 %s 在该厂商用不了（%s）：请到 设置 → AI 大模型 '
+                '点「从厂商获取」从清单里挑一个，保存后点「测试连接」确认；'
+                '这跟 Key 和网络无关。' % (name, tag))
+    # 401/403 是「钥匙不对」，不是「模型名不对」也不是「网络不通」（迭代 29，真机实测）：
+    # 家长配了别人的 Key 副本、Key 被撤销、复制时带空格，厂商回的就是 401。
+    # 只说「调用失败」他会去查网络和模型名，方向全错。
+    # ⚠ 这里只认**明确的鉴权字样**：裸 'invalid' 会误伤 400 invalid_request_error。
+    _auth_errs = ('401', '403', 'invalid_api_key', 'invalid api key', 'incorrect api key',
+                  'authentication', 'unauthorized', '鉴权', 'api key')
+    if not detail and any(h in err_low for h in _auth_errs):
+        tag = ('HTTP %s 鉴权失败' % code) if code else '厂商返回鉴权失败'
+        return ('API Key 无效或已过期（%s）：请到 设置 → AI 大模型 重新粘贴一把有效的 Key，'
+                '保存后点「测试连接」确认；这跟模型名和网络无关。' % tag)
+    if detail:
+        return base + '；' + detail
     tail = (last_error or '').strip()
     return base + ('；最近一次错误：' + tail if tail else '')
 
@@ -654,6 +747,101 @@ def ai_llm_providers():
         return jsonify({'success': False, 'message': '加载提供商列表失败'}), 500
 
 
+@bp.route('/api/ai/llm/models', methods=['POST'])
+@require_admin
+def ai_llm_models():
+    """向厂商**现取**模型清单（学 magpie：清单以厂商为准，不靠写死的名单猜）。
+
+    为什么单独开一个端点，而不是继续搭在「测试连接」上：
+      以前厂商的真清单只在 /api/ai/llm/test 的响应里顺带返回，用户想换模型得
+      ① 先点一次「测试连接」、② 从提示文字里那串逗号分隔的名字里挑、③ 回下拉框
+      找（找不到再手填）。厂商上新模型或给旧模型改名时，用户根本不知道有这回事。
+      现在设置页有一个「从厂商获取」按钮：拿到清单 → 直接填进下拉框。
+
+    返回语义（**失败也返回可用清单**，界面永远有东西可选）：
+      success=True  source='remote'   models=厂商给的聊天模型
+      success=False source='builtin'  models=内置推荐 + message 说明为什么没取到
+    """
+    from ai_engine import (PROVIDER_TEMPLATES, LLM as _LLM_now, decrypt_api_key,
+                           configure_llm, filter_chat_models)
+
+    data = json_body() or {}
+    provider = (data.get('provider') or '').strip()
+    template = PROVIDER_TEMPLATES.get(provider)
+    if not template:
+        return jsonify({'success': False, 'message': '不支持的提供商'}), 400
+
+    builtin = [str(m) for m in (template.get('models') or [])]
+
+    def _fallback(msg):
+        return jsonify({
+            'success': False,
+            'source': 'builtin',
+            'models': builtin,
+            'builtin_models': builtin,
+            'message': msg,
+        })
+
+    if provider in ('ollama', 'lmstudio'):
+        return _fallback('本地厂商的模型由「检测本地模型」自动获取')
+
+    # 地址推导与保存口径一致：自定义/中转只填 Base URL 也能取；改过 Base URL 的以它为准。
+    api_url = _resolve_endpoint(data, template, provider)
+    if not api_url:
+        return _fallback('请先填写 API 地址')
+    # SSRF 防护：与 /api/ai/llm/test、/configure 同一套白名单，禁止内网探测
+    if not _is_safe_url(api_url):
+        return jsonify({'success': False, 'message': 'API 地址不安全或格式错误'}), 400
+
+    api_key = str(data.get('api_key') or '').strip()
+    if not api_key and provider == (_LLM_now.get('provider') or ''):
+        # 输入框在"已配置"时是空的 ⇒ 用库里存的那份，别逼用户再粘一遍 Key
+        try:
+            api_key = decrypt_api_key(_LLM_now.get('api_key') or '')
+        except Exception:
+            api_key = ''
+    if not api_key:
+        return _fallback('请先填写 API Key')
+
+    try:
+        timeout_val = int(data.get('timeout', 15))
+    except (TypeError, ValueError, OverflowError):
+        timeout_val = 15
+    timeout_val = max(3, min(timeout_val, 20))
+
+    auth_header = template.get('auth_header', 'Authorization')
+    auth_format = template.get('auth_format', 'Bearer {api_key}')
+    headers = {'Content-Type': 'application/json', 'Accept': 'application/json'}
+    if auth_header and auth_format:
+        headers[auth_header] = auth_format.format(api_key=api_key)
+    headers.update(template.get('extra_headers', {}))
+
+    raw_models = _list_remote_models(api_url, headers, timeout_val)
+    chat_models = filter_chat_models(raw_models)
+    if not chat_models:
+        return _fallback('厂商没有返回模型清单（可能不支持 /models，或这把 Key 没有该权限），'
+                         '已列出内置推荐')
+
+    # 记住这份清单：否则用户挑完保存成功，下次打开设置页下拉框里没有它 → 选不中 →
+    # 再点一次保存就被换成了第一个选项（`_resolve_model_choice` 已认这份清单）。
+    if provider == (_LLM_now.get('provider') or ''):
+        try:
+            cfg = configure_llm({'discovered_models': {provider: chat_models}})
+            _save_llm_config(cfg)
+        except Exception as e:
+            logger.warning('记住厂商模型清单失败（不影响本次选择）: %s', e)
+
+    return jsonify({
+        'success': True,
+        'source': 'remote',
+        'models': chat_models,
+        'builtin_models': builtin,
+        'count': len(chat_models),
+        'filtered_count': max(0, len(raw_models) - len(chat_models)),
+        'message': '从厂商获取到 %d 个可用模型' % len(chat_models),
+    })
+
+
 def _reset_breaker_silently():
     """把熔断器清零（失败静默）。
 
@@ -682,6 +870,49 @@ def _clear_ai_cache_silently():
         pass
 
 
+def _resolve_endpoint(data, template, provider):
+    """设置页/脚本给的地址 → 实际请求地址，口径与 configure_llm 保存后**完全一致**。
+
+    规则（2026-12-17，上线前补）：
+      ① 没传 api_url（自定义/中转厂商常见，只填了 Base URL）→ 用 Base URL 推导；
+      ② 传的 api_url 恰好等于该厂商模板默认值（= 用户没改过）而 Base URL 改过
+         → 以 Base URL 推导为准。
+
+    改前错在哪：测试连接与「从厂商获取」直接吃 api_url。用户把 Base URL 改成代理后，
+    点「测试连接」测的仍是厂商直连（代理不通也会显示成功），而实际对话走的是代理 ——
+    **测的和用的不是同一个地址**，等于没测。
+    """
+    from ai_engine import _derive_api_url
+
+    raw_api = (data.get('api_url') or '').strip()
+    base_url = (data.get('base_url') or '').strip()
+    api_url = raw_api or template.get('api_url', '')
+    if base_url and (not raw_api or api_url == template.get('api_url', '')):
+        derived = _derive_api_url(base_url, provider)
+        if derived:
+            api_url = derived
+    return api_url
+
+
+def _models_url_from(api_url):
+    """从「对话端点」推同源的「模型清单地址」。
+
+    改前错在哪（2026-12-17，上线前审计）：
+      旧实现只剥 /chat/completions 和 /completions。Anthropic 的对话端点是
+      /v1/messages，剥不掉 ⇒ 请求打到 https://api.anthropic.com/v1/messages/models（404），
+      「从厂商获取」在它身上永远取不到东西。现在 /messages 也剥。
+    返回 '' 表示没有可用地址（调用方按「取不到」处理，不报错）。
+    """
+    u = (api_url or '').strip().rstrip('/')
+    for suffix in ('/chat/completions', '/completions', '/messages'):
+        if u.endswith(suffix):
+            u = u[: -len(suffix)]
+            break
+    if not u:
+        return ''
+    return u + '/models'
+
+
 def _list_remote_models(api_url, headers, timeout_val):
     """尽力取厂商的可用模型列表（OpenAI 兼容的 /models）。
 
@@ -691,14 +922,9 @@ def _list_remote_models(api_url, headers, timeout_val):
     import json as _json2
     import urllib.request as _ur
 
-    u = (api_url or '').rstrip('/')
-    for suffix in ('/chat/completions', '/completions'):
-        if u.endswith(suffix):
-            u = u[:-len(suffix)]
-            break
-    if not u:
+    models_url = _models_url_from(api_url)
+    if not models_url:
         return []
-    models_url = u + '/models'
     if not _is_safe_url(models_url):
         return []
     try:
@@ -718,6 +944,80 @@ def _list_remote_models(api_url, headers, timeout_val):
                     out.append(str(name))
         return out
     return []
+
+
+def _probe_chat_model(api_url, headers, model, timeout):
+    """发一个最小对话请求，判断**某一个模型**能不能用。返回 (ok, message)。
+
+    2026-12-16：从 /api/ai/llm/test 里提出来成模块级函数，
+    这样"备用模型逐项探测"既能被端点复用，也能被门禁直接喂假响应测。
+    """
+    import json as _json3
+    import urllib.error as _ue
+    import urllib.request as _ur
+
+    payload = {
+        'model': model,
+        'messages': [{'role': 'user', 'content': 'Hi'}],
+        'max_tokens': 10,
+        'temperature': 0,
+    }
+    req = _ur.Request(api_url, data=_json3.dumps(payload).encode('utf-8'), headers=headers)
+    try:
+        with _ur.urlopen(req, timeout=timeout) as resp:
+            r = _json3.loads(resp.read().decode('utf-8'))
+        if r.get('choices'):
+            return True, '连接成功'
+        return False, '响应格式异常（choices 为空）'
+    except _ue.HTTPError as e:
+        b = e.read().decode('utf-8', errors='replace')[:120] if hasattr(e, 'read') else ''
+        return False, 'HTTP %s: %s' % (e.code, b)
+    except _ue.URLError as e:
+        return False, '连接失败: %s' % (e.reason,)
+    except Exception as e:
+        return False, '测试失败: %s' % (str(e)[:120],)
+
+
+def _attach_fallback_probe(resp_obj, primary_model, fallbacks, api_url, headers, timeout):
+    """在主模型测试结果上补一段备用模型逐项结果（没有备用模型就原样返回）。
+
+    为什么要测：主模型能连、备用模型名写错/没开通，等于**没有备用** ——
+    而这种错误只会在主模型真正挂掉那一刻才暴露，那是最不希望发现的时刻。
+    `fallbacks` 传 None 表示"用当前已保存的配置"。
+    """
+    try:
+        from ai_engine import _normalize_fallback_models, LLM as _LLM_fb
+        raw = _LLM_fb.get('fallback_models') if fallbacks is None else fallbacks
+    except Exception:
+        return resp_obj
+    # ⚠ 先把主模型剔掉再归一下限长：否则"主模型也写在链里"会白占一个名额，
+    #   用户填了 3 个备用、实际只测到 2 个。
+    if isinstance(raw, str):
+        items = re.split(r'[,，;；\n]+', raw)
+    elif isinstance(raw, (list, tuple)):
+        items = list(raw)
+    else:
+        items = []
+    items = [str(m).strip() for m in items
+             if str(m or '').strip() and str(m).strip() != primary_model]
+    fbs, _c, _w = _normalize_fallback_models(items)
+    fbs = fbs[:3]
+    if not fbs:
+        return resp_obj
+    results = []
+    for m in fbs:
+        ok_fb, msg_fb = _probe_chat_model(api_url, headers, m, min(timeout or 15, 15))
+        results.append({'model': m, 'ok': ok_fb, 'message': msg_fb})
+    resp_obj['fallback_results'] = results
+    bad = [r for r in results if not r['ok']]
+    if bad:
+        resp_obj['fallback_message'] = '备用模型不可用：' + '；'.join(
+            '%s（%s）' % (r['model'], r['message']) for r in bad)
+    else:
+        resp_obj['fallback_message'] = '备用模型 %d 个均可连接' % len(results)
+    base = resp_obj.get('message') or ''
+    resp_obj['message'] = (base + '｜' + resp_obj['fallback_message']).strip('｜')
+    return resp_obj
 
 
 def _is_safe_url(url):
@@ -792,7 +1092,8 @@ def ai_llm_test():
         return jsonify({'success': False, 'message': '不支持的提供商'}), 400
 
     template = PROVIDER_TEMPLATES[provider]
-    api_url = data.get('api_url') or template.get('api_url', '')
+    # 与 /api/ai/llm/models 共用同一套地址口径（改过 Base URL 的以它为准）。
+    api_url = _resolve_endpoint(data, template, provider)
     model = data.get('model') or template.get('default_model', '')
     api_key = data.get('api_key', '')
     try:
@@ -866,6 +1167,13 @@ def ai_llm_test():
         extra_headers = template.get('extra_headers', {})
         headers.update(extra_headers)
 
+        # ---- 备用模型链也一起测（2026-12-16，见 _attach_fallback_probe）----
+        def _with_fallbacks(resp_obj):
+            return _attach_fallback_probe(
+                resp_obj, model,
+                data['fallback_models'] if 'fallback_models' in data else None,
+                api_url, headers, timeout_val)
+
         # 顺手问一下「这个账号到底能用哪些模型」——失败不影响主流程。
         # 用途：① 选了不存在/没开通的模型时，错误信息能直接给出可用清单；
         #       ② 成功时也能校验所选模型是否真的在列表里（推荐项漂移的兜底）。
@@ -884,8 +1192,12 @@ def ai_llm_test():
             msg = f'HTTP {e.code}: {body}'
             if available:
                 msg += '｜该账号可用模型：' + ', '.join(available[:12])
-            return jsonify({'success': False, 'message': msg,
-                            'available_models': available[:50]})
+            # 401/403 是凭据问题，备用模型共用同一把 Key，再测一遍只是同一句错误×3
+            fail_obj = {'success': False, 'message': msg,
+                        'available_models': available[:50]}
+            if e.code in (401, 403):
+                return jsonify(fail_obj)
+            return jsonify(_with_fallbacks(fail_obj))
 
         if 'choices' in result and result['choices']:
             reply = result['choices'][0].get('message', {}).get('content', 'Connected')
@@ -927,9 +1239,9 @@ def ai_llm_test():
                 elif stale:
                     resp_obj['stale_models'] = stale[:20]
             _reset_breaker_silently()          # 测通了：旧失败不该再拦着对话
-            return jsonify(resp_obj)
+            return jsonify(_with_fallbacks(resp_obj))
         else:
-            return jsonify({'success': False, 'message': '响应格式异常'})
+            return jsonify(_with_fallbacks({'success': False, 'message': '响应格式异常'}))
     except urllib.error.HTTPError as e:
         body = e.read().decode('utf-8', errors='replace')[:200] if hasattr(e, 'read') else ''
         return jsonify({'success': False, 'message': f'HTTP {e.code}: {body}'})
@@ -999,6 +1311,10 @@ def ai_llm_configure():
     if provider not in ('', 'ollama', 'lmstudio') and not consent_cloud:
         return jsonify({'success': False, 'message': '需先同意数据外发条款'}), 403
 
+    # 关闭大模型时连备用链一起清掉：留着只会在下次启用别的厂商时指向上一家的模型名。
+    if provider == '' and 'fallback_models' not in data:
+        data['fallback_models'] = []
+
     # SSRF 防护：验证 api_url 和 base_url（_is_safe_url 为模块级函数）
     # 验证 base_url
     base_url = data.get('base_url', '')
@@ -1041,6 +1357,19 @@ def ai_llm_configure():
         data['custom_models'] = custom_models
     else:
         data['custom_models'] = []
+
+    # 处理备用模型链（2026-12-16，参照 magpie 的 routing=order）：
+    # 前端传数组，也容忍用户手填的 "a, b" 字符串；真正的去空/去重/去主模型/限长
+    # 统一在 configure_llm 的收口里做（那里同时管着落盘与回灌两条路）。
+    if 'fallback_models' in data:
+        fb = data.get('fallback_models')
+        if isinstance(fb, list):
+            data['fallback_models'] = [str(m).strip() for m in fb
+                                       if m and len(str(m).strip()) < 100][:5]
+        elif isinstance(fb, str):
+            data['fallback_models'] = fb
+        else:
+            data['fallback_models'] = []
 
     # 处理视觉模型字段
     if 'vision_enabled' in data:

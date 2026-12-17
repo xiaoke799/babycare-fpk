@@ -62,6 +62,45 @@ def _row_get(row, key, default=""):
     return default if value is None else value
 
 
+def _parse_clock(value):
+    """从「提醒时间」里取出一天几点，返回 (hour, minute)；取不到回 None。
+
+    为什么单独抽出来（2026-12-16 迭代 18 修的真 bug）：
+    `medication_reminders.reminder_time` 由 REST 与「小萌」统一走
+    `validators.validate_datetime` 归一化成 **'YYYY-MM-DD HH:MM:SS'**
+    （前端提交的是 datetime-local 的 'YYYY-MM-DDTHH:MM'，同样归一化）。
+    可调度器一直按注释里的 'HH:MM' 直接两段解包（`整串.split(":")` 拆成 h 和 m），
+    三段解包成两个变量必然 ValueError，被 `except (ValueError, IndexError): continue`
+    吞掉，于是**家长设的每一个用药提醒都一次不会响**，且日志里连一行都没有。
+    这正是「设了提醒却等不到」最难自查的一种：界面有记录、列表显示「每天 08:00」、
+    小萌也复述得很对，只有真正到点那一刻是空的。
+
+    兼容四种库内形态：'HH:MM'（早期/手写）、'YYYY-MM-DD HH:MM'、
+    'YYYY-MM-DD HH:MM:SS'、以及带 T 的 'YYYY-MM-DDTHH:MM'。越界（24:00 / 08:75）回 None。
+    """
+    if value is None:
+        return None
+    text = str(value).strip().replace("T", " ")
+    if not text:
+        return None
+    parts = text.split(" ")[-1].split(":")
+    if len(parts) < 2:
+        return None
+    try:
+        hour, minute = int(parts[0]), int(parts[1])
+    except (TypeError, ValueError):
+        return None
+    if not (0 <= hour <= 23 and 0 <= minute <= 59):
+        return None
+    return hour, minute
+
+
+# 用药提醒的补发窗口（秒）。调度循环默认 60 秒一次，但 app 重启、系统卡顿、跨分钟
+# 边界都会让它正好错过那一分钟；错过之后 `_remind` 的 24 小时去重会让这条提醒整天
+# 不再有机会。留 5 分钟的补发窗口：晚 5 分钟内仍然响，超过就当错过了。
+_MEDICATION_CATCHUP_SECONDS = 300
+
+
 class ReminderScheduler:
     """定时提醒调度器"""
 
@@ -377,20 +416,16 @@ class ReminderScheduler:
         # 同上：逐条 try，某条用药提醒出问题不影响其他
         for rem in reminders:
             try:
-                reminder_time = rem["reminder_time"]  # HH:MM 格式
-                if not reminder_time:
+                # 取「一天几点」：库内是 'YYYY-MM-DD HH:MM:SS'，不能再按 'HH:MM' 解包
+                # （迭代 18 前那条 split(":") 让所有用药提醒静默失效，见 _parse_clock）
+                clock = _parse_clock(_row_get(rem, "reminder_time", ""))
+                if not clock:
                     continue
 
-                # 解析提醒时间
-                try:
-                    h, m = reminder_time.split(":")
-                    reminder_dt = now.replace(hour=int(h), minute=int(m), second=0, microsecond=0)
-                except (ValueError, IndexError):
-                    continue
-
-                # 检查是否到达提醒时间（允许 1 分钟误差）
-                diff = abs((now - reminder_dt).total_seconds())
-                if diff <= 60:
+                reminder_dt = now.replace(hour=clock[0], minute=clock[1], second=0, microsecond=0)
+                # 到点后 5 分钟内补发（deadline 之前不提前响，超过窗口当错过）
+                late = (now - reminder_dt).total_seconds()
+                if 0 <= late <= _MEDICATION_CATCHUP_SECONDS:
                     self._remind(
                         f"med_{rem['id']}", 1440,  # 每天只提醒一次
                         "用药提醒",

@@ -220,16 +220,67 @@ ASQ_MIN_MONTHS = 1
 ASQ_MAX_MONTHS = 66
 
 
-def _asq_pick_interval(months):
-    """按官方施测节奏，给定月龄推荐用哪一份问卷。返回 (问卷月龄, 说明)。"""
-    if months <= 2:
-        return 2, "当前月龄在 2 月龄问卷的施测窗口内（1 个月 0 天 ~ 2 个月 30 天）"
-    for iv, lo, hi in ASQ_INTERVALS:
-        # 窗口的月数跨度最大 5 个月（60 月龄那档），用问卷月龄做就近匹配
-        if months <= iv:
-            return iv, "%d 月龄问卷的施测窗口为 %s ~ %s" % (iv, lo, hi)
-    return 60, "已超出 60 月龄问卷的施测窗口（%s ~ %s），更大的月龄建议按机构安排" % (
-        ASQ_INTERVALS[-1][1], ASQ_INTERVALS[-1][2])
+def _asq_md(text):
+    """'23个月0天' -> (23, 0)。窗口端点统一写成「整月 + 余天」。"""
+    parts = str(text).replace("个月", " ").replace("天", " ").split()
+    try:
+        return (int(parts[0]), int(parts[1]))
+    except (IndexError, ValueError):
+        return (0, 0)
+
+
+# 预解析窗口表：(问卷月龄, 下限原文, 上限原文, 下限(m,d), 上限(m,d))
+ASQ_WINDOWS = [(iv, lo, hi, _asq_md(lo), _asq_md(hi)) for iv, lo, hi in ASQ_INTERVALS]
+
+
+def _asq_match(md):
+    """按「满 N 个月 + D 天」定位该用哪份问卷，返回 (问卷月龄, 说明, 是否落在窗口内)。
+
+    为什么不能只按月龄整数就近匹配：窗口不是按问卷月龄等宽切分的。
+    24 月龄那档窗口到「25 个月 15 天」，27 月龄那档从「25 个月 16 天」起；
+    用 `months <= iv` 就近匹配会把 25 个月 0 天的孩子判成 27 月龄问卷，
+    量表题项超前两个月，而正确答案是 24 月龄问卷。同理 39 月龄要落到
+    42 月龄问卷的窗口起点（39 个月 0 天），也不能靠整数就近推。
+    """
+    md = (max(0, int(md[0])), max(0, int(md[1])))
+    for iv, lo, hi, lo_md, hi_md in ASQ_WINDOWS:
+        if lo_md <= md <= hi_md:
+            return iv, "%d 月龄问卷（施测窗口 %s ~ %s）" % (iv, lo, hi), True
+
+    # 落在所有窗口之外：给最接近的一档，但明确说"不在窗口内"，不假装命中
+    cur = md[0] + md[1] / 30.0
+    best = None
+    for iv, lo, hi, lo_md, hi_md in ASQ_WINDOWS:
+        mid = (lo_md[0] + lo_md[1] / 30.0 + hi_md[0] + hi_md[1] / 30.0) / 2
+        dist = abs(cur - mid)
+        if best is None or dist < best[0]:
+            best = (dist, iv, lo, hi)
+    _, iv, lo, hi = best
+    if cur > ASQ_MAX_MONTHS:
+        return iv, "已超出 %d 月龄问卷的施测窗口（%s ~ %s），更大月龄建议按机构安排" % (iv, lo, hi), False
+    return iv, "不在 %d 月龄问卷的施测窗口（%s ~ %s）内，建议改用最接近的这一份" % (iv, lo, hi), False
+
+
+def _asq_age_md(birthday, on_date):
+    """生日 + 施测日 → (满几个月, 余几天)；算不出返回 None。
+
+    余天必须用日历月锚点算：1/31 出生、3/1 施测时，2/28 就满 1 个月（2 月没有
+    31 日，退到月末），所以是「1 个月 1 天」。按 30.44 天折算会得到「0 个月 29 天」，
+    在窗口边界上正好错一档。
+
+    ⚠ 这里原本自己写了一遍「d.day < b.day 就减一个月」。它在月末出生、
+    次月月末这几天会少算一个月：1/31 出生、2/28 施测，2/28 已经是满 1 个月
+    的那天（锚点就是 2/28），但 28 < 31，被算成「0 个月 28 天」，
+    于是 2 月龄问卷（窗口 1 个月 0 天 ~ 2 个月 30 天）本该命中却没命中。
+    现在统一走 growth_utils.age_months_days。
+    """
+    return growth_utils.age_months_days(birthday, on_date)
+
+
+def _asq_pick_interval(months, days=0):
+    """兼容旧调用：按「满 N 月 + D 天」给问卷号，返回 (问卷月龄, 说明)。"""
+    interval, note, _matched = _asq_match((months, days))
+    return interval, note
 
 
 def _asq_int(data, key, lo, hi, default=None):
@@ -314,8 +365,9 @@ def add_asq_screening(baby_id):
     if not isinstance(data, dict) or not data:
         return jsonify({"success": False, "message": "请填写筛查内容"}), 400
 
-    if not get_db().execute(
-            "SELECT id FROM babies WHERE id = ?", (baby_id,)).fetchone():
+    baby_row = get_db().execute(
+        "SELECT id, birthday FROM babies WHERE id = ?", (baby_id,)).fetchone()
+    if not baby_row:
         return jsonify({"success": False, "message": "宝宝不存在"}), 404
 
     try:
@@ -325,7 +377,23 @@ def add_asq_screening(baby_id):
 
     comm, gross, fine, prob, pers = scores
     result = "score_only"
-    interval, interval_note = _asq_pick_interval(months)
+
+    # 问卷档位：**以家长填的 age_months 为准**（它是入库值，代表做问卷时的月龄，
+    # 补录历史问卷时必须尊重它）；生日只用来把月龄细化到"月+天"，这样窗口边界
+    # 那一档才判得准。生日算出的整月数与填写值不一致时不动结论，只在说明里讲清楚
+    # —— 记录工具不该替家长改写月龄。
+    interval, interval_note, interval_matched = _asq_match((months, 0))
+    age_md_text = None
+    if baby_row["birthday"]:
+        calc = _asq_age_md(baby_row["birthday"], date_str)
+        if calc:
+            if calc[0] == months:
+                age_md_text = "%d 个月 %d 天" % calc
+                interval, interval_note, interval_matched = _asq_match(calc)
+            else:
+                interval_note += ("；按生日计算施测时为 %d 个月 %d 天，与填写的 %d 月龄不一致，"
+                                  "已按填写月龄定位问卷（如需精确到天请核对生日或筛查日期）"
+                                  % (calc[0], calc[1], months))
 
     db = get_db()
     db.execute(
@@ -345,6 +413,8 @@ def add_asq_screening(baby_id):
             "result": result,
             "interval": interval,
             "interval_note": interval_note,
+            "interval_matched": interval_matched,
+            "age_month_day": age_md_text,
             "disclaimer": ASQ_DISCLAIMER,
         },
     })
@@ -371,10 +441,12 @@ def get_asq_screenings(baby_id):
         # 附上「每条记录对应哪一份问卷」，方便回看时知道当时做的是哪个月的量表
         for r in screenings:
             try:
-                iv, _note = _asq_pick_interval(int(r.get("age_months") or 0))
+                iv, _note, _matched = _asq_match((int(r.get("age_months") or 0), 0))
                 r["interval"] = iv
+                r["interval_matched"] = _matched
             except (TypeError, ValueError):
                 r["interval"] = None
+                r["interval_matched"] = None
         return jsonify({
             "success": True,
             "screenings": screenings,
@@ -899,6 +971,33 @@ def predict_leaps(baby_id):
 
 # ==================== API: 囟门记录 ====================
 
+# 囟门闭合的正常月龄区间。前囟多数 12–18 月龄闭合（9–24 月龄都在变异范围内），
+# 后囟 6–8 周（约 2 月龄）。这里只给「偏早/偏晚」提示位，不下诊断 ——
+# 闭合本身要结合头围增速看，单看闭合时间既不能确诊也不能排除问题。
+_FONTANELLE_RULES = {
+    "anterior": (12, 18, "前囟"),
+    "posterior": (2, 3, "后囟"),
+}
+
+
+def _age_months_on(birthday, on_date):
+    """指定日期的**已满**月龄（日历月）。生日或日期不可解析时返回 None。"""
+    return growth_utils.age_months_floor(birthday, on_date)
+
+
+def _fontanelle_hint(part, status, age_months):
+    """闭合偏早/偏晚提示。正常范围内返回 None。"""
+    rule = _FONTANELLE_RULES.get(part)
+    if not rule or age_months is None or not status:
+        return None
+    lo, hi, name = rule
+    if status == "closed" and age_months < lo:
+        return "%s在 %d 月龄前闭合，偏早，建议儿保时请医生确认" % (name, lo)
+    if status != "closed" and age_months > hi:
+        return "%s超过 %d 月龄仍未闭合，建议儿保时请医生评估" % (name, hi)
+    return None
+
+
 @bp.route("/api/babies/<int:baby_id>/fontanelle", methods=["POST"])
 def add_fontanelle_record(baby_id):
     """添加囟门检查记录"""
@@ -959,10 +1058,23 @@ def delete_fontanelle_record(record_id):
 
 @bp.route("/api/babies/<int:baby_id>/fontanelle", methods=["GET"])
 def get_fontanelle_records(baby_id):
-    """获取囟门记录列表"""
+    """获取囟门记录列表（附每条记录当时的月龄与闭合偏早/偏晚提示）"""
     db = get_db()
     rows = db.execute("SELECT * FROM fontanelle_records WHERE baby_id = ? ORDER BY check_date DESC", (baby_id,)).fetchall()
-    return jsonify({"success": True, "data": rows_to_list(rows)})
+    data = rows_to_list(rows)
+    birthday = None
+    try:
+        b = db.execute("SELECT birthday FROM babies WHERE id = ?", (baby_id,)).fetchone()
+        birthday = row_to_dict(b).get("birthday") if b else None
+    except Exception:
+        # 生日缺失只是拿不到提示，不能把整个列表拖成 500
+        birthday = None
+    for r in data:
+        am = _age_months_on(birthday, r.get("check_date"))
+        r["age_months"] = am
+        r["anterior_hint"] = _fontanelle_hint("anterior", r.get("anterior_status"), am)
+        r["posterior_hint"] = _fontanelle_hint("posterior", r.get("posterior_status"), am)
+    return jsonify({"success": True, "data": data})
 
 
 # 成长对比照片/日记路由已迁移到 blueprints/photos.py

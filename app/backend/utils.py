@@ -149,24 +149,35 @@ def rows_to_list(rows):
     return [dict(r) for r in rows]
 
 
-def get_baby_age(birthday_str):
-    """计算宝宝年龄（中文描述，供展示用）"""
+def get_baby_age(birthday_str, on_date=None):
+    """计算宝宝年龄（中文描述，供展示用）。
+
+    ⚠ 不能用 days // 30 与 days % 30：2 月 1 日出生到 2 月 28 日只有 27 天，
+    但那天已经满 1 个月（月末回退），旧写法会显示「27天」；
+    1 月 1 日出生到 3 月 1 日是 59 天，旧写法显示「1个月29天」，实际满 2 个月。
+    口径统一走 growth_utils.age_months_days（日历月锚点）。
+    on_date 仅用于回归断言，缺省为今天。
+    """
     try:
-        birthday = datetime.datetime.strptime(birthday_str, '%Y-%m-%d').date()
-        today = datetime.date.today()
+        import growth_utils as _g
+        birthday = _g.parse_date(birthday_str)
+        if birthday is None:
+            return "未知"
+        today = _g.parse_date(on_date) or datetime.date.today()
         days = (today - birthday).days
         if days < 0:
             return "未出生"
-        if days < 30:
+        md = _g.age_months_days(birthday, today)
+        if md is None:
+            return "未知"
+        months, remaining_days = md
+        if months <= 0:
             return f"{days}天"
-        if days < 365:
-            months = days // 30
-            remaining_days = days % 30
+        if months < 12:
             if remaining_days > 0:
                 return f"{months}个月{remaining_days}天"
             return f"{months}个月"
-        years = days // 365
-        remaining_months = (days % 365) // 30
+        years, remaining_months = divmod(months, 12)
         if remaining_months > 0:
             return f"{years}岁{remaining_months}个月"
         return f"{years}岁"
@@ -174,25 +185,34 @@ def get_baby_age(birthday_str):
         return "未知"
 
 
-def get_baby_age_months(birthday_str, due_date_str=None):
-    """计算宝宝月龄（数值型，供逻辑判断用）。
+def age_months_logical(birthday_str, due_date_str=None, on_date=None):
+    """「已满几个月」（整数日历月锚点），逻辑判断与展示统一用这个。
 
-    与 growth_utils.corrected_age_months 同一口径：30.4375 天/月，
-    预产期未满 24 月龄时用纠正月龄。此前这里用 days//30 且忽略预产期，
-    早产儿百分位/疫苗/ASQ 会和成长模块差好几周。
+    ⚠ 不能用 days/30.4375 取整。平均月长不是 30.4375 的简单除法：
+    1 月 1 日出生、次年 1 月 1 日（整 1 岁）只有 365 天，365/30.4375 = 11.99 → 取整 11，
+    stage_of / 发育特点 / 辅食 / 活动 全按 11 月龄给，差整整一档；31 天月份占比越高漂得越远。
+    口径改成 growth_utils.age_months_floor（锚点比较，月末出生也不会少算）。
+    早产儿仍未满 24 月龄时用预产期作基线（与 corrected_age_months 同一前提校验）。
     """
     try:
-        from growth_utils import corrected_age_months
-        months, _ = corrected_age_months(birthday_str, due_date_str)
-        return int(months) if months else 0
-    except Exception:
-        try:
-            birthday = datetime.datetime.strptime(birthday_str, '%Y-%m-%d').date()
-            today = datetime.date.today()
-            days = (today - birthday).days
-            return max(0, int(days / 30.4375))
-        except (ValueError, TypeError):
+        import growth_utils as _g
+        b = _g.parse_date(birthday_str)
+        if b is None:
             return 0
+        today = _g.parse_date(on_date) or datetime.date.today()
+        if today < b:
+            return 0
+        basis, _corrected = _g.effective_age_basis(birthday_str, due_date_str, (today - b).days)
+        m = _g.age_months_floor(basis, today)
+        return int(m) if m and m > 0 else 0
+    except Exception:
+        return 0
+
+
+def get_baby_age_months(birthday_str, due_date_str=None):
+    """计算宝宝月龄（整数，供逻辑判断与「N 月龄」展示用）。"""
+    return age_months_logical(birthday_str, due_date_str)
+
 
 
 def _get_int_arg(name, default, minimum=None, maximum=None):

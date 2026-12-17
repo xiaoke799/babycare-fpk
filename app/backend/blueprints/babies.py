@@ -101,8 +101,10 @@ def add_baby():
 
     db = get_db()
     cursor = db.execute(
-        "INSERT INTO babies (name, birthday, gender, due_date) VALUES (?, ?, ?, ?)",
-        (data["name"].strip(), data["birthday"], data.get("gender", "other"), data.get("due_date")),
+        "INSERT INTO babies (name, birthday, gender, due_date, birth_weight) "
+        "VALUES (?, ?, ?, ?, ?)",
+        (data["name"].strip(), data["birthday"], data.get("gender", "other"),
+         data.get("due_date"), data.get("birth_weight")),
     )
     db.commit()
 
@@ -168,6 +170,20 @@ def _validate_baby_payload(data, partial=False, current=None):
         if flag not in (0, 1, True, False, "0", "1", "true", "false"):
             return "早产标记取值不正确"
         data["is_premature"] = 1 if flag in (1, True, "1", "true") else 0
+    if "birth_weight" in data:
+        # 出生体重（kg）：新生儿「是否回到出生体重」的唯一可靠起点。
+        # 0.4~8.0kg 覆盖极早产儿到巨大儿；空 / None = 未填（清除）。
+        bw = data.get("birth_weight")
+        if bw in (None, "", "null"):
+            data["birth_weight"] = None
+        else:
+            try:
+                bw = float(bw)
+            except (ValueError, TypeError):
+                return "出生体重必须是数字"
+            if not (0.4 <= bw <= 8.0):
+                return "出生体重应在 0.4-8.0kg 之间"
+            data["birth_weight"] = round(bw, 3)
     if "custom_milk_target" in data:
         # 宝宝级自定义每日奶量目标：空/None = 清除，回到自动估算
         mt = data.get("custom_milk_target")
@@ -201,12 +217,14 @@ def update_baby(baby_id):
     err = _validate_baby_payload(data, partial=True, current=row_to_dict(existing))
     if err:
         return jsonify({"success": False, "message": err}), 400
-    if not any(k in data for k in ("name", "birthday", "gender", "due_date", "is_premature", "custom_milk_target")):
+    if not any(k in data for k in ("name", "birthday", "gender", "due_date",
+                                   "is_premature", "custom_milk_target", "birth_weight")):
         return jsonify({"success": False, "message": "没有需要更新的字段"}), 400
 
     fields = []
     values = []
-    for key in ("name", "birthday", "gender", "due_date", "is_premature", "custom_milk_target"):
+    for key in ("name", "birthday", "gender", "due_date", "is_premature",
+                "custom_milk_target", "birth_weight"):
         if key in data:
             fields.append(f"{key} = ?")
             if key == "name":

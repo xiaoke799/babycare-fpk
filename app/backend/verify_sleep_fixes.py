@@ -296,8 +296,11 @@ check("2.5 分舍成「好」而不是「一般」",
 
 print("\n=== 13. 睡眠目标对比（月龄参考）===")
 from blueprints.analytics import _build_sleep_reference
-# 5 月龄：SLEEP_GUIDELINES[5] = (13, 2, "8-9小时")，建议 13 小时/天，±2 容差
-birth_5m = (datetime.date.today() - datetime.timedelta(days=150)).strftime("%Y-%m-%d")
+# 5 月龄：WHO 2019 区间 12-16 小时（galland_band 的 who_24h），建议值取区间中点 14。
+# ⚠ 月龄已改为**日历月**口径（满 5 个整月），不能再用 150 天近似 ——
+# 150 天只有 4.93 个月，会被正确算成 4 月龄，用小睡次数断言会错一档。
+from growth_utils import add_calendar_months as _addm
+birth_5m = _addm(datetime.date.today(), -5).strftime("%Y-%m-%d")
 c = sqlite3.connect(TMP_DB)
 c.execute("UPDATE babies SET birthday = ? WHERE id = 1", (birth_5m,))
 c.commit()
@@ -316,14 +319,180 @@ r_none = _build_sleep_reference(conn2, 1, 0, 7)
 conn2.close()
 
 check("能算出月龄参考", r_ok is not None, r_ok)
-check("5 月龄建议 13 小时", r_ok and r_ok["suggested_hours"] == 13, r_ok)
+check("5 月龄参考区间 12-16 小时、建议值落在区间内",
+      r_ok and r_ok.get("range_hours") == [12.0, 16.0]
+      and 12 <= (r_ok.get("suggested_hours") or 0) <= 16, r_ok)
 check("日均 13 小时判为达标 ok", r_ok and r_ok["status"] == "ok", r_ok)
 check("日均 8 小时判为偏少 low", r_low and r_low["status"] == "low", r_low)
 check("日均 18 小时判为偏多 high", r_high and r_high["status"] == "high", r_high)
 check("没记录时 status = none", r_none and r_none["status"] == "none", r_none)
+
+# 0–3 月龄：AASM 2016 不给推荐时长，必须只出区间、不判达标/偏少/偏多
+birth_2m = _addm(datetime.date.today(), -2).strftime("%Y-%m-%d")
+c = sqlite3.connect(TMP_DB)
+c.execute("UPDATE babies SET birthday = ? WHERE id = 1", (birth_2m,))
+c.commit()
+c.close()
+conn3 = sqlite3.connect(TMP_DB)
+conn3.row_factory = sqlite3.Row
+r_infant_low = _build_sleep_reference(conn3, 1, 9 * 60 * 7, 7)    # 9h：若按旧逻辑会判 low
+r_infant_high = _build_sleep_reference(conn3, 1, 20 * 60 * 7, 7)  # 20h：旧逻辑会判 high
+conn3.close()
+check("2 月龄睡 9 小时不判「偏少」（not_applicable）",
+      r_infant_low and r_infant_low["status"] == "not_applicable", r_infant_low)
+check("2 月龄睡 20 小时不判「偏多」（not_applicable）",
+      r_infant_high and r_infant_high["status"] == "not_applicable", r_infant_high)
+check("2 月龄仍给出区间与观察重点文案",
+      r_infant_low and r_infant_low.get("range_hours") and "观察重点" in (r_infant_low.get("note") or ""),
+      r_infant_low)
 check("带出小睡次数与夜间连续建议",
       r_ok and r_ok.get("nap_times") == 2 and r_ok.get("night_stretch"), r_ok)
 check("接口返回 reference 字段", "reference" in (res.get("data") or {}), list((res.get("data") or {}).keys()))
+
+# 5 岁以上：WHO 2019 的 24h 建议只覆盖 0–59 月龄，旧逻辑退回 SLEEP_GUIDELINES 的
+# 「12±2 小时」，把 6 岁孩子睡 9 小时判成「偏少」（伪精确）。
+# 第三十四轮的对策是「一律 not_applicable」；第四十三轮改成按 AASM 2016 的分段判 ——
+# AASM 本来就覆盖 5-18 岁（3-5 岁 10-13 / 6-12 岁 9-12 / 13-18 岁 8-10），
+# 一律不判会让 5 岁睡 8 小时的孩子在睡眠页看不到任何提示，而成长页关联卡
+# 对同一份数据已经按 sleep_judge_band 判了 —— 两处结论打架。
+birth_6y = _addm(datetime.date.today(), -72).strftime("%Y-%m-%d")
+c = sqlite3.connect(TMP_DB)
+c.execute("UPDATE babies SET birthday = ? WHERE id = 1", (birth_6y,))
+c.commit()
+c.close()
+conn4 = sqlite3.connect(TMP_DB)
+conn4.row_factory = sqlite3.Row
+r_6y_low = _build_sleep_reference(conn4, 1, 9 * 60 * 7, 7)     # 若按旧逻辑会判 low
+r_6y_high = _build_sleep_reference(conn4, 1, 16 * 60 * 7, 7)   # 若按旧逻辑会判 high
+conn4.close()
+check("6 岁睡 9 小时按 AASM 6-12 岁 9-12 判达标（旧版 not_applicable）",
+      r_6y_low and r_6y_low["status"] == "ok", r_6y_low)
+check("6 岁睡 16 小时判「偏多」（旧版 not_applicable）",
+      r_6y_high and r_6y_high["status"] == "high", r_6y_high)
+check("6 岁 note 写明 AASM 6-12 岁口径",
+      r_6y_low and "AASM" in (r_6y_low.get("note") or "")
+      and "6-12" in (r_6y_low.get("note") or ""), (r_6y_low or {}).get("note"))
+
+# 展示字段也必须跟着走：只把 status 置成 not_applicable 不够 ——
+# range_hours / nap_times / night_stretch 当时仍从 SLEEP_GUIDELINES[12]（12 月龄档）带出，
+# 卡片画的 10-14 小时与文案写的 10-13 自相矛盾，小睡 1 次也是 1 岁的建议。
+check("6 岁展示区间改成 9-12 小时（不再是 12±2 的 10-14）",
+      r_6y_low and r_6y_low.get("range_hours") == [9.0, 12.0], (r_6y_low or {}).get("range_hours"))
+check("6 岁不再借用 12 月龄档的小睡次数与夜间连续睡眠",
+      r_6y_low and r_6y_low.get("nap_times") == 0 and r_6y_low.get("night_stretch") is None, r_6y_low)
+check("6 岁 note 用 AASM 6-12 岁的 9-12 小时",
+      r_6y_low and "9–12" in (r_6y_low.get("note") or ""), (r_6y_low or {}).get("note"))
+
+birth_5y = _addm(datetime.date.today(), -60).strftime("%Y-%m-%d")
+c = sqlite3.connect(TMP_DB)
+c.execute("UPDATE babies SET birthday = ? WHERE id = 1", (birth_5y,))
+c.commit()
+c.close()
+conn5 = sqlite3.connect(TMP_DB)
+conn5.row_factory = sqlite3.Row
+r_5y = _build_sleep_reference(conn5, 1, 10 * 60 * 7, 7)
+conn5.close()
+check("5 岁展示区间 10-13 小时（AASM 3-5 岁）、保留 1 次小睡",
+      r_5y and r_5y.get("range_hours") == [10.0, 13.0] and r_5y.get("nap_times") == 1, r_5y)
+
+# 第四十三轮新增：5 岁按 AASM 判定（旧版一律 not_applicable，8 小时看不到任何提示）
+for _m, _h, _want in ((60, 8, "low"), (60, 12, "ok"), (72, 16, "high")):
+    _bd = _addm(datetime.date.today(), -_m).strftime("%Y-%m-%d")
+    _c = sqlite3.connect(TMP_DB)
+    _c.execute("UPDATE babies SET birthday = ? WHERE id = 1", (_bd,))
+    _c.commit()
+    _c.close()
+    _conn = sqlite3.connect(TMP_DB)
+    _conn.row_factory = sqlite3.Row
+    _r = _build_sleep_reference(_conn, 1, _h * 60 * 7, 7)
+    _conn.close()
+    check(f"{_m} 月龄每天睡 {_h} 小时 → {_want}（AASM 判定，旧版 not_applicable）",
+          _r and _r.get("status") == _want, _r)
+
+# 13-18 岁：AASM 2016 8-10 小时；旧版套的是 6-12 岁的 9-12 小时
+for _m, _h, _want, _range in ((168, 8, "ok", [8.0, 10.0]), (168, 6, "low", [8.0, 10.0]),
+                              (156, 9, "ok", [8.0, 10.0])):
+    _bd = _addm(datetime.date.today(), -_m).strftime("%Y-%m-%d")
+    _c = sqlite3.connect(TMP_DB)
+    _c.execute("UPDATE babies SET birthday = ? WHERE id = 1", (_bd,))
+    _c.commit()
+    _c.close()
+    _conn = sqlite3.connect(TMP_DB)
+    _conn.row_factory = sqlite3.Row
+    _r = _build_sleep_reference(_conn, 1, _h * 60 * 7, 7)
+    _conn.close()
+    check(f"{_m} 月龄每天睡 {_h} 小时 → {_want}，区间 {_range[0]:g}-{_range[1]:g}"
+          f"（旧版区间 9-12）",
+          _r and _r.get("status") == _want and _r.get("range_hours") == _range, _r)
+
+# 18 岁以上：没有任何儿科指南区间 → 整张卡不显示（旧版套 6-12 岁的 9-12 小时）
+_bd = _addm(datetime.date.today(), -240).strftime("%Y-%m-%d")
+_c = sqlite3.connect(TMP_DB)
+_c.execute("UPDATE babies SET birthday = ? WHERE id = 1", (_bd,))
+_c.commit()
+_c.close()
+_conn = sqlite3.connect(TMP_DB)
+_conn.row_factory = sqlite3.Row
+_r_20y = _build_sleep_reference(_conn, 1, 7 * 60 * 7, 7)
+_conn.close()
+check("240 月龄（20 岁）不再给睡眠参考卡（旧版套 6-12 岁 9-12 小时）",
+      _r_20y is None, _r_20y)
+
+# 同一口径必须也落在 AI 洞察里：不能一边说「不判定」、一边在首页推「睡眠不足」
+from ai_engine import analyze_sleep
+_recs = []
+for _i in range(1, 8):
+    _d = (datetime.date.today() - datetime.timedelta(days=_i)).strftime("%Y-%m-%d")
+    _recs.append({"start_time": _d + " 20:00:00", "duration_minutes": 9 * 60, "is_nap": 0})
+_ins = analyze_sleep({"birthday": birth_6y}, _recs)
+check("6 岁睡 9 小时不产生「睡眠不足」警告（9-12 内）",
+      not any(x.get("title") == "睡眠不足" for x in _ins),
+      [x.get("title") for x in _ins])
+
+# 第四十三轮：5 岁睡 8 小时旧版一条提示都没有（analyze_sleep 在 >59 直接 return）
+_birth_5y = _addm(datetime.date.today(), -60).strftime("%Y-%m-%d")
+_ins5 = analyze_sleep({"birthday": _birth_5y}, _recs)
+check("5 岁睡 8 小时产生「睡眠不足」警告（旧版静默）",
+      any(x.get("title") == "睡眠不足" for x in _ins5),
+      [x.get("title") for x in _ins5])
+_birth_14y = _addm(datetime.date.today(), -168).strftime("%Y-%m-%d")
+_ins14 = analyze_sleep({"birthday": _birth_14y}, [dict(x, duration_minutes=8 * 60) for x in _recs])
+check("14 岁睡 8 小时判正常（AASM 13-18 岁 8-10，旧版套 9-12 说偏少）",
+      any(x.get("title") == "睡眠正常" for x in _ins14),
+      [x.get("title") for x in _ins14])
+_birth_20y = _addm(datetime.date.today(), -240).strftime("%Y-%m-%d")
+_ins20 = analyze_sleep({"birthday": _birth_20y}, _recs)
+check("20 岁不给睡眠判定（超出儿科指南覆盖）",
+      not any(x.get("title") in ("睡眠不足", "睡眠较多", "睡眠正常") for x in _ins20),
+      [x.get("title") for x in _ins20])
+
+# 第三条路径：AI 问答里的「睡眠建议」。上一轮只堵了睡眠页与首页洞察，
+# _answer_sleep 在 60 月龄以上仍走「周岁后一般 11-14 小时」—— 那是 1-2 岁的值，
+# 对 5 岁孩子比 AASM 上限高、对 6 岁孩子比上限高 2 小时，等于把正常睡眠说成不足。
+from ai_engine import _answer_sleep
+_txt_4y = _answer_sleep("宝宝睡眠怎么样", None, None, {"age_months": 48})
+_txt_5y = _answer_sleep("宝宝睡眠怎么样", None, None, {"age_months": 60})
+_txt_6y = _answer_sleep("宝宝睡眠怎么样", None, None, {"age_months": 72})
+check("4 岁仍按 WHO 2019 区间 10-13 小时（不走兜底）",
+      "WHO 2019" in _txt_4y and "10-13 小时" in _txt_4y, _txt_4y)
+check("5 岁给 10-13 小时（AASM 3-5 岁），不再落到 11-14",
+      "10-13 小时" in _txt_5y and "11-14" not in _txt_5y, _txt_5y)
+check("6 岁给 9-12 小时（AASM 6-12 岁）",
+      "9-12 小时" in _txt_6y and "11-14" not in _txt_6y, _txt_6y)
+
+# 第四十四轮：同一条问答路径对 13 岁以上仍说「9-12 小时（6-12 岁）」——
+# AASM 2016 对 13-18 岁明写 8-10 小时，14 岁睡 8 小时（正常）被告知低于下限；
+# 18 岁以上也照给学龄期区间。
+_txt_14y = _answer_sleep("孩子睡多久合适", None, None, {"age_months": 168})
+_txt_18y = _answer_sleep("孩子睡多久合适", None, None, {"age_months": 216})
+_txt_3y = _answer_sleep("孩子睡多久合适", None, None, {"age_months": 36})
+check("问答 14 岁（168 月龄）给 8-10 小时（AASM 13-18 岁），不再套 6-12 岁的 9-12",
+      "8-10 小时" in _txt_14y and "13-18 岁" in _txt_14y and "9-12 小时" not in _txt_14y,
+      _txt_14y)
+check("问答 18 岁以上（216 月龄）不给区间，明确「超出 18 岁」",
+      "9-12 小时" not in _txt_18y and "超出 18 岁" in _txt_18y, _txt_18y)
+check("问答 3 岁（36 月龄）小睡写「1 次午睡」（旧版照 1-2 次写，5 岁仍说 1-2 次）",
+      "1 次午睡" in _txt_3y and "1-2 次小睡" not in _txt_3y, _txt_3y)
 
 print("\n=== 14. AI 记睡眠支持跨夜 ===")
 from ai_tools import _sleep_minutes
@@ -333,6 +502,25 @@ check("AI 起止相同 = 0 分钟", _sleep_minutes("2026-09-16 13:00:00", "2026-
 ai_src = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "ai_tools.py"), encoding="utf-8").read()
 check("已删掉「跨夜请显式给时长」的误导报错",
       "跨夜睡眠请显式给 duration_minutes" not in ai_src)
+
+# 前端「月龄睡眠参考」卡（app.js SLEEP_REFERENCE）必须与后端同分段：
+# 旧表只到 36 月龄，find 不到就回退最后一行 —— 3 岁以上（含 5 岁多、甚至 20 岁）
+# 一律显示「2-3岁 · 10-13 小时 · 1 次小睡」。
+_js = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                        "frontend", "js", "app.js"), encoding="utf-8").read()
+_i = _js.index("const SLEEP_REFERENCE = [")
+_j = _js.index("];", _i)
+_table = _js[_i:_j]
+check("前端睡眠参考表末档覆盖到 18 岁（215 月龄）",
+      "maxMonths: 215" in _table and "13-18岁" in _table, _table[-160:])
+check("前端 13-18 岁给 8-10 小时（旧表套 6-12 岁的 9-12）",
+      "8-10小时" in _table)
+check("前端不再有 WHO 里不存在的「7-12月龄 11-15 小时」",
+      "11-15小时" not in _table)
+check("前端 24-35 月龄用 WHO 1-2 岁的 11-14 小时（旧表写 10-13）",
+      "maxMonths: 35, label: '2-3岁', total: '11-14小时'" in _table)
+check("前端超出末档不再回退到最后一行",
+      "SLEEP_REFERENCE[SLEEP_REFERENCE.length - 1]" not in _js)
 
 print(f"\n{'=' * 46}")
 print(f"通过 {_passed} 项，失败 {_failed} 项")
