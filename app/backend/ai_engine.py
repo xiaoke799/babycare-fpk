@@ -2957,6 +2957,27 @@ def _normalize_discovered_models(value):
                           % _MAX_DISCOVERED_MODELS) if changed else ''
 
 
+def remember_discovered_models(provider, models):
+    """把某厂商刚取到的模型清单**并入** LLM['discovered_models']（按厂商合并，不覆盖别家）。
+
+    2026-12-17 修：以前端点直接 `configure_llm({'discovered_models': {provider: [...]}})`,
+    而 configure_llm 对这一位是**整体替换** —— 先取过 deepseek 的清单、再切到 kimi 点一次
+    「从厂商获取」/「测试连接」，deepseek 那份就被抹掉了，切回去又变成"没获取过"。
+    现在按 provider 合并（同名覆盖、别的保留），归一（剔非聊天/去重/限量）后写回内存。
+    返回 (合并后的 dict, 是否发生变化)。未知厂商原样返回、不改。
+    """
+    prov = str(provider or '').strip()
+    cur = LLM.get('discovered_models')
+    cur = dict(cur) if isinstance(cur, dict) else {}
+    if prov not in PROVIDER_TEMPLATES:
+        return cur, False
+    cur[prov] = list(models or [])
+    merged, _changed, _why = _normalize_discovered_models(cur)
+    if merged != LLM.get('discovered_models'):
+        LLM['discovered_models'] = merged
+        return merged, True
+    return merged, False
+
 
 def _normalize_fallback_models(value):
     """归一"备用模型链"：字符串（逗号/分号/换行分隔）或列表 → 去空、去重、限 3 个。

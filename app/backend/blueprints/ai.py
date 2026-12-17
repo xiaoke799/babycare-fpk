@@ -763,7 +763,7 @@ def ai_llm_models():
       success=False source='builtin'  models=内置推荐 + message 说明为什么没取到
     """
     from ai_engine import (PROVIDER_TEMPLATES, LLM as _LLM_now, decrypt_api_key,
-                           configure_llm, filter_chat_models)
+                           configure_llm, filter_chat_models, remember_discovered_models)
 
     data = json_body() or {}
     provider = (data.get('provider') or '').strip()
@@ -824,12 +824,15 @@ def ai_llm_models():
 
     # 记住这份清单：否则用户挑完保存成功，下次打开设置页下拉框里没有它 → 选不中 →
     # 再点一次保存就被换成了第一个选项（`_resolve_model_choice` 已认这份清单）。
-    if provider == (_LLM_now.get('provider') or ''):
-        try:
-            cfg = configure_llm({'discovered_models': {provider: chat_models}})
+    # 2026-12-17：① 不再限定「只有当前已保存的厂商」才记 —— 在表单里先试新厂商（还没点保存）
+    # 也要能留住；② 按厂商**合并**（remember_discovered_models），不把别家已取到的清单抹掉。
+    try:
+        merged, _ch = remember_discovered_models(provider, chat_models)
+        if merged:
+            cfg = configure_llm({'discovered_models': merged})
             _save_llm_config(cfg)
-        except Exception as e:
-            logger.warning('记住厂商模型清单失败（不影响本次选择）: %s', e)
+    except Exception as e:
+        logger.warning('记住厂商模型清单失败（不影响本次选择）: %s', e)
 
     return jsonify({
         'success': True,
@@ -1087,7 +1090,8 @@ def ai_llm_test():
     if not provider:
         return jsonify({'success': False, 'message': '请选择提供商'}), 400
 
-    from ai_engine import PROVIDER_TEMPLATES
+    from ai_engine import (PROVIDER_TEMPLATES, filter_chat_models,
+                           remember_discovered_models, configure_llm as _configure_llm)
     if provider not in PROVIDER_TEMPLATES:
         return jsonify({'success': False, 'message': '不支持的提供商'}), 400
 
@@ -1177,7 +1181,11 @@ def ai_llm_test():
         # 顺手问一下「这个账号到底能用哪些模型」——失败不影响主流程。
         # 用途：① 选了不存在/没开通的模型时，错误信息能直接给出可用清单；
         #       ② 成功时也能校验所选模型是否真的在列表里（推荐项漂移的兜底）。
-        available = _list_remote_models(api_url, headers, timeout_val)
+        # 2026-12-17：方舟等厂商的 /models 会把生图/生视频/3D 一起列出来（用户截图里
+        # 50 个大半不是聊天模型）。给用户看的「可用模型」以及要写进 discovered_models 的，
+        # 都只留能聊天的 —— 与「从厂商获取」端点同一把 filter_chat_models。
+        raw_available = _list_remote_models(api_url, headers, timeout_val)
+        available = filter_chat_models(raw_available) if raw_available else []
 
         req = urllib.request.Request(
             api_url,
@@ -1231,13 +1239,23 @@ def ai_llm_test():
                     resp_obj['catalog_stale'] = True
                     resp_obj['stale_models'] = stale[:20]
                     resp_obj['message'] = (
-                        '连接成功，但内置模型清单可能已过期：本应用内置的 %d 个模型名'
-                        '在厂商当前清单里一个都找不到。该厂商现在可用：%s。'
-                        '请到 ai_engine.PROVIDER_TEMPLATES 更新该厂商的 models。'
-                        % (len(builtin), ', '.join(available[:10]))
+                        '连接成功，但内置模型清单已过期：本应用内置的 %d 个模型名在厂商当前清单里'
+                        '一个都找不到。已自动获取该厂商现在可用的 %d 个模型并填入下拉框：%s。'
+                        '请重新选择模型后保存。'
+                        % (len(builtin), len(available), ', '.join(available[:10]))
                     )
                 elif stale:
                     resp_obj['stale_models'] = stale[:20]
+            # 2026-12-17：测试成功且拿到了厂商清单 ⇒ 顺手记成 discovered_models（按厂商合并 + 落盘）。
+            # 否则「在试新厂商、还没点保存」时，从下拉框里挑的厂商新模型会在保存那一刻被
+            # _resolve_model_choice 当成不存在而回落默认值。
+            if available:
+                try:
+                    merged, _ch = remember_discovered_models(provider, available)
+                    if merged:
+                        _save_llm_config(_configure_llm({'discovered_models': merged}))
+                except Exception as e:
+                    logger.warning('记住测试时取到的厂商模型清单失败（不影响本次测试）: %s', e)
             _reset_breaker_silently()          # 测通了：旧失败不该再拦着对话
             return jsonify(_with_fallbacks(resp_obj))
         else:

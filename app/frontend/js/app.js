@@ -4797,7 +4797,9 @@ function startSleepTimer() {
     const now = new Date();
     card.style.display = 'block';
     if (status) status.textContent = '正在睡眠';
-    if (startInput) startInput.value = new Date(now.getTime() - now.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
+    // 精确到秒（2026-12-17）：以前截到分钟，18:16:59 开始会被记成 18:16:00 ——
+    // 结束时间带秒、开始时间不带秒，短时计时算出来的时长会虚增（8 秒变 1 分钟）或归零。
+    if (startInput) startInput.value = new Date(now.getTime() - now.getTimezoneOffset() * 60000).toISOString().slice(0, 19);
 
     // 滚动到计时器
     card.scrollIntoView({ behavior: 'smooth', block: 'center' });
@@ -9896,6 +9898,23 @@ function testLLMConnection() {
             // 而「测试连接」这里一直显示成功 —— 用户完全看不出问题在哪。
             // 所以要给**独立且更醒目**的样式，不能混进 modelWarn 里。
             const catalogStale = res.catalog_stale === true;
+            // 2026-12-17：测试连接顺手拿到的厂商清单，直接灌进下拉框（不用再单独点一次「从厂商获取」）。
+            // 清单整体过期时旧的内置模型名都不能用了 —— 自动改选厂商清单里的模型
+            // （优先沿用默认模型，它不在厂商清单里就选第一个可用）。
+            const avail = res.available_models || res.models;
+            if ((catalogStale || modelWarn) && Array.isArray(avail) && avail.length) {
+                llmDiscoveredModels = avail.slice();
+                const providerTpl = llmProviders[provider] || {};
+                const prevVal = document.getElementById('llmModel')?.value || '';
+                let pick = prevVal;
+                if (catalogStale) {
+                    pick = (providerTpl.default_model && avail.indexOf(providerTpl.default_model) >= 0)
+                        ? providerTpl.default_model : avail[0];
+                }
+                rebuildModelOptions(provider, pick);
+                const modelHint = document.getElementById('llmModelHint');
+                if (modelHint) modelHint.textContent = `已按厂商清单刷新下拉框（${avail.length} 个）`;
+            }
             if (tip) {
                 tip.textContent = res.message || '连接成功';
                 tip.style.color = catalogStale ? 'var(--danger-color, #dc3545)'
@@ -9909,7 +9928,6 @@ function testLLMConnection() {
                 testResultText.textContent = catalogStale ? '模型清单可能已过期'
                                        : (modelWarn ? '模型可能不可用' : '连接成功');
                 let detail = res.message || '';
-                const avail = res.available_models || res.models;
                 if (avail && avail.length > 0) {
                     detail += ` | 可用模型: ${avail.slice(0, 5).join(', ')}`;
                     if (avail.length > 5) detail += ` 等${avail.length}个`;

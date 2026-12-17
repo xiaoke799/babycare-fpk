@@ -84,7 +84,7 @@ chk("A3 端点走同一套 SSRF 白名单（不新开口子）",
 chk("A4 端点真的向厂商取清单并过滤",
     len(impl) == 2 and "_list_remote_models(" in impl[1] and "filter_chat_models(" in impl[1])
 chk("A5 取到的清单会写进 LLM 并落盘（下次打开还在）",
-    len(impl) == 2 and "'discovered_models': {provider: chat_models}" in impl[1]
+    len(impl) == 2 and "remember_discovered_models(provider, chat_models)" in impl[1]
     and "_save_llm_config(cfg)" in impl[1])
 # 顺序很关键：清单要在「模型名存在性收口」之前进内存，否则刚获取的模型一保存就被回落
 cfg_fn = engine_src.split("def configure_llm(", 1)[-1]
@@ -239,6 +239,11 @@ d_moon = post_models({"provider": "kimi", "api_url": "https://api.example.com/mo
                       "api_key": "sk-x"}).get_json()
 chk("D9 另一种清单形状（models[].name）也认得",
     d_moon.get("models") == ["kimi-k3", "kimi-k2"], d_moon.get("models"))
+# 2026-12-17：取别家清单是「按厂商合并」，不能把之前 openai 那份抹掉（以前是整体替换）
+chk("D9b 取 kimi 的清单不会抹掉 openai 已记住的清单（按厂商合并）",
+    (LLM.get("discovered_models") or {}).get("openai") == ["gpt-5.5", "gpt-5.4-mini"]
+    and (LLM.get("discovered_models") or {}).get("kimi") == ["kimi-k3", "kimi-k2"],
+    LLM.get("discovered_models"))
 
 d_empty = post_models({"provider": "openai", "api_url": "https://api.example.com/empty/v1/chat/completions"}).get_json()
 chk("D10 厂商返回空结构：退回内置推荐并说明",
