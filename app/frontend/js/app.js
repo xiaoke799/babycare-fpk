@@ -190,7 +190,11 @@ const App = {
             if (old.dataset.tfUpgraded) return;
             const tf = document.createElement('time-field');
             ['class', 'title'].forEach(k => { if (old.hasAttribute(k)) tf.setAttribute(k, old.getAttribute(k)); });
-            tf.setAttribute('value', old.value || '');
+            // 严格按规范清洗 value 的浏览器（如 Safari）会把「空格分隔」的 value 清成空串，
+            // 编辑弹窗的时间就回填不出来；此时退回原始 attribute 归一兜底。
+            let seed = old.value || '';
+            if (!seed) seed = norm(old.getAttribute('value'));
+            tf.setAttribute('value', seed);
             if (old.id) { tf.id = old.id; old.removeAttribute('id'); }   // id 归 time-field，供 getElementById 取值
             old.removeAttribute('required');                             // 校验由各 collectXxx 手工负责
             old.type = 'hidden';                                         // 保留 data-field 与已绑 change 监听
@@ -5365,7 +5369,7 @@ function editPumping(id) {
             <form id="editPumpingForm">
                 <div class="form-group">
                     <label>吸奶时间</label>
-                    <input type="datetime-local" id="editPumpTime" value="${r.pump_time ? r.pump_time.slice(0, 16) : ''}" required>
+                    <input type="datetime-local" id="editPumpTime" value="${r.pump_time ? r.pump_time.slice(0, 16).replace(' ', 'T') : ''}" required>
                 </div>
                 <div class="form-group">
                     <label>吸奶类型</label>
@@ -5494,11 +5498,11 @@ function editSleep(id) {
                 </div>
                 <div class="form-group">
                     <label>开始时间</label>
-                    <input type="datetime-local" id="editSleepStart" value="${r.start_time ? r.start_time.slice(0, 16) : ''}">
+                    <input type="datetime-local" id="editSleepStart" value="${r.start_time ? r.start_time.slice(0, 16).replace(' ', 'T') : ''}">
                 </div>
                 <div class="form-group">
                     <label>结束时间</label>
-                    <input type="datetime-local" id="editSleepEnd" value="${r.end_time ? r.end_time.slice(0, 16) : ''}">
+                    <input type="datetime-local" id="editSleepEnd" value="${r.end_time ? r.end_time.slice(0, 16).replace(' ', 'T') : ''}">
                 </div>
                 <div class="form-group">
                     <label>睡眠质量</label>
@@ -22110,7 +22114,7 @@ function editMedReminder(id) {
                 </div>
                 <div class="form-group">
                     <label>下次用药时间</label>
-                    <input type="datetime-local" id="editMedNextTime" value="${r.next_dose_time ? r.next_dose_time.slice(0, 16) : ''}">
+                    <input type="datetime-local" id="editMedNextTime" value="${r.next_dose_time ? r.next_dose_time.slice(0, 16).replace(' ', 'T') : ''}">
                 </div>
                 <div class="form-group">
                     <label>备注</label>
