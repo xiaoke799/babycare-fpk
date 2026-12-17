@@ -20,7 +20,7 @@
 const fs = require('fs');
 const vm = require('vm');
 
-const ROOT = 'D:/育儿板块/babycare-fpk';
+const ROOT = require('path').resolve(__dirname, '..', '..');
 const JS = fs.readFileSync(ROOT + '/app/frontend/js/app.js', 'utf8');
 
 let pass = 0, fail = 0;

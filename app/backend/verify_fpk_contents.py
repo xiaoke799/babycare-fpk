@@ -117,7 +117,7 @@ def main():
     print("大小  ：%d 字节" % len(raw))
     print("-" * 60)
 
-    # 归位守卫（这个坑真踩过）：fnpack 的产物落在**父目录** D:/育儿板块/babycare-fpk.fpk，
+    # 归位守卫（这个坑真踩过）：fnpack 的产物落在**仓库上一级目录**里的 babycare-fpk.fpk，
     # 交付件却在仓库内 babycare-fpk/babycare-fpk.fpk，中间必须 mv 一次。
     # 忘了归位就会：父目录是新包、仓库内还是旧包，而后续 fix_fpk_exec_bits 会把旧包
     # 「重写」一遍 —— 时间戳变新、内容照旧，看着像刚打的包，实际是旧的。

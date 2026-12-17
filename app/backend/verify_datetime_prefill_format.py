@@ -27,9 +27,12 @@ import html as htmlmod
 import tempfile
 import subprocess
 
+from gate_env import SKIP_CODE, find_browser
+
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
 APP_JS = os.path.join(ROOT, 'app', 'frontend', 'js', 'app.js')
-EDGE = r'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe'
+EDGE = find_browser()
+BROWSER_SKIPPED = False
 
 FAILURES = []
 
@@ -104,8 +107,9 @@ check(ok_good and not ok_mut, '负向对照：去掉 replace 后判据由真转�
 # ---------- ② Edge 无头 E2E：跑真实 editSleep() ----------
 print()
 print('=== ② 真浏览器 E2E（Edge 无头） ===')
-if not os.path.exists(EDGE):
-    check(False, 'Edge 可执行文件存在', EDGE)
+if not EDGE:
+    BROWSER_SKIPPED = True
+    print('SKIP  没找到 Chromium 系浏览器（Edge/Chrome），② 层跳过')
 else:
     # 抽控件代码段（App 定义 → 工具函数注释之前）
     start = next((i for i, l in enumerate(lines) if l.startswith('const App = {')), None)
@@ -182,4 +186,8 @@ if FAILURES:
     for f in FAILURES:
         print('  - ' + f)
     sys.exit(1)
+if BROWSER_SKIPPED:
+    # 静态部分全绿，但真浏览器那一层没跑：不能算「通过」，交给 run_gates 记成 SKIP
+    print('SKIP: 真浏览器 E2E 未执行（本机没有 Chromium 系浏览器）')
+    sys.exit(SKIP_CODE)
 print('全部通过')

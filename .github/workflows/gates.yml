@@ -1,0 +1,37 @@
+name: 质量门禁
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+jobs:
+  gates:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: 安装依赖
+        run: python -m pip install --disable-pip-version-check -r app/backend/requirements.txt
+
+      - name: 同类问题全库排查
+        run: python app/backend/verify_class_sweep.py
+
+      - name: 全部门禁
+        run: python app/backend/run_gates.py --report gates_report.txt
+
+      - name: 保留门禁汇总
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gates-report
+          path: gates_report.txt
+          if-no-files-found: ignore

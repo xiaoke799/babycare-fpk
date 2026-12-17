@@ -33,13 +33,15 @@ import threading
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
+from gate_env import SKIP_CODE, find_browser
+
 BACKEND = os.path.dirname(os.path.abspath(__file__))
 FRONTEND = os.path.abspath(os.path.join(BACKEND, "..", "frontend"))
 APP_PREFIX = "/app/babycare-fpk/"
 # 🔴 别用 8900~8999：Windows 的 excludedportrange 常整段保留给 Hyper-V/WSL，
 #    netstat 看不到监听但 bind 就是 EACCES（2026-12-12 实测 8917 中招）。
 PORT = 19092
-EDGE = r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe"
+EDGE = find_browser()
 
 PASSED, FAILED = [], []
 
@@ -429,9 +431,9 @@ def check_probe_syntax():
 
 
 def main():
-    if not os.path.exists(EDGE):
-        print("找不到 Edge：%s —— 无法做渲染验证" % EDGE)
-        return 2
+    if not EDGE:
+        print("没找到 Chromium 系浏览器（Edge/Chrome）—— 渲染验证跳过")
+        return SKIP_CODE
     if not free_port(PORT):
         print("端口 %d 被占用，先释放再跑" % PORT)
         return 2
