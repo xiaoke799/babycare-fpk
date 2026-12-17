@@ -212,6 +212,27 @@ def main():
                            "若另一会话正在改同一文件（未提交），这里也会不一致 —— "
                            "那种情况别把它的半成品打进包，等它提交后重打即可"})
 
+        # ---- 1b. 所有非门禁后端源码都与工作区逐字节一致 ----
+        # 以前只点名比对了 analytics.py，改 ai.py/ai_engine.py 忘了重打包时门禁发现不了；
+        # 这里按目录全量比对（verify_*.py 不打进安装包，排除）。
+        ws_backend = os.path.join(REPO, "app", "backend")
+        backend_missing, backend_diff, backend_total = [], [], 0
+        for r, _d, fs in os.walk(ws_backend):
+            for fn in fs:
+                if not fn.endswith(".py") or fn.startswith("verify_"):
+                    continue
+                full = os.path.join(r, fn)
+                rel = os.path.relpath(full, os.path.join(REPO, "app")).replace(os.sep, "/")
+                backend_total += 1
+                if rel not in packed:
+                    backend_missing.append(rel)
+                    continue
+                if open(packed[rel], "rb").read() != open(full, "rb").read():
+                    backend_diff.append(rel)
+        check("包内 %d 个后端源码与工作区逐字节一致" % backend_total,
+              not backend_missing and not backend_diff,
+              {"缺失": backend_missing[:10], "不一致": backend_diff[:10]})
+
         # ---- 2. 关键改动点的特征串 ----
         cache = {}
         for desc, inside, needle in MARKS:

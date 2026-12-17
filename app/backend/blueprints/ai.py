@@ -206,6 +206,8 @@ def _ensure_llm_applied():
 def ai_analyze(baby_id):
     """AI 分析宝宝数据（结果保存到聊天历史）"""
     try:
+        # 多 worker 冷启动：先同步磁盘里的 LLM 配置，避免首次请求误判为未配置
+        _ensure_llm_applied()
         db = get_db()
         from ai_engine import generate_full_report
         result = generate_full_report(db, baby_id)
@@ -780,6 +782,9 @@ def ai_llm_models():
       success=True  source='remote'   models=厂商给的聊天模型
       success=False source='builtin'  models=内置推荐 + message 说明为什么没取到
     """
+    # 多 worker 冷启动：新 worker 内存里 LLM 还是默认空配置，先同步磁盘里的已保存配置，
+    # 否则用户留空 Key 输入框点「从厂商获取」会被误判成「请先填写 API Key」。
+    _ensure_llm_applied()
     from ai_engine import (PROVIDER_TEMPLATES, LLM as _LLM_now, decrypt_api_key,
                            configure_llm, filter_chat_models, remember_discovered_models)
 
@@ -853,12 +858,36 @@ def ai_llm_models():
         active, inactive, unknown = _probe_chat_model_availability(
             api_url, headers, chat_models, timeout=min(timeout_val, 8),
             public_models=public_models)
-        if active:
+        # 不能只在 active 非空时才过滤：整批模型都未开通/无权限时 active 为空，
+        # 旧逻辑会把整份不可用清单原样返回，界面仍显示「获取到 N 个可用模型」。
+        if active or inactive or unknown:
             # 只隐藏「明确被判不可用」的；超时/网络异常等 unknown 仍保留，避免误伤慢模型
-            active_set = set(active) | set(unknown)
-            chat_models = [m for m in all_chat_models if m in active_set]
-            availability_filtered = True
-            hidden_unavailable_count = len(all_chat_models) - len(chat_models)
+            keep_set = set(active) | set(unknown)
+            filtered = [m for m in all_chat_models if m in keep_set]
+            hidden_unavailable_count = len(all_chat_models) - len(filtered)
+            if filtered or inactive:
+                chat_models = filtered
+                availability_filtered = True
+            if not filtered:
+                # 明确不可用占满整份清单（方舟账号一个都没开通 / Key 无模型权限）
+                if provider == 'doubao' or _is_ark_endpoint(provider, api_url):
+                    msg = ('火山方舟账号当前没有已开通可用的聊天模型：已实测 %d 个聊天模型均未开通。'
+                           '请先到火山方舟控制台 →「开通管理」开通模型，再回来点「从厂商获取」。'
+                           % len(all_chat_models))
+                else:
+                    msg = ('从厂商获取到 %d 个聊天模型，但实测当前账号没有可用的模型'
+                           '（可能均未开通或无权限）。请先到厂商控制台开通或检查 Key 权限后重试。'
+                           % len(all_chat_models))
+                return jsonify({
+                    'success': False,
+                    'source': 'remote',
+                    'models': [],
+                    'all_models': all_chat_models,
+                    'availability_filtered': True,
+                    'hidden_unavailable_count': len(all_chat_models),
+                    'builtin_models': builtin,
+                    'message': msg,
+                })
 
     # 记住这份清单：否则用户挑完保存成功，下次打开设置页下拉框里没有它 → 选不中 →
     # 再点一次保存就被换成了第一个选项（`_resolve_model_choice` 已认这份清单）。
@@ -1250,6 +1279,9 @@ def ai_llm_test():
     if not data:
         return jsonify({'success': False, 'message': '无效的配置'}), 400
 
+    # 多 worker 冷启动：输入框留空时要复用磁盘里已保存的 Key，必须先把配置同步进内存。
+    _ensure_llm_applied()
+
     provider = data.get('provider', '')
     if not provider:
         return jsonify({'success': False, 'message': '请选择提供商'}), 400
@@ -1511,6 +1543,10 @@ def ai_llm_configure():
     if not data:
         return jsonify({'success': False, 'message': '无效的配置'}), 400
 
+    # 多 worker 冷启动：下面要拿内存里的 provider 判断「留空 Key 是否沿用旧配置」，
+    # 没同步过时内存是空 provider，会把同一厂商误判成「换了厂商」从而清掉已存 Key。
+    _ensure_llm_applied()
+
     from ai_engine import PROVIDER_TEMPLATES, configure_llm
 
     provider = data.get('provider', '')
@@ -1614,6 +1650,7 @@ def ai_llm_configure():
 @bp.route('/api/ai/report/weekly/<int:baby_id>', methods=['GET'])
 def ai_weekly_report(baby_id):
     """生成周报"""
+    _ensure_llm_applied()
     from ai_engine import generate_weekly_report
     db = get_db()
     result = generate_weekly_report(db, baby_id)
@@ -1623,6 +1660,7 @@ def ai_weekly_report(baby_id):
 @bp.route('/api/ai/report/monthly/<int:baby_id>', methods=['GET'])
 def ai_monthly_report(baby_id):
     """生成月报"""
+    _ensure_llm_applied()
     from ai_engine import generate_monthly_report
     db = get_db()
     result = generate_monthly_report(db, baby_id)

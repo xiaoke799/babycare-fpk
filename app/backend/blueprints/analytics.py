@@ -341,6 +341,8 @@ def _calc_diaper_interval(db, baby_id):
 def _get_dashboard_ai_insights(db, baby_id):
     """获取仪表盘AI洞察（最多3条）"""
     try:
+        from blueprints.ai import _ensure_llm_applied
+        _ensure_llm_applied()
         from ai_engine import generate_full_report
 
         result = generate_full_report(db, baby_id)
@@ -1193,6 +1195,8 @@ def get_yearly_report(baby_id):
     summary = None
     if want_summary:
         try:
+            from blueprints.ai import _ensure_llm_applied
+            _ensure_llm_applied()
             from ai_writer import generate_yearly_summary
             from ai_engine import get_age_months
             ok, text = generate_yearly_summary(

@@ -83,6 +83,11 @@ chk("D1 upgrade_callback 备份后把新建备份路径 chown 回应用用户",
     'chown "$_OWNER:$_GROUP"' in upcb_src
     and "backups/db/pre-upgrade-*.db" in upcb_src)
 
+chk("D3 upgrade_callback chown 覆盖 babycare.db-wal/-shm，避免 root 热备份留下错属主附属文件",
+    '"$DATA_DIR/babycare.db"' in upcb_src
+    and '"$DATA_DIR/babycare.db-wal"' in upcb_src
+    and '"$DATA_DIR/babycare.db-shm"' in upcb_src)
+
 # ---------- 运行时（WSL bash）真实进程验证 ----------
 RUN_SCRIPT = r'''set -u
 BASE="$(mktemp -d /tmp/bc_lifecycle_XXXXXX)"
@@ -196,6 +201,7 @@ printf '# placeholder\n' > "$BASE/fakeapp/backend/server.py"
 python3 - "$BASE/data6/babycare.db" <<'PY'
 import sqlite3, sys
 c = sqlite3.connect(sys.argv[1])
+c.execute('PRAGMA journal_mode=WAL')
 c.execute('create table t(x)')
 c.execute('insert into t values(7)')
 c.commit()

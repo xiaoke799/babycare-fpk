@@ -310,6 +310,22 @@ chk("D16 只把已开通的模型写进 discovered_models",
     == ["doubao-seed-2-2-turbo-261215", "deepseek-v4-flash-ga-260731"],
     LLM.get("discovered_models"))
 
+# 账号一个模型都没开通：active 为空时不能把整份未开通清单当成功返回
+_old_ark_active = set(ARK_ACTIVE)
+ARK_ACTIVE.clear()
+try:
+    d_ark_none = post_models({
+        "provider": "doubao",
+        "api_url": "https://ark.cn-beijing.volces.com/api/v3/chat/completions",
+        "api_key": "sk-x"}).get_json()
+finally:
+    ARK_ACTIVE.update(_old_ark_active)
+chk("D18 方舟账号一个模型都没开通：不冒充成功、不返回未开通清单，并提示去开通管理",
+    d_ark_none.get("success") is False and d_ark_none.get("source") == "remote"
+    and d_ark_none.get("models") == []
+    and d_ark_none.get("availability_filtered") is True
+    and "开通管理" in (d_ark_none.get("message") or ""), d_ark_none)
+
 # 实测只隐藏「明确不可用」的；超时等未知结果必须保留，不能因为同批有可用模型就把慢模型误删
 d_flaky = post_models({"provider": "custom", "api_url": "https://api.example.com/flaky/v1/chat/completions",
                        "api_key": "sk-x"}).get_json()
@@ -355,6 +371,11 @@ chk("F7 提示语对通用厂商说「实测可用」而不是「已开通」",
 chk("F8 自定义模型标签渲染前转义（模型名来自用户/厂商，防 XSS）",
     "const safeModel = escapeHtml(model);" in appjs
     and '<span class="llm-custom-model-name">${safeModel}</span>' in appjs)
+chk("F9 实测全不可用时不退回内置未开通模型，清空下拉并保留去开通管理的提示",
+    "const filteredEmpty = res.source === 'remote'" in appjs
+    and "暂无可用模型（请到厂商控制台开通后重试）" in appjs
+    and "(res.message || '该账号暂无已开通可用模型')" in appjs
+    and "hint.textContent = filteredEmpty" in appjs)
 
 urllib.request.urlopen = _orig_urlopen
 ai_bp._is_safe_url = _orig_safe

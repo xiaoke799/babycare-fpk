@@ -9310,12 +9310,27 @@ function fetchLLMModels() {
             }
             showToast.success(res.message || ('获取到 ' + models.length + ' 个模型'));
         } else {
-            if (models.length) {
+            // 厂商清单拿到了，但实测当前账号一个可用/已开通模型都没有：
+            // 不能退回内置推荐（未开通的模型选了还是 404），直接清空下拉并说明去哪里开通。
+            const filteredEmpty = res.source === 'remote' && res.availability_filtered
+                && !models.length;
+            if (filteredEmpty) {
+                llmDiscoveredModels = [];
+                const sel = document.getElementById('llmModel');
+                if (sel) {
+                    sel.innerHTML = '<option value="">暂无可用模型（请到厂商控制台开通后重试）</option>';
+                    sel.value = '';
+                }
+                const dl = document.getElementById('llmFallbackOptions');
+                if (dl) dl.innerHTML = '';
+            } else if (models.length) {
                 // 取不到厂商清单时也别让下拉框空着：退回内置推荐
                 llmDiscoveredModels = [];
                 rebuildModelOptions(providerId, document.getElementById('llmModel')?.value || '');
             }
-            if (hint) hint.textContent = '未取到厂商清单，仍用内置推荐';
+            if (hint) hint.textContent = filteredEmpty
+                ? (res.message || '该账号暂无已开通可用模型')
+                : '未取到厂商清单，仍用内置推荐';
             showToast(res.message || '获取模型列表失败');
         }
     }).catch(() => {
