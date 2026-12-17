@@ -3,26 +3,38 @@
 echo "Upgrading 育儿宝 from ${TRIM_OLD_APPVER} to ${TRIM_APPVER} ..."
 
 DATA_DIR="${TRIM_PKGVAR:-/var/apps/babycare-fpk/var}"
+if [ -z "$TRIM_PKGVAR" ] && [ -L /var/apps/babycare-fpk/var ]; then
+    DATA_DIR="$(readlink -f /var/apps/babycare-fpk/var 2>/dev/null || echo "$DATA_DIR")"
+fi
 PID_FILE="$DATA_DIR/babycare-fpk.pid"
 STOP_FLAG_FILE="$DATA_DIR/.stop_requested"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 
 # 设置停止标志，防止 watchdog 在升级期间自动重启旧版本
 mkdir -p "$DATA_DIR"
 touch "$STOP_FLAG_FILE" 2>/dev/null
 
-# 停止应用（SIGTERM → 等待最多10秒 → SIGKILL 升级）
-if [ -f "$PID_FILE" ]; then
-    PID=$(cat "${PID_FILE}")
-    if kill -0 "$PID" 2>/dev/null; then
-        kill "$PID" 2>/dev/null
-        COUNT=0
-        while kill -0 "$PID" 2>/dev/null && [ "$COUNT" -lt 10 ]; do
-            sleep 1
-            COUNT=$((COUNT + 1))
-        done
-        if kill -0 "$PID" 2>/dev/null; then
-            kill -9 "$PID" 2>/dev/null
-        fi
+# 停止应用：优先复用 cmd/main 的 stop（校验 PID 身份、优雅等待最多10秒、
+# 只清理本应用残留进程并清 socket），避免 PID 复用误杀或留下孤儿进程。
+if [ -f "$SCRIPT_DIR/main" ]; then
+    TRIM_PKGVAR="$DATA_DIR" bash "$SCRIPT_DIR/main" stop
+elif [ -f "$PID_FILE" ]; then
+    PID=$(cat "${PID_FILE}" 2>/dev/null)
+    if [ -n "$PID" ] && kill -0 "$PID" 2>/dev/null; then
+        CMDLINE=$(tr '\0' ' ' < "/proc/$PID/cmdline" 2>/dev/null)
+        case "$CMDLINE" in
+            *babycare-fpk*server*)
+                kill "$PID" 2>/dev/null
+                COUNT=0
+                while kill -0 "$PID" 2>/dev/null && [ "$COUNT" -lt 10 ]; do
+                    sleep 1
+                    COUNT=$((COUNT + 1))
+                done
+                if kill -0 "$PID" 2>/dev/null; then
+                    kill -9 "$PID" 2>/dev/null
+                fi
+                ;;
+        esac
     fi
     rm -f "$PID_FILE"
 fi

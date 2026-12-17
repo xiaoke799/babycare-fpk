@@ -60,6 +60,25 @@ PAIRS = [
     ("NOTICE", "NOTICE"),
 ]
 
+# 外层载荷（不在 app.tgz 里，直接位于 fpk 顶层）同样要逐字节比对：
+# 生命周期脚本决定了 API 配置跨卸载保留/删除、升级前备份、进程停止安全，
+# 曾经只验 app.tgz 导致旧的 cmd/* 留在交付包里也能过门禁。
+OUTER_PAIRS = [
+    ("cmd/main", "cmd/main"),
+    ("cmd/install_init", "cmd/install_init"),
+    ("cmd/install_callback", "cmd/install_callback"),
+    ("cmd/uninstall_init", "cmd/uninstall_init"),
+    ("cmd/uninstall_callback", "cmd/uninstall_callback"),
+    ("cmd/upgrade_init", "cmd/upgrade_init"),
+    ("cmd/upgrade_callback", "cmd/upgrade_callback"),
+    ("cmd/config_init", "cmd/config_init"),
+    ("cmd/config_callback", "cmd/config_callback"),
+    ("wizard/install", "wizard/install"),
+    ("wizard/uninstall", "wizard/uninstall"),
+    ("wizard/config.json", "wizard/config.json"),
+    # manifest 由构建脚本做格式对齐（等号两侧补空格等），不做逐字节比较。
+]
+
 # 本次改动的特征串：(描述, 包内文件, 必须出现的子串)
 MARKS = [
     ("后端 18 类数据源表在包里", "backend/blueprints/analytics.py", "_TIMELINE_SOURCES"),
@@ -151,6 +170,23 @@ def main():
                 full = os.path.join(root, f)
                 rel = os.path.relpath(full, tmp).replace("\\", "/")
                 packed[rel] = full
+
+        # ---- 1a. 外层生命周期脚本/向导/manifest 与工作区逐字节一致 ----
+        for inside, src_rel in OUTER_PAIRS:
+            src = os.path.join(REPO, src_rel)
+            if inside not in names:
+                check("外层包内含 %s" % inside, False, names[:12])
+                continue
+            if not os.path.exists(src):
+                check("工作区源文件在：%s" % src_rel, False)
+                continue
+            member = outer.getmember(inside)
+            packed_bytes = outer.extractfile(member).read()
+            src_bytes = open(src, "rb").read()
+            check("%s 与工作区源文件逐字节一致" % inside, packed_bytes == src_bytes,
+                  {"包内": len(packed_bytes), "工作区": len(src_bytes),
+                   "包内md5": hashlib.md5(packed_bytes).hexdigest()[:12],
+                   "工作区md5": hashlib.md5(src_bytes).hexdigest()[:12]})
 
         # ---- 1. 包内文件与工作区逐字节一致 ----
         for inside, src_rel in PAIRS:

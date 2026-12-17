@@ -12,16 +12,34 @@ fi
 # 设置停止标志，防止 watchdog 自动重启服务
 mkdir -p "${DATA_DIR}" 2>/dev/null
 touch "${DATA_DIR}/.stop_requested" 2>/dev/null
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 
-# Stop the app
-if [ -f "${DATA_DIR}/babycare-fpk.pid" ]; then
-    PID=$(cat "${DATA_DIR}/babycare-fpk.pid")
-    if kill -0 "$PID" 2>/dev/null; then
-        kill "$PID" 2>/dev/null
-        sleep 1
-        kill -9 "$PID" 2>/dev/null
+# 优先复用 cmd/main 的 stop：
+#   - 校验 PID 身份，避免 PID 复用误杀无关进程；
+#   - 优雅等待最多 10 秒，并只清理本应用残留后端进程；
+#   - 顺手清理残留 socket。
+if [ -f "$SCRIPT_DIR/main" ]; then
+    TRIM_PKGVAR="$DATA_DIR" bash "$SCRIPT_DIR/main" stop
+else
+    # 兜底：找不到 main 时也只停确认属于本应用的进程
+    if [ -f "${DATA_DIR}/babycare-fpk.pid" ]; then
+        PID=$(cat "${DATA_DIR}/babycare-fpk.pid" 2>/dev/null)
+        if [ -n "$PID" ] && kill -0 "$PID" 2>/dev/null; then
+            CMDLINE=$(tr '\0' ' ' < "/proc/$PID/cmdline" 2>/dev/null)
+            case "$CMDLINE" in
+                *babycare-fpk*server*)
+                    kill "$PID" 2>/dev/null
+                    COUNT=0
+                    while kill -0 "$PID" 2>/dev/null && [ "$COUNT" -lt 10 ]; do
+                        sleep 1
+                        COUNT=$((COUNT + 1))
+                    done
+                    kill -9 "$PID" 2>/dev/null
+                    ;;
+            esac
+        fi
+        rm -f "${DATA_DIR}/babycare-fpk.pid"
     fi
-    rm -f "${DATA_DIR}/babycare-fpk.pid"
 fi
 
 echo "Application stopped (data untouched; keep/delete decided by uninstall wizard)."

@@ -55,5 +55,20 @@ else
     echo "[pre-upgrade] 无 Python 环境，跳过升级前备份"
 fi
 
+# 升级脚本以 root 运行：刚创建的 backups/db（可能原先不存在）和 pre-upgrade 备份
+# 都会是 root 属主，应用进程（babycare-fpk 用户）之后将无法写入/轮转备份。
+# 只修正本次可能新建的路径，不做全目录递归 chown，避免数据量大时拖慢升级。
+_OWNER="${TRIM_USERNAME:-babycare-fpk}"
+_GROUP="${TRIM_GROUPNAME:-babycare-fpk}"
+if id "$_OWNER" >/dev/null 2>&1; then
+    # 逐个修正存在的路径（glob 没匹配/路径不存在时不能把整条 chown 命令带失败）
+    for _p in "$DATA_DIR" "$DATA_DIR/.stop_requested" "$DATA_DIR/backups" \
+              "$DATA_DIR/backups/db" "$DATA_DIR"/backups/db/pre-upgrade-*.db; do
+        [ -e "$_p" ] || continue
+        chown "$_OWNER:$_GROUP" "$_p" 2>/dev/null \
+            || chown "$_OWNER" "$_p" 2>/dev/null || true
+    done
+fi
+
 echo "Upgrade of 育儿宝 to ${TRIM_APPVER} completed."
 echo "Please restart the application from the App Center."

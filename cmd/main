@@ -47,15 +47,15 @@ cleanup() {
 
 # 校验 PID 是否属于本应用后端进程
 # 兼容两种启动方式：gunicorn 和 python3 start_server.py（Werkzeug 回退）
-# 防止 PID 复用导致误判/误杀无关进程
+# 防止 PID 复用导致误判/误杀无关进程；也防止把其他应用的 server.py/gunicorn 误认成本应用
 # 使用 /proc 文件系统而非 ps 命令（兼容 BusyBox 精简环境）
 is_our_pid() {
     local pid="$1"
     [ -n "$pid" ] || return 1
     # 进程必须存在
     kill -0 "$pid" 2>/dev/null || return 1
-    # 检查 /proc/$pid/cmdline 是否包含本应用特征
-    local cmdline
+    # 检查 /proc/$pid/cmdline 是否包含本应用后端特征
+    local cmdline=""
     if [ -r "/proc/$pid/cmdline" ]; then
         # cmdline 使用 null 分隔符，转换为空格分隔的字符串
         cmdline=$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null)
@@ -64,9 +64,30 @@ is_our_pid() {
         cmdline=$(ps -p "$pid" -o args= 2>/dev/null) || return 1
     fi
     case "$cmdline" in
-        *"server:app"*|*"start_server.py"*|*"server.py"*) return 0 ;;
-        *) return 1 ;;
+        *"server:app"*|*"start_server.py"*|*"server.py"*)
+            # 只凭 server.py 不够：NAS 上其他 Python 应用也可能叫 server.py。
+            # 必须再确认进程属于 babycare-fpk（cmdline / cwd / 环境变量任一命中）。
+            case "$cmdline" in
+                *babycare-fpk*) return 0 ;;
+            esac
+            local cwd=""
+            cwd=$(readlink "/proc/$pid/cwd" 2>/dev/null)
+            case "$cwd" in
+                # 只认本应用 backend 目录（gunicorn worker 改名后 cmdline 可能不含路径），
+                # 不能只匹配 babycare-fpk：别的进程从应用根目录启动时 cwd 也会命中。
+                */babycare-fpk/backend|*/babycare-fpk/backend/*) return 0 ;;
+            esac
+            if [ -r "/proc/$pid/environ" ]; then
+                local envs=""
+                envs=$(tr '\0' '\n' < "/proc/$pid/environ" 2>/dev/null)
+                case "$envs" in
+                    *"BABYCARE_DATA_DIR="*babycare-fpk*|*"BABYCARE_SOCKET_PATH="*babycare-fpk*)
+                        return 0 ;;
+                esac
+            fi
+            ;;
     esac
+    return 1
 }
 
 # 兼容旧名（内部仍调用 is_our_pid）
@@ -79,30 +100,32 @@ is_gunicorn_pid() {
 # 使用 /proc 文件系统遍历进程（兼容 BusyBox 精简环境）
 kill_all_residuals() {
     local pids=""
-    # 遍历 /proc 目录查找匹配进程
+    # 遍历 /proc 目录查找匹配进程；只清理通过 is_our_pid 校验的本应用进程，
+    # 不能只按 server.py 泛匹配，否则会误杀 NAS 上其他 Python 应用。
     for proc_dir in /proc/[0-9]*; do
         [ -d "$proc_dir" ] || continue
         pid=$(basename "$proc_dir")
         # 跳过自身
         [ "$pid" = "$$" ] && continue
-        # 检查 cmdline
-        if [ -r "/proc/$pid/cmdline" ]; then
-            cmdline=$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null)
-            case "$cmdline" in
-                *"server:app"*|*"start_server.py"*|*"server.py"*)
-                    pids="$pids $pid"
-                    ;;
-            esac
+        if is_our_pid "$pid"; then
+            pids="$pids $pid"
         fi
     done
 
-    # 如果 /proc 方式未找到，回退到 ps 命令
+    # 如果 /proc 方式未找到，回退到 ps 命令（仍需 is_our_pid 校验）
     if [ -z "$pids" ]; then
-        pids=$(ps -eo pid,args 2>/dev/null \
+        local candidates=""
+        candidates=$(ps -eo pid,args 2>/dev/null \
             | grep -E "(server:app|start_server\.py|server\.py)" \
+            | grep "babycare-fpk" \
             | grep -v grep \
-            | grep -v "^ *$$\b" \
             | awk '{print $1}')
+        for pid in $candidates; do
+            [ "$pid" = "$$" ] && continue
+            if is_our_pid "$pid"; then
+                pids="$pids $pid"
+            fi
+        done
     fi
 
     if [ -n "$pids" ]; then
@@ -134,7 +157,9 @@ cleanup_and_exit() {
     if [ -f "$PID_FILE" ]; then
         local pid
         pid=$(cat "$PID_FILE" 2>/dev/null)
-        [ -n "$pid" ] && kill "$pid" 2>/dev/null
+        if [ -n "$pid" ] && is_our_pid "$pid"; then
+            kill "$pid" 2>/dev/null
+        fi
     fi
     cleanup
     exit 0
@@ -154,13 +179,8 @@ start() {
     echo "DEBUG: DATA_DIR=$DATA_DIR"
     echo "DEBUG: SOCKET_PATH=$SOCKET_PATH"
 
-    # 清除上次升级/停止遗留的标志（本次为全新启动）
-    rm -f "$STOP_FLAG_FILE"
-
-    # 先清理所有残留进程（解决多进程堆积争抢 socket 的问题）
-    kill_all_residuals
-
-    # 检查是否已在运行（校验进程身份，防止 PID 复用误判）
+    # 检查是否已在运行（必须在 kill_all_residuals 之前：否则 start 会先把正在运行的
+    # 自己杀掉再重启，“already running”分支永远走不到；校验 PID 身份防止复用误判）
     if [ -f "$PID_FILE" ]; then
         OLD_PID=$(cat "$PID_FILE")
         if is_our_pid "$OLD_PID"; then
@@ -169,6 +189,12 @@ start() {
         fi
         rm -f "$PID_FILE"
     fi
+
+    # 清除上次升级/停止遗留的标志（本次为全新启动）
+    rm -f "$STOP_FLAG_FILE"
+
+    # 清理本应用残留后端进程（只清理通过 is_our_pid 校验的，避免误杀其他应用）
+    kill_all_residuals
 
     # 创建必要目录
     mkdir -p "$DATA_DIR" "$CONFIG_DIR"
