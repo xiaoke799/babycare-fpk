@@ -329,3 +329,8 @@ single release version.
   sleep-timer countdown are calibrated the same way (paused time is not
   counted). Switching steps in cooking mode no longer resets the timer display
   or button state.
+  **Care record save 404**: saving a care record ("记一次照护") put the gateway
+  prefix into the request URL while the shared request helper prepends it
+  again, so on a real device behind the fnOS gateway every save returned
+  "页面不存在(404)". The call now passes a relative path and both creating and
+  editing care records work again.

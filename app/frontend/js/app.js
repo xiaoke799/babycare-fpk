@@ -6964,9 +6964,12 @@ async function submitCareForm() {
     if (globalThis.__careSubmitting) return;
     globalThis.__careSubmitting = true;
     try {
+        // ⚠️ 只能传相对路径：api() 内部会自己拼 App.apiBase（网关前缀）。
+        //    以前这里写了 `${App.apiBase}/api/...`，经 fnOS 网关访问时会被拼两遍
+        //    （/app/babycare-fpk/app/babycare-fpk/api/...），保存照护就报 404「页面不存在」。
         const url = editingCareId
-            ? `${App.apiBase}/api/babies/${babyId}/care-events/${editingCareId}`
-            : `${App.apiBase}/api/babies/${babyId}/care-events`;
+            ? `/api/babies/${babyId}/care-events/${editingCareId}`
+            : `/api/babies/${babyId}/care-events`;
         const res = await api(url, { method: editingCareId ? 'PUT' : 'POST', body: JSON.stringify(body) });
         if (!res.success) { showToast.error(res.message || '保存失败'); return; }
         hideModal('recordModal');
