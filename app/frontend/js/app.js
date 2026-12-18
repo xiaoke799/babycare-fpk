@@ -9211,6 +9211,37 @@ function applyQuickPreset(preset) {
 
 // 「从厂商获取」到的模型清单（当前提供商）。只会由 fetchLLMModels / 设置回填写入。
 let llmDiscoveredModels = [];
+// 最近一次从后端拿到的已保存 AI 配置状态：用来判断当前选中的厂商是不是
+// 「已配置 Key 的那个厂商」，避免把旧厂商的 Key 状态/明文 Key 带到新厂商表单里。
+let llmSavedStatus = null;
+// 当前表单上一次渲染的厂商：用来区分“真的切了厂商”还是“同厂商点预设/重新回填”。
+// 同厂商点预设（只改地址）时不能把用户刚输入的明文 Key 清掉。
+let llmFormProvider = null;
+
+function applyLLMApiKeyState(providerId, clearInput) {
+    const apiKeyInput = document.getElementById('llmApiKey');
+    const apiKeyStatus = document.getElementById('llmApiKeyStatus');
+    const apiKeyMasked = document.getElementById('llmApiKeyMasked');
+    const status = llmSavedStatus;
+    const savedMatches = !!(status && status.api_key_configured
+        && status.provider && status.provider === providerId);
+    // 切换厂商时清掉输入框里的明文 Key：留着会把 A 厂商 Key 发给 B 厂商；
+    // 同厂商重新渲染（预设/回填）时默认保留，只有 loadLLMSettings 明确清空。
+    if (apiKeyInput) {
+        if (clearInput !== false) apiKeyInput.value = '';
+        apiKeyInput.placeholder = savedMatches
+            ? '已配置 API Key（输入新值以替换）'
+            : '输入 API Key（本地 AES-256 加密存储）';
+    }
+    if (apiKeyStatus && apiKeyMasked) {
+        if (savedMatches) {
+            apiKeyMasked.textContent = status.api_key_masked || '****';
+            apiKeyStatus.style.display = 'block';
+        } else {
+            apiKeyStatus.style.display = 'none';
+        }
+    }
+}
 
 /**
  * 重建「模型名称」下拉框与备用模型候选。
@@ -9300,15 +9331,30 @@ function fetchLLMModels() {
         const models = Array.isArray(res.models) ? res.models : [];
         if (res.success) {
             llmDiscoveredModels = models;
-            rebuildModelOptions(providerId, document.getElementById('llmModel')?.value || '');
+            const sel = document.getElementById('llmModel');
+            const prevModel = sel?.value || '';
+            const providerTpl = llmProviders[providerId] || {};
+            let pick = prevModel;
+            if (!models.includes(prevModel)) {
+                pick = (providerTpl.default_model && models.includes(providerTpl.default_model))
+                    ? providerTpl.default_model : (models[0] || '');
+            }
+            rebuildModelOptions(providerId, pick);
+            // 原先选中的模型若已下架/未开通（不在实测可用清单里），自动改选并明确告诉用户，
+            // 否则界面上还停在一个点了就 404 的模型。
+            const switchedFrom = (prevModel && pick && prevModel !== pick) ? prevModel : '';
             if (hint) {
-                hint.textContent = (res.availability_filtered ? '已实测可用 ' : '厂商清单 ') + models.length + ' 个'
+                hint.textContent = (switchedFrom
+                        ? '原模型 ' + switchedFrom + ' 不在可用清单，已改选 ' + pick + '；' : '')
+                    + (res.availability_filtered ? '已实测可用 ' : '厂商清单 ') + models.length + ' 个'
                     + ((res.hidden_unavailable_count || res.filtered_count)
                         ? '（已隐藏 ' + (res.hidden_unavailable_count || 0) + ' 个不可用/未开通模型'
                           + (res.filtered_count ? '，另滤掉 ' + res.filtered_count + ' 个非对话模型' : '') + '）'
                         : '');
             }
-            showToast.success(res.message || ('获取到 ' + models.length + ' 个模型'));
+            showToast.success(switchedFrom
+                ? ('原模型不可用，已改选 ' + pick + '；' + (res.message || ('获取到 ' + models.length + ' 个模型')))
+                : (res.message || ('获取到 ' + models.length + ' 个模型')));
         } else {
             // 厂商清单拿到了，但实测当前账号一个可用/已开通模型都没有：
             // 不能退回内置推荐（未开通的模型选了还是 404），直接清空下拉并说明去哪里开通。
@@ -9515,6 +9561,12 @@ function onProviderChange(providerId) {
     const apiUrlHint = document.getElementById('llmApiUrlHint');
     const baseUrlInput = document.getElementById('llmBaseUrl');
 
+    // 先按当前选中的厂商同步 API Key 输入框/状态：切到别的厂商时清空明文 Key，
+    // 并隐藏旧厂商的「已配置」提示，避免误以为新厂商也已配好 Key。
+    const providerActuallyChanged = providerId !== llmFormProvider;
+    llmFormProvider = providerId;
+    applyLLMApiKeyState(providerId, providerActuallyChanged);
+
     if (!providerId) {
         modelRow.style.display = 'none';
         apiKeyRow.style.display = 'none';
@@ -9659,8 +9711,15 @@ function loadLLMSettings() {
         const providerSelect = document.getElementById('llmProvider');
         if (!providerSelect) return;
 
+        // 每次从服务端重载设置（首次打开 / 保存成功后）都清掉输入框里的明文 Key：
+        // 已保存的 Key 由下方「已配置」遮罩体现，输入框留空即代表沿用已保存的。
+        const _llmKeyInput = document.getElementById('llmApiKey');
+        if (_llmKeyInput) _llmKeyInput.value = '';
+
         // 更新状态徽章
         updateStatusBadge();
+
+        llmSavedStatus = status;
 
         if (status.enabled && status.provider) {
             providerSelect.value = status.provider;
@@ -9696,20 +9755,8 @@ function loadLLMSettings() {
             const ve = document.getElementById('llmVisionEnabled');
             if (ve) ve.checked = !!status.vision_enabled;
 
-            // 回填 API Key 状态
-            const apiKeyInput = document.getElementById('llmApiKey');
-            const apiKeyStatus = document.getElementById('llmApiKeyStatus');
-            const apiKeyMasked = document.getElementById('llmApiKeyMasked');
-            if (status.api_key_configured) {
-                if (apiKeyInput) apiKeyInput.placeholder = '已配置 API Key（输入新值以替换）';
-                if (apiKeyStatus && apiKeyMasked) {
-                    apiKeyMasked.textContent = status.api_key_masked || '****';
-                    apiKeyStatus.style.display = 'block';
-                }
-            } else {
-                if (apiKeyInput) apiKeyInput.placeholder = '输入 API Key（本地 AES-256 加密存储）';
-                if (apiKeyStatus) apiKeyStatus.style.display = 'none';
-            }
+            // 回填 API Key 状态（清空明文输入框；只有当前厂商==已保存厂商才显示「已配置」）
+            applyLLMApiKeyState(status.provider);
 
             // 回填自定义地址和 Base URL
             const urlInput = document.getElementById('llmApiUrl');
@@ -9795,6 +9842,9 @@ function saveLLMConfig(config) {
                 if (savedModel && gated.model && savedModel !== gated.model) {
                     showToast.error('模型 ' + gated.model + ' 不在厂商清单里，已改为 ' + savedModel);
                 }
+                // 重新拿一次服务端状态：清掉输入框里的明文 Key、刷新「已配置」遮罩，
+                // 同时把后端可能收口过的模型/备用链/地址同步回表单。
+                loadLLMSettings();
             } else {
                 showToast.error(res.message || '保存失败');
             }
@@ -9875,7 +9925,9 @@ function removeCustomModel(modelName, providerId) {
     // 从下拉框移除
     const modelSelect = document.getElementById('llmModel');
     if (modelSelect) {
-        const opt = modelSelect.querySelector(`option[value="${modelName}"]`);
+        // 不用 querySelector(`option[value="${modelName}"]`)：模型名里带引号/括号会抛异常，
+        // 遍历比较 value 字符串既能安全移除，也不受特殊字符影响。
+        const opt = Array.from(modelSelect.options).find(o => o.value === modelName);
         if (opt) opt.remove();
     }
 
@@ -9977,6 +10029,8 @@ function testLLMConnection() {
     // 调用测试端点
     api('/api/ai/llm/test', {
         method: 'POST',
+        // 后端要实测账号下全部聊天模型可用性，模型多/网络慢时会超过默认 30s
+        timeout: 120000,
         body: JSON.stringify(config)
     }).then(res => {
         if (res.success) {

@@ -376,6 +376,13 @@ chk("F9 实测全不可用时不退回内置未开通模型，清空下拉并保
     and "暂无可用模型（请到厂商控制台开通后重试）" in appjs
     and "(res.message || '该账号暂无已开通可用模型')" in appjs
     and "hint.textContent = filteredEmpty" in appjs)
+chk("F10 获取清单成功但原选中模型不在可用清单时自动改选并提示",
+    "if (!models.includes(prevModel))" in appjs
+    and "const switchedFrom = (prevModel && pick && prevModel !== pick) ? prevModel : '';" in appjs
+    and "原模型 ' + switchedFrom + ' 不在可用清单，已改选" in appjs)
+chk("F11 移除自定义模型兼容特殊字符（不用 querySelector 拼 value）",
+    "Array.from(modelSelect.options).find(o => o.value === modelName)" in appjs
+    and 'modelSelect.querySelector(`option[value="${modelName}"]`)' not in appjs)
 
 urllib.request.urlopen = _orig_urlopen
 ai_bp._is_safe_url = _orig_safe

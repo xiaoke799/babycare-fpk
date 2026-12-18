@@ -32,11 +32,17 @@ def _load_llm_config():
 
 
 def _save_llm_config(cfg):
-    """持久化 LLM 配置到 app_settings（gunicorn 多进程下内存配置互不可见）"""
+    """持久化 LLM 配置到 app_settings（gunicorn 多进程下内存配置互不可见）。
+
+    返回是否写入成功：以前异常被静默吞掉，接口仍回「配置已更新」，但重启/换
+    worker 后配置又变回旧的（等于白保存）。保存接口必须能感知失败并告诉用户。
+    """
     try:
         _set_app_setting('llm_config', json.dumps(cfg, ensure_ascii=False))
-    except Exception:
-        pass
+        return True
+    except Exception as e:
+        logger.error('LLM 配置持久化失败: %s', e)
+        return False
 
 
 def _disk_needs_coercion(cfg):
@@ -134,6 +140,11 @@ def _ensure_llm_applied():
             # configure_llm 认不了 dict 形态的自定义模型，这里单独补
             if disk_custom and LLM.get('custom_models') != disk_custom:
                 LLM['custom_models'] = dict(disk_custom)
+            # 多 worker：别的 worker 保存了新配置（换 Key / 改地址 / 换模型）后，
+            # 本 worker 此前缓存的旧答案和按旧配置累计的熔断计数都不能再算数，
+            # 否则会出现"改好了还返回旧答案 / 还显示熔断中"。
+            _reset_breaker_silently()
+            _clear_ai_cache_silently()
             try:
                 from ai_engine import llm_trace, _new_trace_id
                 llm_trace(_new_trace_id(), '①',
@@ -154,7 +165,8 @@ def _ensure_llm_applied():
                 to_save['api_key'] = cfg.get('api_key') or ''
                 if to_save != cfg:
                     try:
-                        _save_llm_config(to_save)
+                        if not _save_llm_config(to_save):
+                            raise RuntimeError('返回写入失败')
                         logger.info('LLM 配置已回写磁盘（收口后的安全值，原始值是脏的）')
                     except Exception as e:
                         logger.warning('LLM 配置回写磁盘失败（不影响本次生效）: %s', e)
@@ -1288,7 +1300,8 @@ def ai_llm_test():
 
     from ai_engine import (PROVIDER_TEMPLATES, filter_chat_models,
                            remember_discovered_models, configure_llm as _configure_llm,
-                           format_llm_http_error)
+                           format_llm_http_error, LLM as _LLM_test_now,
+                           decrypt_api_key as _decrypt_api_key)
     if provider not in PROVIDER_TEMPLATES:
         return jsonify({'success': False, 'message': '不支持的提供商'}), 400
 
@@ -1296,7 +1309,8 @@ def ai_llm_test():
     # 与 /api/ai/llm/models 共用同一套地址口径（改过 Base URL 的以它为准）。
     api_url = _resolve_endpoint(data, template, provider)
     model = data.get('model') or template.get('default_model', '')
-    api_key = data.get('api_key', '')
+    api_key = str(data.get('api_key') or '').strip()
+    _saved_provider = (_LLM_test_now.get('provider') or '').strip()
     try:
         timeout_val = int(data.get('timeout', 15))
     except (TypeError, ValueError, OverflowError):
@@ -1340,11 +1354,13 @@ def ai_llm_test():
         # 输入框在"已配置"时是空的 ⇒ 用**库里存的那份**来测。
         # 否则会出现"明明配好了，点测试却提示请填写 API Key"，
         # 逼用户为了测试再把 Key 翻出来粘一遍（还可能粘错）。
-        try:
-            from ai_engine import LLM as _LLM_now, decrypt_api_key
-            api_key = decrypt_api_key(_LLM_now.get('api_key') or '')
-        except Exception:
-            api_key = ''
+        # ⚠ 只允许同厂商复用：用户切到别的厂商但还没填新 Key 时，绝不能把旧厂商的
+        #   Key 发到新厂商（或自定义中转）地址上 —— 既会 401，也是一次凭据外泄。
+        if provider == _saved_provider:
+            try:
+                api_key = _decrypt_api_key(_LLM_test_now.get('api_key') or '')
+            except Exception:
+                api_key = ''
     if not api_key:
         return jsonify({'success': False, 'message': '请填写 API Key'})
 
@@ -1370,10 +1386,15 @@ def ai_llm_test():
 
         # ---- 备用模型链也一起测（2026-12-16，见 _attach_fallback_probe）----
         def _with_fallbacks(resp_obj):
-            return _attach_fallback_probe(
-                resp_obj, model,
-                data['fallback_models'] if 'fallback_models' in data else None,
-                api_url, headers, timeout_val)
+            # 没传 fallback_models 时：同厂商才沿用已保存的备用链；换了厂商还沿用
+            # 旧厂商的模型名，只会把新 Key 拿去打一堆不存在的模型。
+            if 'fallback_models' in data:
+                _fb_arg = data['fallback_models']
+            elif provider == _saved_provider:
+                _fb_arg = None
+            else:
+                _fb_arg = []
+            return _attach_fallback_probe(resp_obj, model, _fb_arg, api_url, headers, timeout_val)
 
         # 顺手问一下「这个账号到底能用哪些模型」——失败不影响主流程。
         # 用途：① 选了不存在/没开通的模型时，错误信息能直接给出可用清单；
@@ -1633,7 +1654,10 @@ def ai_llm_configure():
 
     data['consent_cloud'] = consent_cloud
     config = configure_llm(data)
-    _save_llm_config(config)
+    if not _save_llm_config(config):
+        # 内存里 configure_llm 已改过，但磁盘没写成：明确告诉用户失败，别让
+        # 界面弹「配置已更新」后下次重启又回到旧配置。
+        return jsonify({'success': False, 'message': '保存失败：配置未能写入本地数据库，请稍后重试'}), 500
     # 配置变了 ⇒ 熔断器与回答缓存都要作废，否则"改完像没生效"
     _reset_breaker_silently()
     _clear_ai_cache_silently()

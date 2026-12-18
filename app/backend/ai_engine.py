@@ -53,15 +53,72 @@ def _encryption_key_path():
 
 
 def _get_encryption_key():
-    """获取或生成 AES-256 密钥 (32 字节)"""
+    """获取或生成 AES-256 密钥 (32 字节)。
+
+    首次生成必须是**原子**的：多 worker 同时冷启动保存配置时，如果两个进程都
+    判断“文件不存在→各自写一份”，后写的会覆盖先写的，而先写进程已经用旧密钥
+    加密了 API Key ⇒ 密文再也解不开（界面还会显示已配置）。
+    做法：先写完整临时文件，再用硬链接原子抢占地落到目标路径（目标已存在则
+    链接失败、保留原文件）；不支持硬链接的文件系统回退为 O_EXCL 排他创建。
+    """
+    import time as _time
     path = _encryption_key_path()
     if not os.path.exists(path):
-        key = os.urandom(32)
-        with open(path, "wb") as f:
-            f.write(key)
-        os.chmod(path, 0o600)
-    with open(path, "rb") as f:
-        return f.read()
+        key_bytes = os.urandom(32)
+        tmp_path = "%s.%d.%s.tmp" % (path, os.getpid(), os.urandom(4).hex())
+        try:
+            # Windows 下 os.open 默认文本模式：随机密钥里若出现 \n 会被翻译成 \r\n
+            # 变成 33 字节，后续一读就校验失败；显式带 O_BINARY（POSIX 上为 0）。
+            _bin = getattr(os, "O_BINARY", 0)
+            fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _bin, 0o600)
+            try:
+                os.write(fd, key_bytes)
+            finally:
+                os.close(fd)
+            try:
+                os.chmod(tmp_path, 0o600)
+            except OSError:
+                pass
+            try:
+                os.link(tmp_path, path)      # 原子：仅当目标不存在时成功，不覆盖别进程的密钥
+            except FileExistsError:
+                pass
+            except OSError:
+                # 某些文件系统/平台不支持硬链接：退化为排他创建（不覆盖已有文件）
+                try:
+                    fd2 = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | _bin, 0o600)
+                    try:
+                        os.write(fd2, key_bytes)
+                    finally:
+                        os.close(fd2)
+                    try:
+                        os.chmod(path, 0o600)
+                    except OSError:
+                        pass
+                except FileExistsError:
+                    pass
+        except OSError:
+            # 临时文件创建/写入失败时不留下半截文件，由下方读取逻辑报告
+            pass
+        finally:
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+    key = b""
+    for _attempt in range(10):
+        try:
+            with open(path, "rb") as f:
+                key = f.read()
+        except OSError:
+            key = b""
+        if len(key) == 32:
+            break
+        # O_EXCL 回退写入瞬间可能被另一进程读到 0 字节：短暂重试
+        _time.sleep(0.02)
+    if len(key) != 32:
+        raise ValueError("API Key 加密密钥文件无效（长度 %d，期望 32 字节）: %s" % (len(key), path))
+    return key
 
 
 def _obfuscate_api_key(plaintext: str) -> str:

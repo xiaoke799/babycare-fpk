@@ -12,6 +12,12 @@
   C. 新进程：不先查 status，直接 POST /api/ai/llm/configure（留空 Key）→ 不清空 Key
   D. 新进程：/api/ai/llm/status 仍显示 api_key_configured=true
   E. 新进程：不先查 status，直接 POST /api/ai/llm/test（留空 Key）→ 能用已存 Key
+  F. 新进程：切到别的厂商测试连接且留空 Key → 不把旧厂商 Key 发到新厂商，提示重填
+  G. 新进程：切到别的厂商且没传备用链 → 不拿旧厂商备用模型名去打新厂商
+  H. 前端切换厂商会清空明文 Key 输入并隐藏旧厂商的 Key 状态
+  I. 前端「测试连接」单独放宽超时到 120s（后端逐个实测模型可能超过默认 30s）
+  J. 冷 worker 同步到新配置时，同时清掉旧回答缓存与旧模型的熔断器
+  K. 配置写入数据库失败时明确返回保存失败，不谎报「配置已更新」
 """
 import os
 import re
@@ -25,6 +31,7 @@ BACKEND = os.path.join(ROOT, "app", "backend")
 PY = sys.executable
 KEY = "sk-worker-sync-gate-0123456789"
 MODEL = "doubao-seed-2-2-turbo-261215"
+OLD_FB = "doubao-seed-2-1-pro-260915"
 
 TMP = tempfile.mkdtemp(prefix="babycare_worker_sync_")
 ENV = dict(os.environ)
@@ -69,10 +76,11 @@ def run_case(title, body):
 a = run_case("A 保存配置", r'''
 r = c.post("/api/ai/llm/configure", json={
     "provider": "doubao", "api_key": %r, "model": %r,
+    "fallback_models": [%r],
     "consent_cloud": True, "timeout": 15,
 }).get_json() or {}
 print("CFG_OK=" + str(bool(r.get("success"))))
-''' % (KEY, MODEL))
+''' % (KEY, MODEL, OLD_FB))
 chk("A 新进程保存带 Key 配置成功", a.get("CFG_OK") == "True", a.get("CFG_OK"))
 
 # B. 新进程直接「从厂商获取」，留空 Key
@@ -123,6 +131,7 @@ import blueprints.ai as bai
 bai._is_safe_url = lambda u: True
 bai._list_remote_models = lambda *a, **k: [%r]
 bai._probe_chat_model_availability = lambda *a, **k: ([%r], [], [])
+bai._probe_chat_model = lambda *a, **k: (True, "ok")
 class _Resp(io.BytesIO):
     def __enter__(self): return self
     def __exit__(self, *a): return False
@@ -137,6 +146,121 @@ print("T_MSG=" + str(r.get("message") or ""))
 ''' % (MODEL, MODEL, MODEL))
 chk("E 冷 worker 测试连接能用已保存 Key",
     e.get("T_SUCCESS") == "True", {k: e.get(k) for k in ("T_SUCCESS", "T_MSG")})
+
+# F. 冷 worker 切到别的厂商测试连接且留空 Key：绝不能复用旧厂商 Key
+f = run_case("F 冷 worker 换厂商测试（留空 Key）", r'''
+import io, urllib.request
+import blueprints.ai as bai
+bai._is_safe_url = lambda u: True
+_CALLS = []
+class _Resp(io.BytesIO):
+    def __enter__(self): return self
+    def __exit__(self, *a): return False
+def _fake_urlopen(req, timeout=None):
+    _CALLS.append(getattr(req, "full_url", "") or "")
+    return _Resp(json.dumps({"choices": [{"message": {"content": "Connected"}}]}).encode("utf-8"))
+urllib.request.urlopen = _fake_urlopen
+r = c.post("/api/ai/llm/test", json={
+    "provider": "deepseek", "api_key": "", "model": "deepseek-v4-flash", "timeout": 15,
+}).get_json() or {}
+print("F_SUCCESS=" + str(bool(r.get("success"))))
+print("F_MSG=" + str(r.get("message") or ""))
+print("F_CALLS=" + str(len(_CALLS)))
+''')
+chk("F 换厂商留空 Key 不沿用旧厂商 Key、也不发请求",
+    f.get("F_SUCCESS") == "False" and f.get("F_MSG") == "请填写 API Key" and f.get("F_CALLS") == "0",
+    {k: f.get(k) for k in ("F_SUCCESS", "F_MSG", "F_CALLS")})
+
+# G. 冷 worker 换厂商测试、带新 Key 且未传备用链：不能拿旧厂商备用模型去打新厂商
+g = run_case("G 冷 worker 换厂商测试（不沿用旧备用链）", r'''
+import io, urllib.request
+import blueprints.ai as bai
+bai._is_safe_url = lambda u: True
+bai._list_remote_models = lambda *a, **k: ["deepseek-v4-flash"]
+_FB_CALLS = []
+def _fake_probe(api_url, headers, m, timeout=None):
+    _FB_CALLS.append(str(m))
+    return (True, "ok")
+bai._probe_chat_model = _fake_probe
+class _Resp(io.BytesIO):
+    def __enter__(self): return self
+    def __exit__(self, *a): return False
+def _fake_urlopen(req, timeout=None):
+    return _Resp(json.dumps({"choices": [{"message": {"content": "Connected"}}]}).encode("utf-8"))
+urllib.request.urlopen = _fake_urlopen
+r = c.post("/api/ai/llm/test", json={
+    "provider": "deepseek", "api_key": "sk-new-provider-key", "model": "deepseek-v4-flash", "timeout": 15,
+}).get_json() or {}
+print("G_SUCCESS=" + str(bool(r.get("success"))))
+print("G_FB_CALLS=" + ",".join(_FB_CALLS))
+''')
+chk("G 换厂商不沿用旧厂商备用模型链",
+    g.get("G_SUCCESS") == "True" and (g.get("G_FB_CALLS") or "") == "",
+    {k: g.get(k) for k in ("G_SUCCESS", "G_FB_CALLS")})
+
+# H/I. 前端静态契约
+try:
+    with open(os.path.join(ROOT, "app", "frontend", "js", "app.js"), encoding="utf-8") as _f:
+        _js = _f.read()
+except Exception:
+    _js = ""
+chk("H 前端切换厂商清空明文 Key 并隐藏旧厂商 Key 状态（同厂商预设保留已输入 Key）",
+    "function applyLLMApiKeyState(providerId, clearInput)" in _js
+    and "const providerActuallyChanged = providerId !== llmFormProvider;" in _js
+    and "applyLLMApiKeyState(providerId, providerActuallyChanged);" in _js
+    and "if (clearInput !== false) apiKeyInput.value = '';" in _js
+    and "if (_llmKeyInput) _llmKeyInput.value = '';" in _js
+    and "status.provider === providerId" in _js,
+    None)
+_js_test_block = _js[_js.find("function testLLMConnection"):] if "function testLLMConnection" in _js else ""
+chk("I 前端测试连接超时已放宽到 120s",
+    "timeout: 120000" in _js_test_block.split("function loadLMStudioLocalModels")[0],
+    None)
+
+# J. 冷 worker 同步到新配置时清掉旧缓存/旧熔断器
+j = run_case("J 冷 worker 配置变化后清缓存与熔断器", r'''
+import ai_engine, ai_client
+import blueprints.ai as bai
+import server
+# 模拟本 worker 里残留着上一份旧配置、旧缓存和已经打满 5 次的旧熔断器
+ai_engine.LLM["provider"] = "doubao"
+ai_engine.LLM["model"] = "old-retired-model"
+ai_engine.LLM["api_key"] = ai_engine.encrypt_api_key("sk-old-key")
+ai_client._llm_cache.put("stale-cache-key", "old answer")
+b = ai_client._breaker_for("doubao", "old-retired-model")
+for _ in range(5):
+    b.record_failure()
+print("J_CACHE_BEFORE=" + str(ai_client._llm_cache.stats["size"]))
+print("J_BREAKERS_BEFORE=" + str(len(ai_client._breakers)))
+with app.test_request_context("/"):
+    bai._ensure_llm_applied()
+print("J_CACHE_AFTER=" + str(ai_client._llm_cache.stats["size"]))
+print("J_BREAKERS_AFTER=" + str(len(ai_client._breakers)))
+print("J_PLAIN=" + ai_engine.decrypt_api_key(ai_engine.LLM.get("api_key") or ""))
+''')
+chk("J 冷 worker 同步新配置同时清空旧缓存和旧熔断器",
+    j.get("J_CACHE_BEFORE") == "1" and j.get("J_BREAKERS_BEFORE") == "1"
+    and j.get("J_CACHE_AFTER") == "0" and j.get("J_BREAKERS_AFTER") == "0"
+    and j.get("J_PLAIN") == KEY,
+    {k: j.get(k) for k in ("J_CACHE_BEFORE", "J_BREAKERS_BEFORE", "J_CACHE_AFTER", "J_BREAKERS_AFTER", "J_PLAIN")})
+
+# K. 配置落盘失败时不能谎报成功
+k = run_case("K 配置落盘失败明确报错", r'''
+import blueprints.ai as bai
+bai._save_llm_config = lambda cfg: False
+resp = c.post("/api/ai/llm/configure", json={
+    "provider": "doubao", "api_key": "", "model": %r,
+    "consent_cloud": True, "timeout": 15,
+})
+r = resp.get_json() or {}
+print("K_STATUS=" + str(resp.status_code))
+print("K_SUCCESS=" + str(bool(r.get("success"))))
+print("K_MSG=" + str(r.get("message") or ""))
+''' % MODEL)
+chk("K 配置写入数据库失败时返回 500 且提示保存失败",
+    k.get("K_STATUS") == "500" and k.get("K_SUCCESS") == "False"
+    and "保存失败" in (k.get("K_MSG") or ""),
+    {x: k.get(x) for x in ("K_STATUS", "K_SUCCESS", "K_MSG")})
 
 print("\nRESULTS: %d passed, %d failed" % (len(PASSED), len(FAILED)))
 sys.exit(0 if not FAILED else 1)
