@@ -196,6 +196,15 @@ def fake_urlopen(req, timeout=None):
         return _Resp(json.dumps({"models": [{"name": "kimi-k3"}, {"name": "kimi-k2"}]}).encode())
     if "/empty/" in url:
         return _Resp(json.dumps({}).encode())
+    if "/alltimeout/" in url:
+        if url.rstrip("/").endswith("/models"):
+            return _Resp(json.dumps({"data": [{"id": "slow-a"}, {"id": "slow-b"}]}).encode())
+        raise urllib.error.URLError("timed out")
+    if "/html200/" in url:
+        if url.rstrip("/").endswith("/models"):
+            return _Resp(json.dumps({"data": [{"id": "html-login-model"}]}).encode())
+        # 网关/captive 门户返回 HTTP 200 的登录页：不能误判成模型可用
+        return _Resp(b"<html><body>Please login</body></html>")
     if "/flaky/" in url:
         if url.rstrip("/").endswith("/models"):
             return _Resp(json.dumps({"data": [{"id": "fast-ok"}, {"id": "dead-404"},
@@ -335,6 +344,27 @@ chk("D17 探测超时/未知的模型保留；HTTP 404 与 200 正文 error 的�
     and d_flaky.get("all_models") == ["fast-ok", "dead-404", "body-err", "slow-timeout"],
     d_flaky)
 
+# 整批探测都是超时/网络异常：没有任何可用性结论，不能冒充“已实测”或隐藏任何模型
+d_to = post_models({"provider": "custom", "api_url": "https://api.example.com/alltimeout/v1/chat/completions",
+                    "api_key": "sk-x"}).get_json()
+chk("D19 全部探测超时：原样保留清单、不标已实测、不隐藏，并说明可用性未确认",
+    d_to.get("success") is True
+    and d_to.get("models") == ["slow-a", "slow-b"]
+    and d_to.get("availability_filtered") is False
+    and d_to.get("probe_inconclusive") is True
+    and d_to.get("hidden_unavailable_count") == 0
+    and "未逐个确认" in (d_to.get("message") or ""), d_to)
+
+# 网关返回 200 HTML 登录页：不是有效模型响应，必须按「探测无结论」处理而不是标已实测可用
+d_html = post_models({"provider": "custom", "api_url": "https://api.example.com/html200/v1/chat/completions",
+                      "api_key": "sk-x"}).get_json()
+chk("D20 探测返回 HTTP 200 网页/无 choices JSON：不冒充可用，按未确认处理并保留清单",
+    d_html.get("success") is True
+    and d_html.get("models") == ["html-login-model"]
+    and d_html.get("availability_filtered") is False
+    and d_html.get("probe_inconclusive") is True
+    and "未逐个确认" in (d_html.get("message") or ""), d_html)
+
 # SSRF：恢复真实白名单再打一次元数据地址
 ai_bp._is_safe_url = _orig_safe
 r_ssrf = post_models({"provider": "openai", "api_url": "http://169.254.169.254/v1/chat/completions"})
@@ -383,6 +413,9 @@ chk("F10 获取清单成功但原选中模型不在可用清单时自动改选�
 chk("F11 移除自定义模型兼容特殊字符（不用 querySelector 拼 value）",
     "Array.from(modelSelect.options).find(o => o.value === modelName)" in appjs
     and 'modelSelect.querySelector(`option[value="${modelName}"]`)' not in appjs)
+chk("F12 全部探测未确认时前端不写「已实测」，而是说明可用性未确认",
+    "const probeUnconfirmed = res.probe_inconclusive === true;" in appjs
+    and "可用性未确认（探测超时，已保留全部） " in appjs)
 
 urllib.request.urlopen = _orig_urlopen
 ai_bp._is_safe_url = _orig_safe

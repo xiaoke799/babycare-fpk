@@ -9344,9 +9344,12 @@ function fetchLLMModels() {
             // 否则界面上还停在一个点了就 404 的模型。
             const switchedFrom = (prevModel && pick && prevModel !== pick) ? prevModel : '';
             if (hint) {
+                const probeUnconfirmed = res.probe_inconclusive === true;
                 hint.textContent = (switchedFrom
                         ? '原模型 ' + switchedFrom + ' 不在可用清单，已改选 ' + pick + '；' : '')
-                    + (res.availability_filtered ? '已实测可用 ' : '厂商清单 ') + models.length + ' 个'
+                    + (res.availability_filtered ? '已实测可用 '
+                        : (probeUnconfirmed ? '可用性未确认（探测超时，已保留全部） ' : '厂商清单 '))
+                    + models.length + ' 个'
                     + ((res.hidden_unavailable_count || res.filtered_count)
                         ? '（已隐藏 ' + (res.hidden_unavailable_count || 0) + ' 个不可用/未开通模型'
                           + (res.filtered_count ? '，另滤掉 ' + res.filtered_count + ' 个非对话模型' : '') + '）'

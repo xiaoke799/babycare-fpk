@@ -294,6 +294,7 @@ def ai_chat():
             return jsonify({'success': False, 'message': et_err}), 400
         enable_tools = bool(enable_tools)
         max_tool_rounds = _safe_max_tool_rounds(data.get('max_tool_rounds', 5))
+        _ensure_llm_applied()
         db = get_db() if baby_id else None
 
         # 有宝宝时：保存历史 + 多轮对话
@@ -303,9 +304,6 @@ def ai_chat():
                 LLM, PROVIDER_TEMPLATES,
                 _get_baby_context as _build_baby_ctx,
             )
-
-            # 多 worker 部署下同步持久化配置到当前进程
-            _ensure_llm_applied()
 
             # 保存用户消息
             try:
@@ -481,7 +479,6 @@ def ai_chat():
         # 以前这里直接回规则引擎，等于「没选宝宝就自动降级成固定话术」。聊天输入
         # 既然定位成纯 AI，就不该留着这种暗门。
         from ai_engine import LLM, llm_usability, get_last_llm_error
-        _ensure_llm_applied()
         usable, why, need_cfg = llm_usability()
         if not usable:
             return jsonify(_ai_chat_payload(None, used=False, available=False,
@@ -767,6 +764,8 @@ def ai_llm_status():
 def ai_llm_providers():
     """获取内置厂商模板列表（含分组信息）"""
     try:
+        # 多 worker 冷启动：厂商下拉里的自定义模型来自内存 LLM 配置，先同步磁盘配置
+        _ensure_llm_applied()
         from ai_engine import get_provider_templates, get_provider_groups
         return jsonify({
             'success': True,
@@ -863,6 +862,7 @@ def ai_llm_models():
     all_chat_models = list(chat_models)
     availability_filtered = False
     hidden_unavailable_count = 0
+    probe_inconclusive = False
     if chat_models and len(chat_models) <= 60:
         public_models = set()
         if provider == 'opencode-zen':
@@ -872,7 +872,7 @@ def ai_llm_models():
             public_models=public_models)
         # 不能只在 active 非空时才过滤：整批模型都未开通/无权限时 active 为空，
         # 旧逻辑会把整份不可用清单原样返回，界面仍显示「获取到 N 个可用模型」。
-        if active or inactive or unknown:
+        if active or inactive:
             # 只隐藏「明确被判不可用」的；超时/网络异常等 unknown 仍保留，避免误伤慢模型
             keep_set = set(active) | set(unknown)
             filtered = [m for m in all_chat_models if m in keep_set]
@@ -900,6 +900,10 @@ def ai_llm_models():
                     'builtin_models': builtin,
                     'message': msg,
                 })
+        elif unknown:
+            # 整批探测都是超时/网络异常：没有任何结论，不能标成「已实测」，
+            # 原样保留清单并明确告知可用性尚未确认。
+            probe_inconclusive = True
 
     # 记住这份清单：否则用户挑完保存成功，下次打开设置页下拉框里没有它 → 选不中 →
     # 再点一次保存就被换成了第一个选项（`_resolve_model_choice` 已认这份清单）。
@@ -917,6 +921,8 @@ def ai_llm_models():
         _msg = '从厂商获取到 %d 个聊天模型（已实测）' % len(chat_models)
         if hidden_unavailable_count:
             _msg += '，已隐藏 %d 个不可用/未开通' % hidden_unavailable_count
+    elif probe_inconclusive:
+        _msg = '从厂商获取到 %d 个模型（可用性探测超时/异常，已全部保留、未逐个确认）' % len(chat_models)
     elif len(all_chat_models) > 60:
         _msg = '从厂商获取到 %d 个模型（清单较大，未逐个实测可用性）' % len(chat_models)
     else:
@@ -927,6 +933,7 @@ def ai_llm_models():
         'models': chat_models,
         'all_models': all_chat_models,
         'availability_filtered': availability_filtered,
+        'probe_inconclusive': probe_inconclusive,
         'hidden_unavailable_count': hidden_unavailable_count,
         'builtin_models': builtin,
         'count': len(chat_models),
@@ -1181,11 +1188,16 @@ def _probe_chat_model_availability(api_url, headers, models, timeout=8, max_work
         try:
             data = _jsonp.loads(raw.decode('utf-8'))
         except Exception:
-            return None
+            # 200 却返回 HTML（网关登录页/错误页）不能当成模型可用：没有 JSON 结论 → unknown
+            return '__invalid_json__'
         if isinstance(data, dict):
             err = data.get('error')
             if err and not data.get('choices'):
                 return _jsonp.dumps(err, ensure_ascii=False)[:400]
+            if 'choices' not in data:
+                return '__no_choices__'
+        else:
+            return '__invalid_json__'
         return None
 
     def probe(model):
@@ -1522,6 +1534,8 @@ def ai_llm_test():
 @bp.route('/api/ai/ollama/models', methods=['GET'])
 def ai_ollama_models():
     """获取 Ollama 本地已安装的模型列表"""
+    # 多 worker 冷启动：地址来自已保存的 LLM 配置，先同步再读
+    _ensure_llm_applied()
     from ai_engine import LLM, PROVIDER_TEMPLATES
     import urllib.request
     import urllib.parse
@@ -1548,6 +1562,8 @@ def ai_ollama_models():
 @bp.route('/api/ai/lmstudio/models', methods=['GET'])
 def ai_lmstudio_models():
     """获取 LM Studio 本地已加载的模型列表"""
+    # 多 worker 冷启动：地址来自已保存的 LLM 配置，先同步再读
+    _ensure_llm_applied()
     from ai_engine import get_lmstudio_models
     ok, result = get_lmstudio_models()
     if ok:

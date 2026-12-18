@@ -18,6 +18,7 @@
   I. 前端「测试连接」单独放宽超时到 120s（后端逐个实测模型可能超过默认 30s）
   J. 冷 worker 同步到新配置时，同时清掉旧回答缓存与旧模型的熔断器
   K. 配置写入数据库失败时明确返回保存失败，不谎报「配置已更新」
+  L. 冷 worker 打开设置页拉厂商列表也能看到用户自定义模型（先同步磁盘配置）
 """
 import os
 import re
@@ -77,6 +78,7 @@ a = run_case("A 保存配置", r'''
 r = c.post("/api/ai/llm/configure", json={
     "provider": "doubao", "api_key": %r, "model": %r,
     "fallback_models": [%r],
+    "custom_models": ["my-custom-model"],
     "consent_cloud": True, "timeout": 15,
 }).get_json() or {}
 print("CFG_OK=" + str(bool(r.get("success"))))
@@ -98,6 +100,24 @@ print("M_MSG=" + str(r.get("message") or ""))
 chk("B 冷 worker 获取模型能用已保存 Key",
     b.get("M_SUCCESS") == "True" and MODEL in (b.get("M_MODELS") or ""),
     {k: b.get(k) for k in ("M_SUCCESS", "M_MSG")})
+
+# L. 冷 worker 打开设置页拉厂商列表：必须看得到已保存的自定义模型
+l = run_case("L 冷 worker 厂商模板含已保存自定义模型", r'''
+r = c.get("/api/ai/llm/providers").get_json() or {}
+tpl = (r.get("providers") or {}).get("doubao") or {}
+print("L_HAS_CUSTOM=" + str("my-custom-model" in (tpl.get("models") or [])))
+''')
+chk("L 冷 worker 未先查状态也能在厂商模板里看到自定义模型",
+    l.get("L_HAS_CUSTOM") == "True", l.get("L_HAS_CUSTOM"))
+try:
+    _ai_src = open(os.path.join(BACKEND, "blueprints", "ai.py"), encoding="utf-8").read()
+except Exception:
+    _ai_src = ""
+chk("L2 本地模型列表接口（Ollama/LM Studio）也先同步已保存配置",
+    "def ai_ollama_models():" in _ai_src and "def ai_lmstudio_models():" in _ai_src
+    and _ai_src.find("_ensure_llm_applied()", _ai_src.find("def ai_ollama_models():")) != -1
+    and _ai_src.find("_ensure_llm_applied()", _ai_src.find("def ai_lmstudio_models():")) != -1,
+    None)
 
 # C. 新进程直接保存设置，api_key 留空（前端固定发空串）
 c_out = run_case("C 冷 worker 保存设置（留空 Key）", r'''
