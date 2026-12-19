@@ -6,6 +6,12 @@
 app.tgz
 .build_temp/
 
+# CI/CD 产物与本地工具缓存
+dist/
+.tools/
+ci-artifacts/
+release-assets/
+
 # Python
 __pycache__/
 *.py[cod]

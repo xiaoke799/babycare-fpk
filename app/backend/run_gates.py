@@ -13,17 +13,27 @@
     python app/backend/run_gates.py --only sweep,ui_contrast
     python app/backend/run_gates.py --jobs 4       # 并行（默认串行）
     python app/backend/run_gates.py --report /tmp/gates.txt
+    python app/backend/run_gates.py --report-json /tmp/gates.json
+    python app/backend/run_gates.py --log-dir /tmp/gate-logs
+    python app/backend/run_gates.py --fail-on-skip # 有 SKIP 也判失败（CI 用）
 
 约定：
     - 门禁 = app/backend/verify_*.py，退出码 0 通过、非 0 红。
-    - 退出码 77 视为 SKIP（本机缺 node / 缺可选依赖），不计红但要单独列出来，
-      免得「悄悄跳过」变成常态。
+    - 退出码 77 视为 SKIP（本机缺 node / 缺可选依赖），默认不计红但要单独列出来，
+      免得「悄悄跳过」变成常态；CI 在浏览器/Node 已就绪的环境用 --fail-on-skip
+      把 SKIP 也拦下，防止「环境变了导致假绿」。
     - 每条默认 300s 上限；确实要跑很久的（全路由穷举）用 --timeout 或
       在 SLOW_GATES 里单独给预算。
+    - 每条门禁都在独立的数据沙箱里执行（并行时互不抢库/配置）；这是 CI 结果
+      可重复的前提，不能让 --jobs 4 的执行顺序改变某条门禁的红绿。
 """
 import argparse
 import concurrent.futures
+import datetime
+import json
 import os
+import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -53,26 +63,32 @@ def is_writable(path):
         return False
 
 
-def gate_env():
-    """给每条门禁准备一份干净的运行环境。
+def gate_env(name=''):
+    """给每条门禁准备一份干净的运行环境，返回 (env, 需清理的临时目录或 None)。
 
     为什么要管：应用默认把数据/配置放在 /var/apps/babycare-fpk 下（飞牛 NAS 的
     目录约定），非 root 的机器（开发机、CI 容器、云主机）根本建不了这个目录，
     于是所有走 init_db 的门禁在 Linux 上一律 PermissionError 全红——红的不是
     代码，是没权限。门禁本来就该自带数据目录，不依赖机器上恰好有什么。
+
+    2026-12-19 CI 加固：旧实现用 runner 进程 PID 拼沙箱路径，同一进程里并发
+    跑的 100 多条门禁共用同一份 BABYCARE_DATA_DIR / DB 路径，只要两条门禁同时
+    建库或改名文件就会互相污染。现在每条门禁独享一个临时目录，结束后清掉。
     """
     env = dict(os.environ)
     env.setdefault('PYTHONIOENCODING', 'utf-8')
-    if not (env.get('BABYCARE_DATA_DIR') and is_writable(env['BABYCARE_DATA_DIR'])):
-        sandbox = os.path.join(tempfile.gettempdir(), 'babycare-gates',
-                               str(os.getpid()))
-        os.makedirs(sandbox, exist_ok=True)
-        env['BABYCARE_DATA_DIR'] = os.path.join(sandbox, 'var')
-        env['BABYCARE_CONFIG_DIR'] = os.path.join(sandbox, 'etc')
-        env['BABYCARE_DB_PATH'] = os.path.join(sandbox, 'var', 'babycare.db')
-        os.makedirs(env['BABYCARE_DATA_DIR'], exist_ok=True)
-        os.makedirs(env['BABYCARE_CONFIG_DIR'], exist_ok=True)
-    return env
+    if env.get('BABYCARE_DATA_DIR') and is_writable(env['BABYCARE_DATA_DIR']):
+        return env, None
+    base = os.path.join(tempfile.gettempdir(), 'babycare-gates')
+    os.makedirs(base, exist_ok=True)
+    safe = re.sub(r'[^A-Za-z0-9_.-]+', '_', name or 'gate')[:80]
+    sandbox = tempfile.mkdtemp(prefix=safe + '-', dir=base)
+    env['BABYCARE_DATA_DIR'] = os.path.join(sandbox, 'var')
+    env['BABYCARE_CONFIG_DIR'] = os.path.join(sandbox, 'etc')
+    env['BABYCARE_DB_PATH'] = os.path.join(sandbox, 'var', 'babycare.db')
+    os.makedirs(env['BABYCARE_DATA_DIR'], exist_ok=True)
+    os.makedirs(env['BABYCARE_CONFIG_DIR'], exist_ok=True)
+    return env, sandbox
 
 
 def discover():
@@ -86,6 +102,7 @@ def discover():
 def run_one(name, timeout):
     path = os.path.join(GATE_DIR, name)
     started = time.time()
+    env, sandbox = gate_env(name)
     try:
         proc = subprocess.run(
             [sys.executable, path],
@@ -95,13 +112,77 @@ def run_one(name, timeout):
             timeout=timeout,
             encoding='utf-8',
             errors='replace',
-            env=gate_env(),
+            env=env,
         )
         return name, proc.returncode, (proc.stdout or '') + (proc.stderr or ''), time.time() - started
     except subprocess.TimeoutExpired:
         return name, -99, 'TIMEOUT after %ss' % timeout, time.time() - started
     except Exception as exc:  # noqa: BLE001 - 跑器本身不能因为单条门禁炸掉
         return name, -98, repr(exc), time.time() - started
+    finally:
+        if sandbox:
+            shutil.rmtree(sandbox, ignore_errors=True)
+
+
+def _status_for(code):
+    if code == 0:
+        return 'pass'
+    if code == SKIP_CODE:
+        return 'skip'
+    if code == -99:
+        return 'timeout'
+    return 'fail'
+
+
+def _safe_log_name(name):
+    return re.sub(r'[^A-Za-z0-9_.-]+', '_', name)
+
+
+def _write_outputs(args, results, started_wall, started_mono, bad, skipped):
+    duration = round(time.time() - started_mono, 2)
+    gates = []
+    for name, code, out, cost in results:
+        status = _status_for(code)
+        item = {
+            'name': name,
+            'status': status,
+            'returncode': code,
+            'duration_sec': round(cost, 2),
+        }
+        if status != 'pass':
+            item['first_error'] = first_error(out)
+            if status == 'skip':
+                item['reason'] = tail(out, count=2)[0] if tail(out) else ''
+        gates.append(item)
+
+    if args.log_dir:
+        os.makedirs(args.log_dir, exist_ok=True)
+        for name, code, out, cost in results:
+            if code == 0:
+                continue
+            # 失败/超时/SKIP 的完整输出留给 CI artifact；通过的日志没必要占空间。
+            log_path = os.path.join(args.log_dir, _safe_log_name(name) + '.log')
+            with open(log_path, 'w', encoding='utf-8') as fh:
+                fh.write('status=%s rc=%s duration=%.2fs\n' % (_status_for(code), code, cost))
+                fh.write(out or '')
+
+    if args.report_json:
+        os.makedirs(os.path.dirname(os.path.abspath(args.report_json)), exist_ok=True)
+        payload = {
+            'schema': 1,
+            'started_at': started_wall,
+            'duration_sec': duration,
+            'jobs': args.jobs,
+            'fail_on_skip': bool(args.fail_on_skip),
+            'total': len(results),
+            'passed': len(results) - len(bad) - len(skipped),
+            'failed': len(bad),
+            'skipped': len(skipped),
+            'gates': gates,
+        }
+        with open(args.report_json, 'w', encoding='utf-8') as fh:
+            json.dump(payload, fh, ensure_ascii=False, indent=2)
+            fh.write('\n')
 
 
 def main():
@@ -111,6 +192,10 @@ def main():
     parser.add_argument('--jobs', type=int, default=1, help='并行度，默认 1（串行）')
     parser.add_argument('--timeout', type=int, default=0, help='覆盖默认单条上限（秒）')
     parser.add_argument('--report', default='', help='把汇总写到文件')
+    parser.add_argument('--report-json', default='', help='把结构化汇总写到 JSON 文件')
+    parser.add_argument('--log-dir', default='', help='把非通过门禁的完整输出写到目录')
+    parser.add_argument('--fail-on-skip', action='store_true',
+                        help='出现 SKIP 也返回非零（CI 完整环境用）')
     args = parser.parse_args()
 
     gates = discover()
@@ -131,7 +216,8 @@ def main():
     print('=' * 78)
 
     results = []
-    started = time.time()
+    started_mono = time.time()
+    started_wall = datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat()
 
     def budget(name):
         return args.timeout or SLOW_GATES.get(name.replace('.py', ''), DEFAULT_TIMEOUT)
@@ -160,7 +246,7 @@ def main():
     summary = [
         '=' * 78,
         'total=%d pass=%d fail=%d skip=%d  wall=%.1fs'
-        % (len(results), len(results) - len(bad) - len(skipped), len(bad), len(skipped), time.time() - started),
+        % (len(results), len(results) - len(bad) - len(skipped), len(bad), len(skipped), time.time() - started_mono),
     ]
     if bad:
         summary.append('FAILS:')
@@ -168,6 +254,8 @@ def main():
     else:
         summary.append('FAILS: none')
     summary.append('SKIPS: ' + (', '.join(r[0] for r in skipped) if skipped else 'none'))
+    if args.fail_on_skip and skipped:
+        summary.append('STRICT: --fail-on-skip 已启用，%d 条 SKIP 视为失败（环境不完整，不允许假绿）' % len(skipped))
     text = '\n'.join(summary)
     print('\n' + text, flush=True)
 
@@ -175,7 +263,8 @@ def main():
         os.makedirs(os.path.dirname(os.path.abspath(args.report)), exist_ok=True)
         with open(args.report, 'w', encoding='utf-8') as fh:
             fh.write(text + '\n')
-    return 1 if bad else 0
+    _write_outputs(args, results, started_wall, started_mono, bad, skipped)
+    return 1 if (bad or (args.fail_on_skip and skipped)) else 0
 
 
 def flag_for(code):

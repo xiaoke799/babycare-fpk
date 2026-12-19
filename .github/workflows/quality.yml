@@ -1,0 +1,119 @@
+name: Quality
+
+on:
+  workflow_call:
+    inputs:
+      fail-on-skip:
+        description: 任何门禁 SKIP 都判失败（完整 CI 环境用）
+        required: false
+        type: boolean
+        default: true
+      ref:
+        description: 要检出的 commit/tag；留空用触发时的 github.sha
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  sweep:
+    name: 静态检查与同类排查
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref != '' && inputs.ref || github.sha }}
+          fetch-depth: 1
+
+      - name: 安装 Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: scripts/ci/requirements.txt
+
+      - name: 安装 Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+
+      - name: 安装 CI 工具依赖
+        run: python -m pip install --disable-pip-version-check -r scripts/ci/requirements.txt
+
+      - name: 静态检查、工作流校验、同类问题排查
+        run: python scripts/ci/quality.py --phase static --output-dir ci-artifacts
+
+      - name: 上传静态检查结果
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: static-report
+          path: ci-artifacts/
+          retention-days: 7
+          if-no-files-found: ignore
+
+  gates:
+    name: 全量质量门禁
+    needs: sweep
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref != '' && inputs.ref || github.sha }}
+          fetch-depth: 1
+
+      - name: 安装 Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+          cache: pip
+          cache-dependency-path: |
+            app/backend/requirements.txt
+            scripts/ci/requirements.txt
+
+      - name: 安装 Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '22'
+
+      - name: 安装应用依赖
+        run: python -m pip install --disable-pip-version-check -r app/backend/requirements.txt
+
+      - name: 确认 Chromium 浏览器可用
+        run: |
+          set -euo pipefail
+          if ! command -v google-chrome >/dev/null 2>&1 && \
+             ! command -v google-chrome-stable >/dev/null 2>&1 && \
+             ! command -v chromium >/dev/null 2>&1 && \
+             ! command -v chromium-browser >/dev/null 2>&1; then
+            echo "::error::未找到 Chromium 系浏览器，渲染类门禁会被 SKIP；拒绝假绿。"
+            echo "请检查 runner 镜像或在 workflow 中显式安装浏览器。"
+            exit 1
+          fi
+          echo "Browser: $(command -v google-chrome || command -v google-chrome-stable || command -v chromium || command -v chromium-browser)"
+
+      - name: 全量门禁（每条独立数据沙箱）
+        env:
+          FAIL_ON_SKIP: ${{ inputs.fail-on-skip == true && '1' || '0' }}
+        run: |
+          set -euo pipefail
+          args=(--phase gates --jobs 4 --output-dir ci-artifacts)
+          if [ "$FAIL_ON_SKIP" = "1" ]; then
+            args+=(--fail-on-skip)
+          fi
+          python scripts/ci/quality.py "${args[@]}"
+
+      - name: 上传门禁报告与失败日志
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: gates-report
+          path: ci-artifacts/
+          retention-days: 14
+          if-no-files-found: ignore

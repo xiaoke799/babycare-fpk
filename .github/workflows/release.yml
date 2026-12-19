@@ -1,0 +1,185 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 已存在的发布 tag（必须等于 manifest.version，如 v0.0.10）
+        required: true
+        type: string
+
+concurrency:
+  group: release-${{ github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  prepare:
+    name: 校验发布版本
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - name: 检出 tag 提交
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+          fetch-depth: 0
+
+      - name: 校验 tag 与 manifest 版本一致
+        id: meta
+        env:
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          TAG="${INPUT_TAG:-$REF_NAME}"
+          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::发布 tag 必须形如 vX.Y.Z，当前：$TAG"
+            exit 1
+          fi
+          VERSION="$(awk -F= '/^[[:space:]]*version[[:space:]]*=/{gsub(/[[:space:]]/,"",$2); print $2; exit}' manifest)"
+          if [ "v$VERSION" != "$TAG" ]; then
+            echo "::error::tag $TAG 与 manifest.version=$VERSION 不一致；请先统一版本再发布"
+            exit 1
+          fi
+          git rev-parse --verify "${TAG}^{commit}" >/dev/null
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "发布版本确认：$TAG（manifest=$VERSION，commit=$(git rev-parse --short=12 "${TAG}^{commit}")）"
+
+  quality:
+    name: 质量门禁
+    needs: prepare
+    uses: ./.github/workflows/quality.yml
+    with:
+      fail-on-skip: true
+      ref: ${{ needs.prepare.outputs.tag }}
+
+  release:
+    name: 签名构建并发布 GitHub Release
+    needs: [prepare, quality]
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: 检出发布 tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
+          fetch-depth: 0
+
+      - name: 安装 Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: 缓存固定版本 fnpack
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: .tools/fnpack
+          key: fnpack-1.3.4-linux-amd64-v1
+
+      - name: 写入临时签名证书（缺 secret 即失败，不产出未签名发布件）
+        env:
+          FNPACK_CERT_KEY: ${{ secrets.FNPACK_CERT_KEY }}
+          FNPACK_CERT_CRT: ${{ secrets.FNPACK_CERT_CRT }}
+        run: |
+          set -euo pipefail
+          if [ -z "$FNPACK_CERT_KEY" ] || [ -z "$FNPACK_CERT_CRT" ]; then
+            echo "::error::缺少 secrets.FNPACK_CERT_KEY / secrets.FNPACK_CERT_CRT，无法生成正式签名包"
+            exit 1
+          fi
+          umask 077
+          mkdir -p "$RUNNER_TEMP/fnpack-cert"
+          printf '%s\n' "$FNPACK_CERT_KEY" > "$RUNNER_TEMP/fnpack-cert/developer.key"
+          printf '%s\n' "$FNPACK_CERT_CRT" > "$RUNNER_TEMP/fnpack-cert/developer.crt"
+          chmod 600 "$RUNNER_TEMP/fnpack-cert/developer.key" "$RUNNER_TEMP/fnpack-cert/developer.crt"
+
+      - name: Linux 侧签名构建
+        run: python scripts/ci/build_fpk.py --download-fnpack --out-dir dist \
+          --key "$RUNNER_TEMP/fnpack-cert/developer.key" \
+          --cert "$RUNNER_TEMP/fnpack-cert/developer.crt"
+
+      - name: 独立验收签名包与 SHA-256
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          python scripts/ci/verify_fpk.py dist/babycare-fpk.fpk --expect signed --expected-version "$VERSION"
+          cd dist
+          sha256sum -c "babycare-fpk-${VERSION}.fpk.sha256"
+
+      - name: 清理临时证书
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/fnpack-cert"
+
+      - name: 保留构建产物
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-fpk-v${{ needs.prepare.outputs.version }}
+          path: dist/
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: 生成 Release Notes
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          PREV="$(git describe --tags --abbrev=0 "${TAG}^" 2>/dev/null || true)"
+          SHA="$(awk '{print $1}' "dist/babycare-fpk-${VERSION}.fpk.sha256")"
+          {
+            echo "## 育儿宝 v${VERSION}（fnOS 应用包）"
+            echo
+            echo "- 版本：\`${VERSION}\`"
+            echo "- 提交：\`$(git rev-parse --short=12 "${TAG}^{commit}")\`"
+            echo "- 构建：Linux 侧 fnpack 1.3.4 签名构建（fnOS 开发者证书）"
+            echo "- SHA-256：\`${SHA}\`"
+            echo
+            echo "### 安装"
+            echo
+            echo "下载 \`babycare-fpk-${VERSION}.fpk\`，在飞牛 NAS 应用中心手动安装。覆盖安装保留数据；卸载时只有勾选删除应用数据才会清除 API Key 等配置。"
+            if [ -n "$PREV" ]; then
+              echo
+              echo "### 变更（${PREV}..${TAG}）"
+              echo
+              git log --pretty='- %s' "${PREV}..${TAG}"
+            else
+              echo
+              echo "### 变更"
+              echo
+              git log --pretty='- %s' -20 "${TAG}"
+            fi
+          } > dist/RELEASE_NOTES.md
+          cat dist/RELEASE_NOTES.md
+
+      - name: 发布 GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          ASSETS=(
+            "dist/babycare-fpk-${VERSION}.fpk"
+            "dist/babycare-fpk-${VERSION}.fpk.sha256"
+            "dist/babycare-fpk.fpk"
+            "dist/babycare-fpk.fpk.sha256"
+            "dist/build-info.json"
+          )
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber "${ASSETS[@]}"
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" \
+              --title "育儿宝 v${VERSION}" --notes-file dist/RELEASE_NOTES.md
+          else
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag \
+              --title "育儿宝 v${VERSION}" --notes-file dist/RELEASE_NOTES.md "${ASSETS[@]}"
+          fi

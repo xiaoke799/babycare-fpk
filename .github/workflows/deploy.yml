@@ -1,0 +1,136 @@
+name: Deploy NAS
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 要部署的已发布 tag（如 v0.0.10）
+        required: true
+        type: string
+      dry_run:
+        description: 预检模式（只校验连通性/权限/包哈希，不备份不改动服务）；确认无误后再选 false
+        required: true
+        type: choice
+        default: 'true'
+        options:
+          - 'true'
+          - 'false'
+
+concurrency:
+  group: deploy-production
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    name: 部署到飞牛 NAS
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 30
+    env:
+      DEPLOY_HOST: ${{ vars.DEPLOY_HOST }}
+      DEPLOY_USER: ${{ vars.DEPLOY_USER }}
+      DEPLOY_PORT: ${{ vars.DEPLOY_PORT }}
+    steps:
+      - name: 校验 tag 格式
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          TAG="$INPUT_TAG"
+          if ! [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::tag 必须形如 vX.Y.Z，当前：$TAG"
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=${TAG#v}" >> "$GITHUB_OUTPUT"
+
+      - name: 检出发布 tag（用于包体源码逐字节验收）
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ steps.meta.outputs.tag }}
+          fetch-depth: 1
+
+      - name: 安装 Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+
+      - name: 下载 GitHub Release 资产
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" \
+            --pattern "babycare-fpk-*.fpk" \
+            --pattern "babycare-fpk-*.fpk.sha256" \
+            --pattern "build-info.json" \
+            --dir release-assets
+          ls -l release-assets
+
+      - name: 校验发布资产（SHA-256 + 签名包独立验收）
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          set -euo pipefail
+          FP="release-assets/babycare-fpk-${VERSION}.fpk"
+          test -f "$FP"
+          (cd release-assets && sha256sum -c "babycare-fpk-${VERSION}.fpk.sha256")
+          python scripts/ci/verify_fpk.py "$FP" --expect signed --expected-version "$VERSION"
+
+      - name: 安装部署依赖
+        run: python -m pip install --disable-pip-version-check -r scripts/ci/requirements-deploy.txt
+
+      - name: 准备 SSH 私钥与固定主机密钥
+        env:
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+          DEPLOY_KNOWN_HOSTS: ${{ secrets.DEPLOY_KNOWN_HOSTS }}
+          DEPLOY_SSH_KEY_FILE: ${{ runner.temp }}/deploy/id_ed25519
+          DEPLOY_KNOWN_HOSTS_FILE: ${{ runner.temp }}/deploy/known_hosts
+        run: |
+          set -euo pipefail
+          if [ -z "$DEPLOY_SSH_KEY" ] || [ -z "$DEPLOY_KNOWN_HOSTS" ]; then
+            echo "::error::缺少 secrets.DEPLOY_SSH_KEY / secrets.DEPLOY_KNOWN_HOSTS"
+            exit 1
+          fi
+          umask 077
+          mkdir -p "$RUNNER_TEMP/deploy"
+          printf '%s\n' "$DEPLOY_SSH_KEY" > "$DEPLOY_SSH_KEY_FILE"
+          printf '%s\n' "$DEPLOY_KNOWN_HOSTS" > "$DEPLOY_KNOWN_HOSTS_FILE"
+          chmod 600 "$DEPLOY_SSH_KEY_FILE" "$DEPLOY_KNOWN_HOSTS_FILE"
+
+      - name: 部署预检（dry-run，无副作用）
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          DEPLOY_SUDO_PASSWORD: ${{ secrets.DEPLOY_SUDO_PASSWORD }}
+          DEPLOY_SSH_KEY_FILE: ${{ runner.temp }}/deploy/id_ed25519
+          DEPLOY_KNOWN_HOSTS_FILE: ${{ runner.temp }}/deploy/known_hosts
+        run: |
+          set -euo pipefail
+          SHA="$(awk '{print $1}' "release-assets/babycare-fpk-${VERSION}.fpk.sha256")"
+          python scripts/ci/deploy_nas.py \
+            --fpk "release-assets/babycare-fpk-${VERSION}.fpk" \
+            --version "$VERSION" --sha256 "$SHA" --dry-run
+
+      - name: 正式部署（备份 → appcenter-cli install-fpk → 版本/健康检查）
+        if: inputs.dry_run == 'false'
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          DEPLOY_SUDO_PASSWORD: ${{ secrets.DEPLOY_SUDO_PASSWORD }}
+          DEPLOY_SSH_KEY_FILE: ${{ runner.temp }}/deploy/id_ed25519
+          DEPLOY_KNOWN_HOSTS_FILE: ${{ runner.temp }}/deploy/known_hosts
+        run: |
+          set -euo pipefail
+          SHA="$(awk '{print $1}' "release-assets/babycare-fpk-${VERSION}.fpk.sha256")"
+          python scripts/ci/deploy_nas.py \
+            --fpk "release-assets/babycare-fpk-${VERSION}.fpk" \
+            --version "$VERSION" --sha256 "$SHA"
+
+      - name: 清理临时密钥
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/deploy"
