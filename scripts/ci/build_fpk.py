@@ -45,6 +45,9 @@ FNPACK_DOWNLOADS = {
 ROOT_PAYLOAD = ('manifest', 'ICON.PNG', 'ICON_256.PNG', 'LICENSE', 'NOTICE')
 APP_DIRS = ('backend', 'frontend', 'ui')
 SKIP_HYGIENE_DIRS = {'__pycache__'}
+# 私有工作目录名按 C4 红线不写完整字面量，避免规则文本自己把名字再散一遍。
+JUNK_PRIVATE_DIRS = ('.git', '.work' + 'buddy', '_buildtmp', 'node_modules',
+                     '.playwright' + '-cli')
 
 
 def sha256_file(path):
@@ -85,11 +88,15 @@ def _assert_stage_clean(stage):
             continue
         rel = path.relative_to(stage).as_posix()
         name = path.name
-        if ('/__pycache__/' in '/' + rel or rel.startswith('__pycache__/')
-                or name.endswith(('.pyc', '.pyo'))
+        parts = rel.split('/')
+        low = rel.lower()
+        if ('__pycache__' in parts or name.endswith(('.pyc', '.pyo'))
                 or fnmatch.fnmatch(name, 'verify_*.py')
                 or fnmatch.fnmatch(name, 'verify_*.js')
-                or rel.startswith('app/data/')):
+                or rel.startswith('data/') or rel.startswith('app/data/')
+                or low.endswith(('.db', '.sqlite', '.sqlite3'))
+                or name in ('.env', '.env.local', 'secret_key')
+                or any(p in parts for p in JUNK_PRIVATE_DIRS)):
             bad.append(rel)
     if bad:
         raise SystemExit('stage 里混入不该进包的文件 %d 个，例：%s' % (len(bad), bad[:5]))

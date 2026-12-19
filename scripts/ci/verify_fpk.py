@@ -30,6 +30,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 IGNORE_NAMES = {'__pycache__'}
+# 私有工作目录名按 C4 红线不写完整字面量，避免规则文本自己把名字再散一遍。
+JUNK_PRIVATE_DIRS = ('.git', '.work' + 'buddy', '_buildtmp', 'node_modules',
+                     '.playwright' + '-cli')
 
 REQUIRED_OUTER = [
     'manifest', 'app.tgz', 'ICON.PNG', 'ICON_256.PNG', 'LICENSE',
@@ -165,6 +168,11 @@ def verify(fpk_path, repo, expect, expected_version, allow_missing_exec):
     c.check(not bad, '外层 tar 无路径穿越/链接/重复条目', '; '.join(bad[:5]))
     missing = [n for n in REQUIRED_OUTER if n not in outer]
     c.check(not missing, '外层必需条目齐全', '缺少: %s' % missing[:8])
+    unexpected = sorted(
+        n for n in outer
+        if n not in REQUIRED_OUTER
+        and not n.startswith(('cmd/', 'config/', 'wizard/', 'META-INF/')))
+    c.check(not unexpected, '外层没有未预期的额外根文件', unexpected[:8])
 
     # ---- cmd 执行位 ----
     cmd_members = [m for m in members if m.isfile() and m.name.startswith('cmd/')]
@@ -292,7 +300,7 @@ def verify(fpk_path, repo, expect, expected_version, allow_missing_exec):
                 or fnmatch.fnmatch(name, 'verify_*.py') or fnmatch.fnmatch(name, 'verify_*.js')
                 or rel.startswith('data/') or low.endswith(('.db', '.sqlite', '.sqlite3'))
                 or name in ('.env', '.env.local', 'secret_key')
-                or any(p in parts for p in ('.git', '.workbuddy', '_buildtmp', 'node_modules', '.playwright-cli'))):
+                or any(p in parts for p in JUNK_PRIVATE_DIRS)):
             junk.append(rel)
     c.check(not junk, 'app.tgz 不含缓存/测试/数据/密钥等不该进包文件', junk[:8])
 

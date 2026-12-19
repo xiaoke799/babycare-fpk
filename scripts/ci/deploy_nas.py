@@ -83,9 +83,12 @@ def load_allowed_host_keys(path, host, port):
         lines = Path(path).read_text(encoding='utf-8').splitlines()
     except OSError as exc:
         raise DeployError('无法读取 known_hosts：%s' % exc)
-    names = {host, '[%s]:%d' % (host, port)}
+    # OpenSSH 约定：非默认端口必须在 known_hosts 里写 [host]:port；不能用
+    # 默认 22 端口的裸 host 条目跨端口匹配，否则等于放宽了主机密钥校验。
     if port == 22:
-        names.add(host)
+        names = {host, '[%s]:22' % host}
+    else:
+        names = {'[%s]:%d' % (host, port)}
     for line in lines:
         line = line.strip()
         if not line or line.startswith('#'):

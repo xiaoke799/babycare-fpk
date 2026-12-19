@@ -92,6 +92,8 @@ def check_js_syntax():
 def _walk_uses(value):
     if isinstance(value, dict):
         for k, v in value.items():
+            if k in ('env', 'with'):
+                continue  # 步骤/Job 的 env、with 不是 Action 引用，避免同名键误报
             if k == 'uses' and isinstance(v, str):
                 yield v
             else:
@@ -137,7 +139,7 @@ def check_workflows():
     return len(paths), errors
 
 
-def _write_static_result(out_dir, started, checks, errors, sweep_rc, sweep_out):
+def _write_static_result(out_dir, started, checks, errors, sweep_rc, sweep_out, selftest_out=''):
     payload = {
         'schema': 1,
         'started_at': started,
@@ -149,6 +151,8 @@ def _write_static_result(out_dir, started, checks, errors, sweep_rc, sweep_out):
     (out_dir / 'static.json').write_text(
         json.dumps(payload, ensure_ascii=False, indent=2) + '\n', encoding='utf-8')
     (out_dir / 'class_sweep.log').write_text(sweep_out, encoding='utf-8')
+    if selftest_out:
+        (out_dir / 'ci_selftest.log').write_text(selftest_out, encoding='utf-8')
 
 
 def _elapsed(started_iso):
@@ -166,28 +170,28 @@ def phase_static(out_dir):
     errors = []
     checks = {}
 
-    print('[1/4] Python 语法（AST，不产生 __pycache__）...')
+    print('[1/5] Python 语法（AST，不产生 __pycache__）...')
     py_count, py_errors = check_python_syntax()
     checks['python_files'] = py_count
     checks['python_syntax'] = 'pass' if not py_errors else 'fail'
     print('  Python 文件 %d 个：%s' % (py_count, 'OK' if not py_errors else 'FAIL'))
     errors.extend(py_errors)
 
-    print('[2/4] 前端 JS 语法（node --check）...')
+    print('[2/5] 前端 JS 语法（node --check）...')
     js_count, js_errors = check_js_syntax()
     checks['js_files'] = js_count
     checks['js_syntax'] = 'pass' if not js_errors else 'fail'
     print('  JS 文件 %d 个：%s' % (js_count, 'OK' if not js_errors else 'FAIL'))
     errors.extend(js_errors)
 
-    print('[3/4] CI 工作流 YAML 与 Action 固定 SHA ...')
+    print('[3/5] CI 工作流 YAML 与 Action 固定 SHA ...')
     yaml_count, yaml_errors = check_workflows()
     checks['workflow_files'] = yaml_count
     checks['workflow_config'] = 'pass' if not yaml_errors else 'fail'
     print('  YAML 文件 %d 个：%s' % (yaml_count, 'OK' if not yaml_errors else 'FAIL'))
     errors.extend(yaml_errors)
 
-    print('[4/4] 同类问题全库排查（verify_class_sweep.py）...')
+    print('[4/5] 同类问题全库排查（verify_class_sweep.py）...')
     proc = subprocess.run(
         [sys.executable, 'app/backend/verify_class_sweep.py'],
         cwd=str(ROOT), capture_output=True, text=True, encoding='utf-8', errors='replace',
@@ -196,10 +200,22 @@ def phase_static(out_dir):
     print(sweep_out.rstrip())
     checks['class_sweep'] = 'pass' if proc.returncode == 0 else 'fail'
 
+    print('[5/5] CI 工具自测（scripts/ci/selftest.py）...')
+    proc_self = subprocess.run(
+        [sys.executable, 'scripts/ci/selftest.py'],
+        cwd=str(ROOT), capture_output=True, text=True, encoding='utf-8', errors='replace',
+    )
+    selftest_out = (proc_self.stdout or '') + (proc_self.stderr or '')
+    checks['ci_selftest'] = 'pass' if proc_self.returncode == 0 else 'fail'
+    print('  CI 工具自测：%s' % ('OK' if proc_self.returncode == 0 else 'FAIL'))
+    if proc_self.returncode != 0:
+        tail = [x for x in selftest_out.strip().splitlines() if x][-12:]
+        errors.append('CI 工具自测失败：\n' + '\n'.join(tail))
+
     for err in errors:
         print('  [FAIL] ' + err, file=sys.stderr)
-    _write_static_result(out_dir, started, checks, errors, proc.returncode, sweep_out)
-    return 1 if (errors or proc.returncode != 0) else 0
+    _write_static_result(out_dir, started, checks, errors, proc.returncode, sweep_out, selftest_out)
+    return 1 if (errors or proc.returncode != 0 or proc_self.returncode != 0) else 0
 
 
 def phase_gates(out_dir, jobs, fail_on_skip, only=''):
@@ -241,7 +257,7 @@ def _write_summary(out_dir):
         lines += ['', '### 失败门禁', '']
         for g in failed:
             lines.append('- `%s`（rc=%s）：%s' % (g.get('name'), g.get('returncode'), g.get('first_error') or ''))
-            lines.append('  - 完整日志：`ci-artifacts/logs/%s.log`' % g.get('name'))
+            lines.append('  - 完整日志：`logs/%s.log`' % g.get('name'))
     if skipped:
         lines += ['', '### 跳过门禁', '']
         for g in skipped:

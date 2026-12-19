@@ -14,7 +14,7 @@
 
 | 触发 | 工作流 | 做什么 |
 |---|---|---|
-| 推 `master` / 任意 PR / 手动 | `.github/workflows/ci.yml` + `quality.yml` | 静态检查（Python AST、JS `node --check`、工作流 YAML 与 Action SHA 校验）→ 同类问题排查 → 全量 105+ 门禁（浏览器就绪，`--fail-on-skip`，SKIP 也判红）→ Linux 未签名包构建冒烟 + 包体验收 |
+| 推 `master` / 任意 PR / 手动 | `.github/workflows/ci.yml` + `quality.yml` | 静态检查（Python AST、JS `node --check`、工作流 YAML 与 Action SHA 校验）→ 同类问题排查 → CI 工具自测（打包/验包/部署器边界）→ 全量 105+ 门禁（浏览器就绪，`--fail-on-skip`，SKIP 也判红）→ Linux 未签名包构建冒烟 + 包体验收 |
 | 推送 `vX.Y.Z` tag / 手动指定 tag | `.github/workflows/release.yml` | tag 必须等于 `manifest.version` → 同一套质量门禁（检出 tag 对应提交）→ Linux 侧使用开发者证书签名构建 → 独立验收签名包 → 上传产物并创建 GitHub Release（附 `.sha256`、`build-info.json`） |
 | 手动（需选 tag 与 dry-run） | `.github/workflows/deploy.yml` | 下载指定 Release 资产 → 校验 `.sha256` 并重新验收包体 → SSH 固定主机密钥连接 NAS → **默认只做 dry-run** → 选 `dry_run=false` 时备份数据、调用 `appcenter-cli install-fpk`、校验版本与 `/api/health` |
 | 推 `master` / PR | `.cnb.yml` | 调用同一个 `scripts/ci/quality.py` 跑质量门禁（CNB 镜像无 Chromium，渲染门禁会显式 SKIP 并列出） |
@@ -33,8 +33,9 @@
 ## 二、本地复现
 
 ```bash
-# 1) 全量静态检查 + 同类排查 + 门禁（与 CI 同一个入口）
+# 1) 全量静态检查 + 同类排查 + CI 工具自测 + 门禁（与 CI 同一个入口）
 python scripts/ci/quality.py
+python scripts/ci/selftest.py   # 只跑 CI 工具自测（stdlib unittest，无需浏览器）
 
 # 2) 只跑全量门禁；每条约 300s 上限，慢门禁单独放宽
 python app/backend/run_gates.py --jobs 4 --fail-on-skip \
@@ -152,6 +153,7 @@ GitHub 托管 runner 在公网，无法直接访问家庭内网 `192.168.1.13`�
 | `scripts/ci/quality.py` | 跨平台质量入口：静态检查 + 同类排查 + 门禁 + 摘要 artifact |
 | `scripts/ci/build_fpk.py` | 跨平台 stage 组装、fnpack 1.3.4 下载校验、Linux 签名构建、产物/校验和/build-info |
 | `scripts/ci/verify_fpk.py` | 独立拆包验收：结构、签名清单、证书指纹、执行位、源码逐字节比对、版本 |
+| `scripts/ci/selftest.py` | CI 工具自测：打包/验包/部署器/工作流校验的边界行为（stdlib unittest） |
 | `scripts/ci/deploy_nas.py` | SSH 固定主机密钥部署：dry-run 预检、上传核对哈希、备份、官方 `appcenter-cli install-fpk`、健康检查 |
 | `.github/workflows/quality.yml` | 可复用质量工作流（静态/同类排查 + 全量门禁） |
 | `.github/workflows/ci.yml` | PR/主干 CI + 未签名包构建冒烟 |
