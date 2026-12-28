@@ -24,6 +24,180 @@
 
     // ---- 词典：整句相等，中文原文 → 英文 ----
     var EN_EXACT = {
+    "周报 / 月报推送": "Weekly / monthly report push",
+    "推送周期": "Push schedule",
+    "每周一（上周周报）": "Monday (last week's report)",
+    "每月 1 日（上月月报）": "1st of month (last month's report)",
+    "推送时间（0–23 点）": "Push time (0–23)",
+    "记录事件 Webhook": "Record event webhook",
+    "事件推送地址": "Event endpoint",
+    "签名密钥（可选）": "Signing secret (optional)",
+    "留空则不签名；用于校验来源": "Leave blank to skip signing; used to verify origin",
+    "调整": "Adjust",
+    "记录月历": "Record calendar",
+    "点某一天可跳到时间线回看；颜色越深当天记录越多": "Tap a day to jump to the timeline; darker means more records",
+        "分享图": "Share image",
+        "把当前报告生成长图分享": "Save this report as a long share image",
+        "报告分享图": "Report share image",
+        "把本周 / 本月报告画成一张长图": "Draw this week's / month's report as a long image",
+        // ---- 0.0.9–0.0.16 新增界面（报表 / 辅食 / 趴睡 / 备份 / 月历 …）----
+        "计时进行中，请先停止计时并保存": "A timer is running — stop and save it first",
+        "趴睡计时": "Tummy time",
+        "母乳 / 配方奶": "Breast milk / formula",
+        "吸奶量与时长": "Pumped milk: amount & duration",
+        "辅食与过敏观察": "Solids & allergy watch",
+        "按阶段挑食谱": "Recipes by stage",
+        "小睡 / 夜觉": "Naps / night sleep",
+        "时长与节律": "Duration & rhythm",
+        "一天怎么过的": "How the day went",
+        "小便 / 大便": "Wet / dirty",
+        "身高体重曲线": "Height & weight curves",
+        "第一次与小成就": "Firsts & little wins",
+        "飞跃期与发育跳跃": "Leaps & growth spurts",
+        "阶段成长报告": "Stage growth report",
+        "全部记录按时间排": "All records in time order",
+        "身高体重指数": "BMI",
+        "这个月该关注什么": "What to watch this month",
+        "发育筛查问卷": "Development screening",
+        "俯卧抬头练习": "Tummy time practice",
+        "洗澡 / 抚触 / 户外": "Bath / massage / outdoors",
+        "随手记一笔": "Quick note",
+        "相册与成长影集": "Photos & album",
+        "一起玩什么": "What to play",
+        "出牙顺序与时间": "Teething order & timing",
+        "囟门闭合记录": "Fontanelle records",
+        "体检 / 疫苗 / 用药": "Checkups / vaccines / meds",
+        "下一次检查": "Next checkup",
+        "体温曲线": "Temperature curve",
+        "接种计划与记录": "Vaccine plan & records",
+        "按时吃药": "Medication schedule",
+        "白噪音与安抚音": "White noise & soothing sounds",
+        "生日 / 复查 / 旅行": "Birthdays / follow-ups / trips",
+        "问点什么": "What to ask",
+        "育儿百科": "Parenting wiki",
+        "偏好与数据": "Preferences & data",
+        "版本与说明": "Version & notes",
+        "日 周": "Day Week",
+        "日一二三四五六": "S M T W T F S",
+        "参考范围内": "In range",
+        "低于参考": "Below range",
+        "高于参考": "Above range",
+        "记录不完整": "Incomplete",
+        "待记录": "To log",
+        "参考值": "Reference",
+        "无记录": "No records",
+        "当日统计": "Today's stats",
+        "今日统计": "Today's stats",
+        "按有 ml 记录的喂养统计；母乳亲喂未记量不计入": "Feeding stats use records with an ml amount; unmeasured nursing is excluded",
+        "睡眠记录已保存（记在切换前的宝宝名下）": "Sleep saved (under the baby active before the switch)",
+        "保存失败，请再点一次「结束并保存」": "Save failed — tap End & save again",
+        "网络异常": "Network error",
+        "快捷记录·入睡": "Quick log · fell asleep",
+        "已记录入睡时间，醒来后编辑这条记录补上结束时间": "Sleep start saved; edit this record when they wake to add the end time",
+        "结束时间必须晚于开始时间；若跨夜，请把结束日期选为次日": "End must be after start; for overnight sleep pick the next day",
+        "单次睡眠时长不能超过 24 小时": "A single sleep cannot exceed 24 hours",
+        "删除失败，请稍后重试": "Delete failed, try again later",
+        "平均每次（已记量）": "Avg per feed (measured)",
+        "自定义目标": "Custom target",
+        "分区": "Zone",
+        "原模型": "Original model",
+        "不在可用清单，已改选": "Not in the available list — switched",
+        "已实测可用": "Verified working",
+        "可用性未确认（探测超时，已保留全部）": "Availability unconfirmed (probe timed out; all kept)",
+        "该账号暂无已开通可用模型": "No enabled models on this account",
+        "该模型未在账号开通": "This model is not enabled on the account",
+        "清除聊天记录失败，请稍后重试": "Could not clear chat, try again later",
+        "计时器启动失败，请稍后重试": "Could not start the timer, try again later",
+        "停止失败，计时仍在进行，请再点一次": "Stop failed — still running, tap again",
+        "接种记录加载失败": "Could not load vaccine records",
+        "免费": "Free",
+        "已过敏 · 暂停添加": "Allergic · paused",
+        "还没有 BMI 数据": "No BMI data yet",
+        "BMI 会随身高、体重自动计算。先记录一次测量，这里就会显示曲线和百分位。": "BMI is computed from height and weight. Log one measurement and the curve and percentiles appear here.",
+        "还缺身高或体重": "Height or weight missing",
+        "BMI 需要同时有身高和体重，补全最近一次测量后即可查看。": "BMI needs both height and weight — complete the latest measurement to see it.",
+        "吊销失败，请稍后重试": "Revoke failed, try again later",
+        "已损坏": "Corrupted",
+        "配置已生效，但写入数据库失败（重启后会丢失）": "Applied, but saving to the database failed (lost on restart)",
+        "音频加载失败，请重试": "Could not load audio, try again",
+        "播放失败": "Playback failed",
+        "· 已记录": "· Logged",
+        "请选择牙位": "Pick a tooth",
+        "请选择出牙日期": "Pick the eruption date",
+        "这颗牙已经记录过了": "That tooth is already logged",
+        "保存失败，请稍后重试": "Save failed, try again later",
+        "建议就医": "See a doctor",
+        "临界": "Borderline",
+        "打开这条体检记录失败，请稍后重试": "Could not open this checkup, try again later",
+        "更新提醒状态失败，请稍后重试": "Could not update the reminder, try again later",
+        "补记疫苗失败，请稍后重试": "Could not add the vaccine, try again later",
+        "已初始化": "Ready",
+        "标记里程碑达成失败，请稍后重试": "Could not mark the milestone, try again later",
+        "生成喂养摘要失败，请稍后重试": "Could not build the feeding summary, try again later",
+        "这段时间没有有效睡眠记录": "No valid sleep records in this period",
+        "每日睡眠时长（小时）": "Daily sleep (hours)",
+        "上期无记录": "No data last period",
+        "持平": "Flat",
+        "夜间 / 小憩": "Night / naps",
+        "有记录天数": "Days logged",
+        "环比上期": "vs last period",
+        "这段时间没有喂养记录": "No feeding records in this period",
+        "奶量合计": "Total milk",
+        "每日奶量（ml）": "Daily milk (ml)",
+        "每日辅食量（g）": "Daily solids (g)",
+        "每日喂养次数": "Daily feeds",
+        "上期无奶量记录": "No milk data last period",
+        "上期数据不足": "Not enough data last period",
+        "母乳亲喂": "Nursing",
+        "平均每次奶量": "Avg milk per feed",
+        "未填奶量": "No amount",
+        "记录不足": "Not enough data",
+        "次数环比": "vs last period (count)",
+        "这段时间没有换尿布记录": "No diaper records in this period",
+        "日均更换": "Daily changes",
+        "每日更换次数": "Daily diaper changes",
+        "上期无日均（数据不足）": "No last-period average (not enough data)",
+        "皮肤发红": "Redness",
+        "趋势": "Trend",
+        "需要至少 2 条记录才能显示趋势": "Need at least 2 records to show a trend",
+        "体重 (kg) 虚线": "Weight (kg) dashed",
+        "保持类成就按本次时长自动点亮，不用手选": "Hold-type achievements light up from the duration — no manual pick",
+        "保存中…": "Saving…",
+        "还没有计时，先点「开始」": "Nothing timed yet — tap Start",
+        "保存失败，计时已保留，可直接重试": "Save failed; the timer is kept — retry right away",
+        "▶ 继续": "▶ Resume",
+        "计时已清零": "Timer cleared",
+        "目标请填 1–120 之间的整数分钟": "Enter a whole number of minutes from 1 to 120",
+        "手动记录": "Manual entry",
+        "按时长自动达成": "Auto by duration",
+        "切换用药提醒失败，请稍后重试": "Could not toggle the reminder, try again later",
+        "奶量 ml": "Milk ml",
+        "睡眠 小时": "Sleep h",
+        "报告还没加载好，稍等一下再试": "The report is still loading — try again in a moment",
+        "报告还没加载，请关闭弹窗稍后再试": "Report not loaded — close and try again",
+        "月报": "Monthly",
+        "周报": "Weekly",
+        "这个周期还没有记录": "No records this period",
+        "记录喂奶、睡眠、换尿布后，这里会生成一份看得懂的报告": "Log feeds, sleep and diapers and a readable report appears here",
+        "每日趋势（柱高：奶量 ml / 睡眠小时）": "Daily trend (bar height: milk ml / sleep h)",
+        "（暂无逐日数据）": "(no daily data yet)",
+        "育儿宝 · 数据保存在你自己的 NAS": "BabyCare · data stays on your own NAS",
+        "生成失败：": "Generation failed: ",
+        "还没有生成图片": "No image generated yet",
+        "图片已保存": "Image saved",
+        "还没有照片": "No photos yet",
+        "上传第一张照片，记录宝宝的每个第一次": "Upload the first photo and capture every first",
+        "上传第一张照片": "Upload the first photo",
+        "类别": "Category",
+        "厂家": "Maker",
+        "应种日期": "Due date",
+        "预防接种记录": "Vaccination record",
+        "食材观察状态": "Food watch status",
+        "＋ 记录身高体重": "+ Log height & weight",
+        "可选，如：下门牙先冒头": "Optional, e.g. lower incisor came through first",
+        "说明暂时无法获取，请稍后重试": "Notes are unavailable right now, try again later",
+        "之前那次的": "the previous one",
+        "这次记录": "this record",
         "标准 ASQ-3 共 21 份问卷：2~24 月每 2 个月一份，27 / 30 / 33 / 36 月每 3 个月一份，42 / 48 / 54 / 60 月每 6 个月一份，覆盖 1~66 月龄无缺口。每份问卷 5 个领域各 6 题，每题 0/5/10 分，故每领域满分 60、总分 300。": "ASQ-3 has 21 questionnaires: one every 2 months from 2-24 months, every 3 months at 27 / 30 / 33 / 36, every 6 months at 42 / 48 / 54 / 60 — covering 1-66 months with no gaps. Each questionnaire has 6 items in each of 5 areas, scored 0/5/10, so each area is worth 60 and the total 300.",
         "启用在线 AI 服务须知：\n\n· 您提出的问题、最近聊天记录（可能包含宝宝身高等分析信息）将发送至所选厂商服务器\n· 建议优先使用本地 Ollama 方案以保护隐私\n· 可随时在设置中关闭此功能\n\n是否已阅读并同意，继续启用？": "Online AI service notice:\n\n· Your questions and recent chat (may include height data) go to the chosen provider\n· Prefer local Ollama to protect privacy\n· You can turn this off in Settings at any time\n\nHave you read and agreed? Continue?",
         "体重：0-3月：20-35g/天 | 3-6月：10-25g/天 | 6-12月：6-18g/天 | 1-2岁：4-12g/天 | 2岁以上：3-9g/天": "Weight: 0-3 mo 20-35g/day | 3-6 mo 10-25g/day | 6-12 mo 6-18g/day | 1-2 yrs 4-12g/day | 2+ yrs 3-9g/day",
@@ -301,7 +475,7 @@
         "可用空间：-- / 共 --": "Free space: -- / total --",
         "夜醒记得先观察，别急着喂奶哦": "Watch a night waking first — don't rush to feed",
         "定期量身高体重，记录成长曲线": "Measure height and weight regularly",
-        "搜日记、里程碑、体检、用药…": "Search diary, milestones, checkups, meds…",
+        "搜日记、里程碑、体检、用药…": "Search diary, milestones, meds…",
         "时长 (分钟，自动算可留空)": "Duration (min, can be blank)",
         "是否已阅读并同意，继续启用？": "Have you read and agreed? Continue?",
         "智能家居 Token：未配置": "Smart-home Token: not configured",
@@ -438,7 +612,9 @@
         "宝宝学走路要注意什么？": "What to watch for when they start walking",
         "左右分开计时，各自独立": "Left and right timed separately",
         "已完成 0/10 分钟": "Done 0/10 min",
-        "换尿布上，不会新增记录": "the diaper record — no new record is created",
+        // 原文是「标注会记在<strong>最近一次</strong>换尿布上，不会新增记录」——
+        // <strong> 两侧是两个独立文本节点，译文不带空格就会粘成 "saved toMost recentthe diaper record"
+        "换尿布上，不会新增记录": " the diaper record — no new record is created",
         "旧版备份，已确认可读取": "Old backup, confirmed readable",
         "正在发送测试消息...": "Sending the test message...",
         "正在恢复，请稍候...": "Restoring, please wait...",
@@ -1110,6 +1286,7 @@
         "未配置大模型": "No AI model configured",
         "本工具只帮你": "This tool only helps you",
         "本月育儿要点": "This month's focus",
+        "本月要点": "This month",
         "查询今日喂养": "Today's feeding",
         "查询今日概览": "Today's overview",
         "查询今日睡眠": "Today's sleep",
@@ -1361,7 +1538,7 @@
         "未命名支出": "Untitled expense",
         "本周(分)": "This week (min)",
         "本月(分)": "This month (min)",
-        "标注会记在": "The tag is saved to",
+        "标注会记在": "The tag is attached to ",
         "标注失败:": "Tagging failed:",
         "检查失败:": "Check failed:",
         "正在读取…": "Reading...",
@@ -1779,7 +1956,8 @@
         "最早优先": "Oldest first",
         "最短睡眠": "Shortest sleep",
         "最近7天": "Last 7 days",
-        "最近一次": "Most recent",
+        // 只在尿布页那句「标注会记在<strong>最近一次</strong>换尿布上」里单独出现，用 the latest 接得上句子
+        "最近一次": "the latest",
         "最近体温": "Latest temperature",
         "最近体重": "Latest weight",
         "最近喂养": "Recent feedings",
@@ -1797,7 +1975,7 @@
         "本地回复": "Local reply",
         "本月支出": "This month's spend",
         "本月新增": "New this month",
-        "本月要点": "This month's focus",
+        "本月要点": "This month",
         "查看文档": "View docs",
         "查询记录": "Query records",
         "标注失败": "Tagging failed",
@@ -2066,7 +2244,37 @@
         "8月+": "8m+",
         "9月+": "9m+",
         "g/天": "g/day",
-        "一周前": "A week ago",
+        "一周前": "Week",
+        "完全可写（默认）—— 和管理员一样能记能改": "Full access (default)",
+        "只读 —— 只能查看记录，不能新增 / 修改 / 删除": "Read-only (view only)",
+        "切到「只读」后，其它家庭成员保存记录会提示联系管理员；Home Assistant 等外部集成的权限不受此开关影响": "After switching to read-only, other family members will be prompted to contact the admin when saving. External integrations such as Home Assistant are not affected by this switch.",
+        "中文": "Chinese",
+        "Kimi (月之暗面)": "Kimi (Moonshot)",
+        "通义千问 (阿里)": "Qwen (Alibaba)",
+        "智谱 GLM": "Zhipu GLM",
+        "豆包 (字节)": "Doubao (ByteDance)",
+        "MiniMax (中国)": "MiniMax (China)",
+        "阶跃星辰 StepFun (中国)": "StepFun (China)",
+        "百度智能云千帆": "Baidu Qianfan",
+        "腾讯云 TokenHub": "Tencent Cloud TokenHub",
+        "小米 MiMo": "Xiaomi MiMo",
+        "OpenRouter (聚合)": "OpenRouter (aggregator)",
+        "OpenCode Go (订阅)": "OpenCode Go (subscription)",
+        "OpenCode Zen (按量)": "OpenCode Zen (pay-as-you-go)",
+        "硅基流动 SiliconFlow": "SiliconFlow",
+        "魔搭 ModelScope": "ModelScope",
+        "自定义 (OpenAI 兼容)": "Custom (OpenAI-compatible)",
+        "Ollama (本地)": "Ollama (local)",
+        "LM Studio (本地)": "LM Studio (local)",
+        "周报 + 月报都推": "Weekly + monthly",
+        "1 次": "1 time",
+        "1次": "1 time",
+        "1 天": "1 day",
+        "1天": "1 day",
+        "1 个": "1 pc",
+        "1个": "1 pc",
+        "1 项": "1 item",
+        "1项": "1 item",
         "不判定": "No verdict",
         "不定时": "Irregular",
         "不指定": "Unspecified",
@@ -2656,6 +2864,38 @@
     // 为什么要分：数字位若放宽到「任意文本」，会误伤真实句子 ——「{}时」会把
     // 「请求超时」掰成「请求超h」，「{}天」会把「…美好的一天」掰成「…美好的一 days」。
     var EN_PATTERNS = [
+        ["{} 天有记录", "{} days recorded"],
+        ["{} 月龄", "{} mo"],
+        ["{} 个月", "{} mo"],
+        ["当日 {} 次", "{} feeds that day"],
+        ["{}岁{}个月", "{}y {}mo"],
+        ["{}岁", "{}y"],
+        ["{}个月{}天", "{}mo {}d"],
+        ["{}个月", "{}mo"],
+        ["{}天", "{}d"],
+        ["协议版本 {s} · 隐私政策版本 {s}", "Terms v{} · Privacy v{}"],
+        ["上次同意：{s}（协议 {s} / 隐私 {s}）", "Last agreed: {} (Terms {} / Privacy {})"],
+        ["较上期 {s}", "vs last period {}"],
+        ["上期 {s}", "last period {}"],
+        ["统计区间 {s} ~ {s}（{} 天）", "Period {} ~ {} ({} days)"],
+        ["统计区间 {s} ~ {s}", "Period {} ~ {}"],
+        // ---- 0.0.9–0.0.16 新增句式（报表环比 / 疫苗剂次 / 辅食观察）----
+        ["（上期日均 {} 次）", "(last-period avg {} times)"],
+        ["（上期日均 {}）", "(last-period avg {})"],
+        ["（上期 {} 次）", "({} last period)"],
+        ["睡眠 {} 小时", "{} hours of sleep"],
+        ["逾期 {} 天", "{} days overdue"],
+        ["已接种（{} 剂）", "Done ({} doses)"],
+        ["待接种计划（{} 剂）", "Planned ({} doses)"],
+        ["观察中 · 还剩 {} 天", "Watching · {} days left"],
+        ["已安全（观察 {} 天无不良反应）", "Cleared ({} days, no reaction)"],
+        ["（新食材观察 {} 天，无不良反应自动确认安全）", "({} days watching; auto-cleared if no reaction)"],
+        ["已过 {} 分钟", "{} min elapsed"],
+        ["还有约 {} 分钟", "about {} min left"],
+        ["睡眠次数（{} 天）", "Sleep count ({} days)"],
+        ["最近 {} 天没有照护 / 早教记录", "No care / early-learning records in the last {} days"],
+        ["趴睡训练已记录 {} 分钟（记在切换前的宝宝名下）", "Tummy time {} min saved (under the baby active before the switch)"],
+        ["{} 分 {} 秒", "{} min {} sec"],
         ["确定要从 \"{s}\" 恢复数据吗？\n\n恢复会替换同名宝宝的现有记录（以备份为准），请谨慎操作。", "Restore data from \"{}\"? This replaces the existing records of babies with the same name (backup wins). Please be careful."],
         ["将删除「{s}」及其喂养、睡眠、生长、健康等全部记录，无法恢复。\n请通过安全码验证后继续。", "Will delete \"{}\" and all its feeding, sleep, growth and health records — cannot be undone.\nContinue after the safety-code check."],
         ["确定要从 \"{s}\" 恢复数据吗？\n\n恢复会覆盖同名宝宝的现有记录。", "Restore data from \"{}\"? This overwrites the existing records of babies with the same name."],
@@ -2848,7 +3088,8 @@
     var NUM_SLOT = '([0-9]+(?:\\.[0-9]+)?)';
     var TEXT_SLOT = '([^「」"\'<>]{1,24})';
 
-    var patternRe = EN_PATTERNS.map(function (pair) {
+    // 抽成有名函数：0.0.18 起会在后面追加句式，追加的也得编译，不能只 push 不编译
+    function compilePattern(pair) {
         // 把模板切成 字面 / {} / {s} 交替的片段，再拼成带捕获组的正则
         var tokens = pair[0].split(/(\{\}|\{s\})/);
         var src = '';
@@ -2858,7 +3099,9 @@
             else src += escapeRe(tokens[i]);
         }
         return { re: new RegExp('^' + src + '$'), tpl: pair[1] };
-    });
+    }
+
+    var patternRe = EN_PATTERNS.map(compilePattern);
 
     function hasZh(s) {
         return /[\u4e00-\u9fff]/.test(s);
@@ -2877,6 +3120,25 @@
             var inner = EN_EXACT[trimmed];
             if (inner) return s.replace(trimmed, function () { return inner; });
         }
+        // 拼 innerHTML 的长句里常夹换行与缩进（`每日平均喂奶 …。\n  高峰时段 …`），
+        // 整串查不到就把空白折成单空格再查一遍。HTML 本来就把连续空白渲染成一个空格，
+        // 所以用译文整体替换这个文本节点不会丢版式。
+        if (/\s{2,}|\n/.test(trimmed)) {
+            var squashed = trimmed.replace(/\s+/g, ' ');
+            var sqHit = EN_EXACT[squashed];
+            if (sqHit) return s.replace(trimmed, function () { return sqHit; });
+            for (var q = 0; q < patternRe.length; q++) {
+                var qm = patternRe[q].re.exec(squashed);
+                if (!qm) continue;
+                var qIdx = 1;
+                var qOut = patternRe[q].tpl.replace(/\{\}/g, function () {
+                    var cap = qm[qIdx++] || '';
+                    var innerCap = EN_EXACT[cap];
+                    return innerCap == null ? cap : innerCap;
+                });
+                return s.replace(trimmed, function () { return qOut; });
+            }
+        }
         for (var i = 0; i < patternRe.length; i++) {
             var m = patternRe[i].re.exec(trimmed);
             if (!m) continue;
@@ -2890,6 +3152,24 @@
                 return inner == null ? cap : inner;
             });
             return s.replace(trimmed, function () { return out; });
+        }
+        // 0.0.18：「2h · 夜间睡眠」「奶瓶 · 130ml」这类分段文案，整串查不到就按「 · 」拆开
+        // 逐段翻（没汉字的那段原样留着，那是数字/单位），每一段都翻得出来才拼回去。
+        // 少一段就不返回 —— 拼出「Bottle · 130ml · 剩 20」这种半句中英混排比不翻更糟。
+        var segs = trimmed.split(' · ');
+        if (segs.length > 1) {
+            var merged = [];
+            var touched = false;
+            for (var k = 0; k < segs.length; k++) {
+                if (!hasZh(segs[k])) { merged.push(segs[k]); continue; }
+                var segHit = lookup(segs[k]);
+                if (segHit == null) { merged = null; break; }
+                merged.push(segHit);
+                touched = true;
+            }
+            if (merged && touched) {
+                return s.replace(trimmed, function () { return merged.join(' · '); });
+            }
         }
         return null;
     }
@@ -2918,13 +3198,269 @@
         return fill(hit == null ? text : hit);
     }
 
+    // ==================== 整块替换 ====================
+    // 有些文案是「一句话里夹 <strong>」拼出来的（首启同意门禁就是），逐文本节点翻必然
+    // 切碎成中英混排 —— 同意书是合规文本，混排等于没告知。这类整块给一份人工译文。
+    // 只在 en 下换成英文，并打 data-i18n-en 标记避免重复写（否则 MutationObserver 自己触发自己）。
+
+    // ==================== 0.0.18：英文全站巡检补词 ====================
+    // 来历：本地起真 Flask、按 NAV 页面 id 逐页 switchPage、在 en 下把可见文本节点和
+    // title/placeholder/aria-label/alt 全扫一遍（%TEMP%\bc_i18n_sweep.py），
+    // 下表就是扫出来的残留，一条对应一次截图。静态标签进 EN_EXACT，带数字的进 EN_PATTERNS。
+    Object.assign(EN_EXACT, {
+        '主导航': 'Main navigation',
+        '切换或管理宝宝': 'Switch or manage baby',
+        '面包屑': 'Breadcrumb',
+        '统计区间天数': 'Period length',
+        '设置分区': 'Settings sections',
+        '参考依据与免责声明': 'Sources and disclaimer',
+        '查看参考依据和免责声明': 'View sources and disclaimer',
+        '上一个月': 'Previous month',
+        '下一个月': 'Next month',
+        '夜间睡眠': 'Night sleep',
+        '白天小睡': 'Daytime naps',
+        '推荐总量': 'Recommended total',
+        '奶瓶': 'Bottle',
+        '尿湿': 'Wet',
+        '空': 'Empty',
+        '本睡眠日': 'This sleep day',
+        '夜间长觉': 'Long night stretch',
+        '系统设置': 'System settings',
+        '偏好、数据备份、AI 与设备接入': 'Preferences, backup, AI and device access',
+        '家庭成员访问': 'Family member access',
+        'fnOS 上其它家庭成员账号（非管理员）的写权限':
+            'Write access for other fnOS family accounts (non-admin)',
+        '睡眠日按「醒来日」归属：昨夜跨零点的整觉计入「今天」，记录仍显示实际入睡时间；「夜间长觉」已包含在合计里，不重复相加。':
+            'A sleep day belongs to the waking day: a stretch that crosses midnight counts ' +
+            'toward today, while the record still shows the real bedtime. The long night ' +
+            'stretch is already part of the total, so it is not added twice.',
+        '备份为 ZIP 包（含全部数据与相册），手动 / 自动分开保留；自动备份存到共享目录 backups 文件夹，失败会显示原因；升级前亦自动做热备份':
+            'Backups are ZIP files with all data plus the photo album; manual and automatic ' +
+            'backups are kept separately. Automatic ones land in the shared backups folder ' +
+            'and show the reason on failure. A hot backup also runs before upgrades.',
+        '已超出 18 岁参考范围（AASM 2016 覆盖至 18 岁）':
+            'Beyond the 18-year reference range (AASM 2016 covers up to 18)',
+        '请设置宝宝生日后查看参考': 'Set the birthday to see the reference',
+        '已度过': 'Passed',
+        '进行中': 'In progress',
+        // 睡眠参考表（SLEEP_REFERENCE）与月龄参考卡的说明句
+        '0-3月龄': '0–3 mo',
+        '4-11月龄': '4–11 mo',
+        '1-2岁': '1–2 y',
+        '2-3岁': '2–3 y',
+        '3-4岁': '3–4 y',
+        '5岁（3-5岁档）': '5 y (3–5 y band)',
+        '6-12岁': '6–12 y',
+        '13-18岁': '13–18 y',
+        '每次2-4小时；个体差异大，AASM 2016 不对 4 月龄以下给推荐时长，本阶段不做达标判定':
+            '2–4 h per stretch; individual variation is wide and AASM 2016 sets no target ' +
+            'under 4 months, so no goal check at this stage',
+        '3次小睡': '3 naps',
+        '1-2次小睡': '1–2 naps',
+        '1次小睡（WHO 1-2 岁档）': '1 nap (WHO 1–2 y band)',
+        'WHO 2019 3-4 岁档；夜间与小睡无统一参考': 'WHO 2019 3–4 y band; no unified night/nap split',
+        'AASM 2016：只给 24 小时总量': 'AASM 2016: 24-hour total only',
+        // 页头面包屑：390 宽英文下「This month's focus」会被宝宝胶囊挤掉一半，
+        // 英文标签一律取更短的说法，别指望 CSS 缩字解决长单词
+        '本月育儿要点': 'This month',
+        '健康百科': 'Wiki',
+        '活动游戏推荐': 'Activities',
+        // 月龄阶段名（月龄指南徽标 + 家长指导标题）
+        '新生儿期': 'Newborn',
+        '婴儿早期': 'Early infancy',
+        '婴儿晚期': 'Late infancy',
+        '学步期': 'Toddler',
+        '幼儿早期': 'Young toddler',
+        '幼儿期': 'Preschool',
+        // ---- 批次 A：随访 / ASQ / 趴睡 / BMI / 体温 / 节律 ----
+        '已过档期': 'Overdue',
+        '· 社区（儿童健康管理建档）': '· Community clinic (child health file)',
+        '· 社区、区妇幼、市妇幼': '· Community clinic, district and city maternal-child hospitals',
+        '· 社区': '· Community clinic',
+        'BMI 由身高、体重自动计算，和「身高体重」页共用同一份记录。':
+            'BMI comes from height and weight, sharing the same records as the Growth page.',
+        '＋ 记录筛查': '+ Record screening',
+        '暂无筛查记录': 'No screening records yet',
+        '这是回顾视图。点右上角「＋ 记录筛查」可直接新增；要修改或删除，请到「记录 → 健康档案 → ASQ筛查」。':
+            'This is a review view. Use “+ Record screening” at the top right to add one; to edit or delete, go to Records → Health file → ASQ screening.',
+        '点右上角「＋ 记录筛查」开始': 'Tap “+ Record screening” at the top right to start',
+        '↺ 清零': '↺ Reset',
+        '宝宝趴下去点「开始」，抬起来休息点「暂停」，练完点「保存」存一条记录；点「清零」只清数字，不存记录。':
+            'Tap Start when the baby is on the tummy, Pause when resting, and Save when done to store a record. Reset only clears the timer, it does not save anything.',
+        '暂无体温记录': 'No temperature records yet',
+        // 健康档案医疗免责提示（后端 HEALTH_NOTICE 原样下发，前端只翻）
+        '健康档案只作家庭记录，不能代替医生诊断':
+            'The health file is a family record; it cannot replace a doctor’s diagnosis',
+        '这里保存的是你在医院和家里的观察记录（体检、筛查、过敏、用药、发育里程碑），仅供日常回顾和跟医生沟通时参考，不能代替医生的专业判断。':
+            'This keeps the observations you made at the hospital and at home (checkups, screening, allergies, medication, milestones). It is for everyday review and for talking with your doctor, not a substitute for professional judgement.',
+        '看到异常指标、发育落后或孩子有明显不适，请尽快到正规医院儿科或儿童保健科就诊；呼吸困难、抽搐、意识不清、全身皮疹伴腹痛等紧急情况请立即拨打 120。':
+            'If results look abnormal, development lags, or the child is clearly unwell, see a paediatrician or child health clinic promptly. For emergencies such as trouble breathing, seizures, loss of consciousness, or rash with abdominal pain, call 120 immediately.',
+        '您的宝宝夜间喂奶较频繁，可尝试逐渐减少夜奶次数。':
+            'Night feeds are fairly frequent; try reducing them gradually.',
+        '宝宝喂奶节律良好，白天喂奶充足。':
+            'The feeding rhythm looks good, with enough daytime feeds.',
+        '喂养节律分析': 'Feeding rhythm analysis'
+    });
+
+    var EXTRA_PATTERNS = [
+        // 「1 次 · 130 ml」「1 次 · 共 2 小时」在喂养、吸奶、睡眠三个页面是同一句中文，
+        // 词典里只有文字、没有页面上下文，硬写 feed 会在睡眠页出「1 feed · 2 h total」。
+        // 所以这里一律用中性的 record/records：页面标题已经写明 Feeding / Pumping / Sleep。
+        ['1 次 · 共 {}小时', '1 record · {} h total'],
+        ['1 次 · {}ml', '1 record · {} ml'],
+        ['喂奶 1 次', '1 feed'],
+        ['换尿布 1 次', '1 diaper change'],
+        ['睡眠 1 次 ({s})', '1 sleep record ({})'],
+        ['{} 次 · 共 {}小时', '{} records · {} h total'],
+        ['{} 次 · {}ml', '{} records · {} ml'],
+        ['共 {} ml', '{} ml total'],
+        ['至 {s}', 'Until {}'],
+        ['可用空间：{s} / 共 {s}', 'Free {} / total {}'],
+        ['{} 张 / {s}', '{} photos / {}'],
+        ['{} 个 / {s}', '{} files / {}'],
+        ['{} 秒', '{} s'],
+        ['{}小时{}分钟', '{}h {}m'],
+        ['{}小时{}分', '{}h {}m'],
+        ['共 {}小时', '{} h total'],
+        ['{}小时', '{} h'],
+        // ---- 批次 A：随访 / ASQ / 趴睡 / 节律 / 时间线 ----
+        ['喂奶 {} 次', '{} feeds'],
+        ['换尿布 {} 次', '{} diaper changes'],
+        ['睡眠 {} 次 ({s})', '{} sleep records ({})'],
+        ['睡眠 {} 次', '{} sleep records'],
+        ['宝宝白天喂奶相对集中，但记录次数还偏少，目前 7 天共 1 次，多记几天判断更准。',
+         'Daytime feeds cluster together, but there are still few records — '
+         + '1 feed in the last 7 days; a few more days will make this clearer.'],
+        ['宝宝白天喂奶相对集中，但记录次数还偏少，目前 7 天共 {} 次，多记几天判断更准。',
+         'Daytime feeds cluster together, but there are still few records — '
+         + '{} feeds in the last 7 days; a few more days will make this clearer.'],
+        ['每日平均喂奶 {} 次，总奶量 {}ml。 高峰时段集中在 {}:00 左右。',
+         'Average {} feeds a day, {} ml in total. Peak hour around {}:00.']
+    ];
+    EN_PATTERNS.push.apply(EN_PATTERNS, EXTRA_PATTERNS);
+    patternRe = patternRe.concat(EXTRA_PATTERNS.map(compilePattern));
+
+    var BLOCK_EN = [
+        ['.consent-gate-lead', "BabyCare is a <strong>parenting record keeper</strong> &mdash; <strong>not a medical device, and it does not provide medical diagnosis</strong>. Because it records an infant's growth and health information &mdash; <strong>sensitive personal information of a child under 14</strong> &mdash; it may only be used with a guardian's consent."],
+        ['.consent-gate-check span', "I am the child's <strong>parent or guardian</strong>, and I have read and agree to both documents above"]
+    ];
+    var _blockOrigin = [];
+
+    // 内容库（月龄指南 / 早教活动）的正文是中文育儿科普，改成英文要人工翻译 + 审校，
+    // 机翻一块「呛奶急救」比不翻危险得多。英文界面在这两页顶部给一句说明，
+    // 让英文用户知道不是坏了，也免得看着半截中文猜。
+    var CONTENT_NOTE_PAGES = ['page-month-guide', 'page-activities'];
+    var CONTENT_NOTE_TEXT = 'The parenting content on this page is currently in Chinese only. '
+        + 'Interface labels are translated.';
+
+    function applyContentNote() {
+        if (!document || !document.getElementById) return;
+        for (var i = 0; i < CONTENT_NOTE_PAGES.length; i++) {
+            var host = document.getElementById(CONTENT_NOTE_PAGES[i]);
+            if (!host) continue;
+            var note = host.querySelector ? host.querySelector('.i18n-content-note') : null;
+            if (current === 'en') {
+                if (!note && document.createElement && host.insertBefore) {
+                    note = document.createElement('p');
+                    note.className = 'i18n-content-note';
+                    note.setAttribute('data-i18n-en', '1');
+                    note.textContent = CONTENT_NOTE_TEXT;
+                    host.insertBefore(note, host.firstChild);
+                }
+            } else if (note && note.parentNode) {
+                note.parentNode.removeChild(note);
+            }
+        }
+    }
+
+    function applyBlocks(scope) {
+        if (!scope || !scope.querySelector) return;
+        var en = current === 'en';
+        for (var i = 0; i < BLOCK_EN.length; i++) {
+            var el = scope.querySelector(BLOCK_EN[i][0]);
+            if (!el) continue;
+            if (!_blockOrigin[i]) _blockOrigin[i] = el.innerHTML;
+            if (en) {
+                if (el.getAttribute('data-i18n-en') === '1') continue;
+                el.innerHTML = BLOCK_EN[i][1];
+                el.setAttribute('data-i18n-en', '1');
+            } else if (el.getAttribute('data-i18n-en') === '1') {
+                el.innerHTML = _blockOrigin[i];
+                el.removeAttribute('data-i18n-en');
+            }
+        }
+    }
+
     // ==================== DOM 应用 ====================
     // 界面文案常放在这些属性里，只翻文本节点会漏一大半（placeholder 尤其多）
     var ATTRS = ['placeholder', 'title', 'aria-label', 'alt'];
 
+    // 「今日 <strong>1</strong> 次」这类统计块把数字和单位拆成了两个文本节点，
+    // 单看「次」只能翻成 times —— 英文就成了 "1 times"。这里往前找一个纯数字兄弟节点，
+    // 为 1 时用单数。只在整段就是一个单位词时生效，不动「1 次 · 130 ml」这种整句。
+    var COUNT_UNITS = {
+        '次': ['time', 'times'], '回': ['time', 'times'], '个': ['pc', 'pcs'],
+        '项': ['item', 'items'], '天': ['day', 'days'], '岁': ['yr', 'yr'],
+        '分钟': ['min', 'min'], '小时': ['h', 'h'], '张': ['photo', 'photos']
+    };
+    // 单位节点可能已经被翻成英文了（页面先出 0，再改成 1），按译文反查回中文单位
+    var UNIT_ALIAS = {
+        'time': '次', 'times': '次', 'pc': '个', 'pcs': '个',
+        'item': '项', 'items': '项', 'day': '天', 'days': '天',
+        'photo': '张', 'photos': '张'
+    };
+
+    function countBefore(node) {
+        var p = node.previousSibling, guard = 0;
+        while (p && guard++ < 4) {
+            if (p.nodeType === 1) {
+                var bt = (p.textContent || '').trim();
+                if (/^[0-9]+$/.test(bt)) return Number(bt);
+            } else if (p.nodeType === 3) {
+                var bm = /([0-9]+)\s*$/.exec(p.nodeValue || '');
+                if (bm) return Number(bm[1]);
+            }
+            p = p.previousSibling;
+        }
+        return null;
+    }
+
+    // 数字是后填的：页面先渲染「今日 <strong>0</strong> 次」，翻成 "0 times"，
+    // 随后 app.js 把 0 改成 1 —— 单位节点不会再被扫到，就成了 "1 times"。
+    // 数字节点一变，就顺手把紧跟其后的单位节点按新数字重新选单复数。
+    function retranslateUnit(node) {
+        var p = node, guard = 0;
+        while (p && p.parentNode && guard++ < 3) {
+            var t = String(p.nodeType === 3 ? p.nodeValue : p.textContent || '').trim();
+            if (/^[0-9]+$/.test(t)) {
+                var sib = p.nextSibling;
+                while (sib && sib.nodeType === 3 && !(sib.nodeValue || '').trim()) sib = sib.nextSibling;
+                if (sib && sib.nodeType === 3) {
+                    var key = (sib.nodeValue || '').trim();
+                    var u = COUNT_UNITS[key] || COUNT_UNITS[UNIT_ALIAS[key]];
+                    if (u && /^(time|times|pc|pcs|item|items|day|days|photo|photos)$/.test(key)) {
+                        sib.nodeValue = sib.nodeValue.replace(key, Number(t) === 1 ? u[0] : u[1]);
+                        return;
+                    }
+                }
+            }
+            // 数字在 <strong> 里、单位在 strong 后面：一层没找到单位就往上爬一层再找
+            p = p.parentNode;
+        }
+    }
+
     function translateTextNode(node) {
         var raw = node.nodeValue;
         if (!raw || !hasZh(raw)) return;
+        var unitKey = raw.trim();
+        var unit = COUNT_UNITS[unitKey];
+        if (unit) {
+            var cnt = countBefore(node);
+            if (cnt != null) {
+                node.nodeValue = raw.replace(unitKey, cnt === 1 ? unit[0] : unit[1]);
+                return;
+            }
+        }
         var hit = lookup(raw);
         if (hit != null) node.nodeValue = hit;
     }
@@ -2943,9 +3479,10 @@
 
     /** 遍历 root 下所有文本节点与属性并翻译。幂等：译文里没中文，重复调用不再变。 */
     function apply(root) {
-        if (current !== 'en') return;
         var scope = root || document.body;
         if (!scope) return;
+        applyBlocks(scope);
+        if (current !== 'en') return;
         if (scope.nodeType === 3) { translateTextNode(scope); return; }
         if (scope.nodeType !== 1) return;
 
@@ -2965,6 +3502,7 @@
         }
         var els = scope.querySelectorAll ? scope.querySelectorAll('*') : [];
         for (var j = 0; j < els.length; j++) translateAttrs(els[j]);
+        if (scope === document.body) applyContentNote();
     }
 
     /** 切语言：写偏好 → 刷新页面。刷新是为了把已经渲染成字符串的页面整页换干净。 */
@@ -2992,11 +3530,11 @@
             try {
                 for (var i = 0; i < records.length; i++) {
                     var r = records[i];
-                    if (r.type === 'characterData') { translateTextNode(r.target); continue; }
+                    if (r.type === 'characterData') { translateTextNode(r.target); retranslateUnit(r.target); continue; }
                     if (r.type === 'attributes') { translateAttrs(r.target); continue; }
                     for (var j = 0; j < r.addedNodes.length; j++) {
                         var node = r.addedNodes[j];
-                        if (node.nodeType === 3) translateTextNode(node);
+                        if (node.nodeType === 3) { translateTextNode(node); retranslateUnit(node); }
                         else if (node.nodeType === 1) apply(node);
                     }
                 }
@@ -3026,6 +3564,7 @@
     }
 
     window.i18n = {
+        applyContentNote: applyContentNote,
         dict: EN_EXACT,
         patterns: EN_PATTERNS,
         t: t,
@@ -3033,7 +3572,8 @@
         lookup: lookup,
         apply: apply,
         getLang: getLang,
-        setLang: setLang
+        setLang: setLang,
+        applyBlocks: applyBlocks
     };
 
     // 英文用户：DOM 一就绪立刻翻一遍，避免中文先闪一屏
@@ -3045,3 +3585,4 @@
         }
     }
 })();
+
