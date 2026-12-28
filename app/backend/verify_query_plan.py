@@ -33,6 +33,7 @@
 from __future__ import annotations
 
 import os
+import re
 import sys
 import tempfile
 import types
@@ -91,8 +92,18 @@ SLEEP = read('app/backend/blueprints/sleep.py')
 print('=== ① 静态不变量 ===')
 
 # 索引覆盖：时间线每个数据源都要有 (baby_id, 时间列) 索引
+# 时间列可能是表达式（睡眠按醒来时间归日）：索引建在表达式里用到的原始时间列上
+def _raw_time_col(expr):
+    names = re.findall(r'[A-Za-z_][A-Za-z0-9_]*', expr or '')
+    for c in ('start_time', 'end_time'):
+        if c in names:
+            return c
+    return expr
+
+
 indexed = {(t, c) for _n, t, c in _HOT_INDEXES}
-missing = [(t, c) for _k, t, c, _cols, _w in A._TIMELINE_SOURCES if (t, c) not in indexed]
+missing = [(t, _raw_time_col(c)) for _k, t, c, _cols, _w in A._TIMELINE_SOURCES
+           if (t, _raw_time_col(c)) not in indexed]
 chk(not missing, '时间线 18 个数据源都有 (baby_id, 时间列) 索引（漏一个就是一次全表扫）', missing)
 
 with app.app_context():
@@ -266,8 +277,8 @@ _mig_no_reg = MIG.replace('    ("idx_diaper_baby_time", "diaper_records", "chang
 chk(_mig_no_reg != MIG, '对照：确实从迁移的索引登记里删掉了 diaper 那一行')
 # 用同一个覆盖判据去判「删掉登记后的集合」：必然抓出 diaper 缺索引
 _mutated_reg = {(t, c) for _n, t, c in _HOT_INDEXES} - {('diaper_records', 'change_time')}
-_missing_probe = [(t, c) for _k, t, c, _cols, _w in A._TIMELINE_SOURCES
-                  if (t, c) not in _mutated_reg]
+_missing_probe = [(t, _raw_time_col(c)) for _k, t, c, _cols, _w in A._TIMELINE_SOURCES
+                  if (t, _raw_time_col(c)) not in _mutated_reg]
 chk(('diaper_records', 'change_time') in _missing_probe,
     '对照：删掉该行后覆盖判据能抓到（非恒真）', _missing_probe[:3])
 

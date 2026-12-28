@@ -68,7 +68,9 @@ conn = sqlite3.connect(DB)
 conn.row_factory = sqlite3.Row
 
 SOURCES = analytics._TIMELINE_SOURCES
-SQL_KEYWORDS = {"is", "not", "null", "and", "or", "in", "like", "1"}
+# 列引用扫描：排除 SQL 关键字与函数名（睡眠时间列表达式里有 COALESCE/NULLIF）
+SQL_KEYWORDS = {"is", "not", "null", "and", "or", "in", "like", "1",
+                "coalesce", "nullif"}
 
 
 def idents(expr):
@@ -91,7 +93,9 @@ for type_key, table, time_col, columns, extra_where in SOURCES:
     if cols is None:
         bad_refs.append("%s: 表 %s 不存在" % (type_key, table))
         continue
-    need = [time_col] + [expr for _alias, expr in columns] + idents(extra_where)
+    # time_col 允许是表达式（如睡眠用 COALESCE(NULLIF(end_time,''), start_time)
+    # 按醒来时间归日）：拆出其中的标识符逐个核对，不能拿整段表达式当列名比。
+    need = idents(time_col) + [expr for _alias, expr in columns] + idents(extra_where)
     missing = sorted({c for c in need if c not in cols})
     if missing:
         bad_refs.append("%s(%s): 缺列 %s" % (type_key, table, ",".join(missing)))

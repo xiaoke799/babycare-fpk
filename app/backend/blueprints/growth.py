@@ -9,7 +9,8 @@
 import datetime
 from flask import Blueprint, request, jsonify
 
-from utils import get_db, json_body, row_to_dict, normalize_author
+from utils import get_db, json_body, row_to_dict, normalize_author, add_local_iso
+from notifier.event_outbox import emit_record_event
 from validators import (validate_height, validate_weight, validate_bmi,
                         validate_head_circumference, validate_text_length,
                         validate_date, NOTE_MAX_LENGTH)
@@ -102,13 +103,14 @@ def add_growth_record(baby_id):
     if err:
         return jsonify({"success": False, "message": err}), 400
 
-    db.execute(
+    cur = db.execute(
         """INSERT INTO growth_records (baby_id, record_date, height, weight, head_circumference, bmi, note, author)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
         (baby_id, clean['record_date'], clean['height'], clean['weight'],
          clean['head_circumference'], clean['bmi'], clean['note'], normalize_author(data)),
     )
     db.commit()
+    emit_record_event("growth_records", cur.lastrowid)
     return jsonify({"success": True, "message": "记录已添加"})
 
 
@@ -120,7 +122,9 @@ def list_growth_records(baby_id):
         "SELECT * FROM growth_records WHERE baby_id = ? ORDER BY record_date DESC LIMIT 100",
         (baby_id,)
     ).fetchall()
-    return jsonify({"success": True, "data": [dict(r) for r in rows]})
+    # `record_date_iso`：带时区 ISO8601（HA TIMESTAMP 传感器消费）；
+    # record_date 是纯日期，按当地零点转，原列原样保留
+    return jsonify({"success": True, "data": add_local_iso([dict(r) for r in rows], "record_date")})
 
 
 @bp.route("/api/growth/<int:record_id>", methods=["DELETE"])
@@ -303,9 +307,11 @@ def get_record_growth_correlation(baby_id):
 
       3) 喂养：前端写死 600/400ml/天。6 岁孩子按《中国学龄儿童平衡膳食宝塔（2022）》
          「每天至少 300g 奶及奶制品」本就达标，300ml 会被判「日均喂养量偏低」。
-         现在 ≥12 月龄走 ai_engine.milk_band（13–24 月 500 / 2–5 岁 350~500 / ≥6 岁
-         至少 300），<12 月龄按逐月档（每次量 × 次数）±30% 判；
-         分母是「有喝奶记录的天数」，只记饭的那几天不算"喝了 0ml"。
+         现在 ≥12 月龄走 ai_engine.milk_band（12–17 月 600–700、18–24 月 400–600、
+         2–5 岁 350~500、≥6 岁至少 300），1–11 月龄走 INFANT_MILK_BANDS 月龄参考区间
+         （与首页/AI 同源），只有出生首月保留旧兜底；
+         分母是「有喝奶记录的天数」，只记饭的那几天不算"喝了 0ml"；有未记量亲喂时
+         标「记录不完整」，不直接判低于参考。
     """
     import sleep_utils
 
@@ -321,7 +327,11 @@ def get_record_growth_correlation(baby_id):
                   COALESCE(SUM(CASE WHEN feeding_type IN ('breast','bottle','bottle_breast','mixed')
                                     THEN amount ELSE 0 END), 0) as total_amount,
                   COALESCE(AVG(CASE WHEN feeding_type IN ('breast','bottle','bottle_breast','mixed')
+                                         AND COALESCE(amount, 0) > 0
                                     THEN amount END), 0) as avg_amount,
+                  COALESCE(SUM(CASE WHEN feeding_type IN ('breast','bottle','bottle_breast','mixed')
+                                         AND COALESCE(amount, 0) <= 0
+                                    THEN 1 ELSE 0 END), 0) as unmeasured_count,
                   COUNT(DISTINCT date(start_time)) as active_days,
                   COUNT(DISTINCT CASE WHEN feeding_type IN ('breast','bottle','bottle_breast','mixed')
                                       THEN date(start_time) END) as milk_days
@@ -331,14 +341,18 @@ def get_record_growth_correlation(baby_id):
     ).fetchone()
 
     # 近30天睡眠统计（多一列 active_days：日均睡眠的分母）
+    # 睡眠日按醒来日归：23:00→次日 03:00 的整觉属于今天，不能因 start_time
+    # 早于 30 天窗口就被整段漏掉，也不能落到昨天拉低/抬高日均。
+    # 加明天上界：误填成未来醒来的记录不能算进「近 30 天」。
+    _sleep_tomorrow = (today + datetime.timedelta(days=1)).strftime("%Y-%m-%d")
     sleep_stats = db.execute(
-        """SELECT COALESCE(SUM(duration_minutes), 0) as total_minutes,
+        f"""SELECT COALESCE(SUM(duration_minutes), 0) as total_minutes,
                   COALESCE(AVG(duration_minutes), 0) as avg_session,
                   COUNT(*) as total_sessions,
-                  COUNT(DISTINCT date(start_time)) as active_days
+                  COUNT(DISTINCT {sleep_utils.SLEEP_DAY_EXPR}) as active_days
            FROM sleep_records
-           WHERE baby_id = ? AND date(start_time) >= ?""",
-        (baby_id, month_ago),
+           WHERE baby_id = ? AND {sleep_utils.SLEEP_DAY_EXPR} >= ? AND {sleep_utils.SLEEP_DAY_EXPR} < ?""",
+        (baby_id, month_ago, _sleep_tomorrow),
     ).fetchone()
 
     # 最近两次成长记录（用于算「变化量」）与全部记录（用于算速度）
@@ -356,7 +370,7 @@ def get_record_growth_correlation(baby_id):
     # 月龄：以最新成长记录当天为准（早产儿走纠正月龄，与成长页同一口径）；
     # 算不出月龄就不下任何分龄结论 —— 宁可不说，也不能拿错档去判。
     age_months = None
-    baby_row = db.execute('SELECT birthday, due_date FROM babies WHERE id = ?',
+    baby_row = db.execute('SELECT birthday, due_date, custom_milk_target FROM babies WHERE id = ?',
                           (baby_id,)).fetchone()
     if baby_row and baby_row['birthday']:
         _ref = growth_records[0]['record_date'] if growth_records else None
@@ -421,6 +435,13 @@ def get_record_growth_correlation(baby_id):
     if daily_sleep is not None:
         if _sband is None:
             sleep_assessment = '月龄超出参考范围，暂不评估'
+        elif not sleep_utils.sleep_judgment_applicable(age_months):
+            # 0–3 月龄：AASM 2016 不对 4 月龄以下给推荐时长，睡眠页达标卡已置
+            # not_applicable「不判定」。成长页关联卡不能还拿 WHO 14–17h 报
+            # 「偏少 / 偏多」—— 同一份记录两个页面结论打架，新生儿还会被误报异常。
+            _lo, _hi, _src = _sband
+            sleep_reference = '%g-%g 小时/天（%s，仅作参考）' % (_lo, _hi, _src)
+            sleep_assessment = '0–3 月龄睡眠个体差异大，不做达标判定'
         else:
             _lo, _hi, _src = _sband
             sleep_reference = '%g-%g 小时/天（%s）' % (_lo, _hi, _src)
@@ -437,22 +458,35 @@ def get_record_growth_correlation(baby_id):
     feeding_assessment = None
     feeding_reference = None
     if daily_milk is not None and age_months is not None:
-        from ai_engine import FEEDING_GUIDELINES, milk_band
-        _band = milk_band(int(age_months))
-        if _band:
-            _low, _high = _band['low'], _band['high']
-            feeding_reference = '%s每天%s' % (_band['label'], _band['ref_text'])
+        from ai_engine import (FEEDING_GUIDELINES, milk_band_for_age, milk_ref_phrase,
+                               custom_milk_target_ml)
+        _custom_mt = custom_milk_target_ml(dict(baby_row) if baby_row else None)
+        if _custom_mt:
+            # 医生/营养师给的自定义目标优先：不再拿标准月龄区间判高低
+            feeding_reference = '自定义目标 %g ml/日' % _custom_mt
+            feeding_assessment = '自定义目标'
         else:
-            _per, _times, _note = FEEDING_GUIDELINES[min(int(age_months), 12)]
-            _target = _per * _times
-            _low, _high = _target * 0.7, _target * 1.3
-            feeding_reference = '%d 月龄每天约 %dml' % (int(age_months), _target)
-        if daily_milk < _low:
-            feeding_assessment = '偏低'
-        elif _high is not None and daily_milk > _high:
-            feeding_assessment = '偏高'
-        else:
-            feeding_assessment = '正常'
+            # 与首页奶量卡、AI 分析同一入口：1–11 月龄走 INFANT_MILK_BANDS，
+            # ≥12 月龄走 MILK_BANDS；只有 0 月龄（未满月）才退回出生首月旧兜底。
+            _band = milk_band_for_age(int(age_months))
+            if _band:
+                _low, _high = _band['low'], _band['high']
+                feeding_reference = '%s%s' % (_band['label'], milk_ref_phrase(_band))
+            else:
+                _per, _times, _note = FEEDING_GUIDELINES[min(int(age_months), 12)]
+                _target = _per * _times
+                _low, _high = _target * 0.7, _target * 1.3
+                feeding_reference = '出生首月参考约 %dml（应用内估算）' % _target
+            _unmeasured_30d = feeding_stats["unmeasured_count"] or 0
+            if daily_milk < _low:
+                # 有未记量的奶类/亲喂时，已记 ml 低于下限不代表真的不足
+                feeding_assessment = '记录不完整' if _unmeasured_30d > 0 else '低于参考'
+            elif _high is not None and daily_milk > _high:
+                feeding_assessment = '高于参考'
+            elif _unmeasured_30d > 0 and _high is not None:
+                feeding_assessment = '记录不完整'
+            else:
+                feeding_assessment = '参考范围内'
 
     latest_growth = growth_records[0] if growth_records else None
 
@@ -466,6 +500,7 @@ def get_record_growth_correlation(baby_id):
                 "avg_amount": round(feeding_stats["avg_amount"], 1),
                 "active_days": feeding_stats["active_days"],
                 "milk_days": _milk_days,
+                "unmeasured_count": int(feeding_stats["unmeasured_count"] or 0),
                 "daily_milk": round(daily_milk, 0) if daily_milk is not None else None,
                 "reference": feeding_reference,
                 "assessment": feeding_assessment,

@@ -164,7 +164,7 @@ def _init_notifier():
                 # 类型还原：布尔与数值项从库里读回来都是字符串
                 if key.endswith("_enabled"):
                     cfg[key] = val.lower() in ("1", "true", "yes") if isinstance(val, str) else bool(val)
-                elif key.endswith(("_interval", "_days", "_timeout")):
+                elif key.endswith(("_interval", "_days", "_timeout", "_hour")):
                     try:
                         cfg[key] = float(val) if "." in str(val) else int(val)
                     except (ValueError, TypeError):
@@ -1313,23 +1313,17 @@ def _normalize_record_timestamps():
 
 
 def _repair_sleep_durations():
-    """修复历史睡眠记录的负数 / 缺失时长。
+    """修复历史睡眠记录的负数 / 缺失时长（幂等，可反复执行）。
 
-    老版本直接 end-start 相减，夜里 22:00 睡到次日 06:00 会算出 -960 分钟，
-    把「今日总睡眠」拉成负数。这里对 duration_minutes < 0 的记录按跨天重算；
-    起止时间齐全但时长为 NULL 的也一并补上。幂等，可反复执行。
+    规则统一在 sleep_utils.repair_legacy_sleep_duration，这里只负责查库与落库：
+      - `duration_minutes < 0`：老版本直接 end-start 相减，同一天里写跨夜整觉
+        （23:30→07:00）会得到负数；旧版就是按跨夜理解，仍按次日还原（≤ 24h）。
+      - `duration_minutes IS NULL` 且结束晚于开始：补上时长（≤ 24h）。
+      - ⚠ 缺时长且起止倒挂（如 18:50→18:45）**不再** +1 天：那是旧版白天填反的
+        坏记录，以前启动时会被补成 23 小时 55 分 —— 等于把已修掉的 bug 在重启时
+        写回库里。现在保持原样，由用户在编辑页改对时间（跨夜把结束日期选次日）。
     """
-    import datetime as _dt
-
-    def _minutes(start, end):
-        try:
-            s = _dt.datetime.strptime(start[:19], "%Y-%m-%d %H:%M:%S")
-            e = _dt.datetime.strptime(end[:19], "%Y-%m-%d %H:%M:%S")
-        except (ValueError, TypeError):
-            return None
-        if e <= s:
-            e += _dt.timedelta(days=1)
-        return int((e - s).total_seconds() // 60)
+    from sleep_utils import repair_legacy_sleep_duration
 
     conn = sqlite3.connect(DB_PATH)
     conn.row_factory = sqlite3.Row
@@ -1341,8 +1335,8 @@ def _repair_sleep_durations():
         ).fetchall()
         fixed = 0
         for r in rows:
-            minutes = _minutes(r["start_time"], r["end_time"])
-            if minutes is None or minutes < 0:
+            minutes = repair_legacy_sleep_duration(r["start_time"], r["end_time"], r["duration_minutes"])
+            if minutes is None:
                 continue
             conn.execute("UPDATE sleep_records SET duration_minutes = ? WHERE id = ?", (minutes, r["id"]))
             fixed += 1
@@ -1476,6 +1470,24 @@ def _run_migrations():
         note TEXT DEFAULT '',
         created_at TEXT DEFAULT (datetime('now', 'localtime')),
         FOREIGN KEY (baby_id) REFERENCES babies(id) ON DELETE CASCADE
+    )''')
+    # 出站事件 Webhook 的发件箱（notifier/event_outbox.py）：每笔新记录写一行，
+    # 后台派发线程按 pending → sending → sent/failed 推给用户配置的地址。
+    # emit 走 constants.DB_PATH 的独立连接，**不依赖 Flask g**（ai_tools 等调用方
+    # 虽然在请求上下文里，但 emit 必须自己 commit，不能搭调用方事务的便车）。
+    _ensure_table('outbound_events', '''CREATE TABLE IF NOT EXISTS outbound_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        event_type TEXT NOT NULL,
+        baby_id INTEGER DEFAULT NULL,
+        payload TEXT NOT NULL,
+        status TEXT DEFAULT 'pending',
+        attempts INTEGER DEFAULT 0,
+        claim_token TEXT DEFAULT NULL,
+        claimed_at REAL DEFAULT NULL,
+        next_retry_at REAL DEFAULT 0,
+        last_error TEXT DEFAULT '',
+        created_at TEXT NOT NULL,
+        sent_at TEXT DEFAULT NULL
     )''')
 
 
@@ -1618,6 +1630,20 @@ def _do_init() -> None:
     except Exception as e:
         app.logger.warning("推送通知模块初始化异常: %s", e)
 
+    # 出站事件 Webhook 派发线程（notifier/event_outbox.py）。
+    # 与提醒调度器不同，这里**不用文件锁**：多 worker 各起一个派发线程，
+    # 靠数据库行级认领（status=pending → sending + claim_token）保证同一行
+    # 只会被一个进程投递，锁文件反而解决不了「认领后进程崩溃」的悬挂问题。
+    # BABYCARE_DISABLE_EVENT_DISPATCHER=1 供门禁禁用：测试要精确控制投递时机，
+    # 后台线程并发重投会让断言不确定。
+    if os.environ.get("BABYCARE_DISABLE_EVENT_DISPATCHER", "").strip() not in ("1", "true"):
+        try:
+            from notifier.event_outbox import start_event_dispatcher
+            start_event_dispatcher()
+            app.logger.info("事件 Webhook 派发线程已启动（默认关闭，需在设置页配置地址）")
+        except Exception as e:
+            app.logger.warning("事件 Webhook 派发线程启动失败: %s", e)
+
     _init_done = True
 
 
@@ -1659,6 +1685,95 @@ def _lazy_init_hook():
     return None
 
 
+# ==================== 家庭成员访问模式 ====================
+# 管理员（NAS 拥有者）可在设置页把「家庭成员访问」切成只读：
+# fnOS 家庭里其它成员账号（网关 X-Trim-Isadmin=false）从此只能看不能改——
+# 防止长辈误删记录、误改设置。档位存 app_settings（family_member_mode）：
+#   full     —— 默认，与历史行为一致（家庭成员可看可写，升级不改体验）
+#   readonly —— 网关来的非管理员成员所有非读请求一律 403
+# 集中在钩子里拦而不是逐路由挂装饰器：记录写入分散在 20+ 处、且还在增加，
+# 逐点挂必然漏（漏一处就是权限口子）；钩子对新路由自动生效。
+# 只针对「网关来的真人家庭成员」：管理员、本地会话登录、集成 Token
+# （HA，已有路由级 require_admin / require_not_integration 约束）、
+# 入站 Webhook Token（独立凭据）都不受这个开关影响。
+
+_READONLY_MODE_SETTING = "family_member_mode"
+_SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
+
+
+def _family_member_mode() -> str:
+    """当前生效的家庭成员访问模式（读不到配置按 full = 历史行为）。
+
+    ⚠ 必须同时认 `settings` 与 `app_settings` 两张表：设置页的「家庭成员访问」
+    下拉是随整页 `PUT /api/settings` 一起提交的，那条路写的是 `settings` 表；
+    而在钩子里直接读 `app_settings` 会永远读到 None ⇒ 界面切成「只读」、
+    点保存也提示成功，实际一个请求都不拦（家长以为已经护住了，其实没有）。
+    两张表都读，谁有值用谁，都非法则按 full —— 宁可不拦，也不错拦。
+    """
+    raw = None
+    try:
+        from utils import _get_app_setting
+        raw = _get_app_setting(_READONLY_MODE_SETTING)
+    except Exception as e:  # noqa: BLE001 — 配置读不出不能把全站写请求打成 403
+        app.logger.warning("读取家庭成员访问模式失败（按 full 处理）: %s", e)
+        return "full"
+    if raw not in ("full", "readonly"):
+        try:
+            from utils import get_db
+            row = get_db().execute(
+                "SELECT value FROM settings WHERE key = ?", (_READONLY_MODE_SETTING,)
+            ).fetchone()
+            if row is not None:
+                # PUT /api/settings 把字符串原样存（非 JSON 编码），历史数据也可能是
+                # json.dumps 过的带引号串，两种都要认。
+                val = row["value"]
+                if isinstance(val, str):
+                    val = val.strip().strip('"')
+                raw = val
+        except Exception as e:  # noqa: BLE001 — 同上，读不出按 full
+            app.logger.warning("读取 settings 表的家庭成员访问模式失败（按 full 处理）: %s", e)
+            return "full"
+    return raw if raw in ("full", "readonly") else "full"
+
+
+@app.before_request
+def _family_member_guard():
+    """网关来的非管理员家庭成员：readonly 模式下拦下所有写请求（403）。
+
+    顺序说明：挂在 _lazy_init_hook 之后 —— Flask 按注册顺序执行 before_request，
+    初始化未完成时上一钩子已返回 503，这里不会拿到未初始化的库。
+
+    ⚠ 必须先用 environ 的网关标记短路，**不能**对集成 Token / 会话请求调
+    get_current_user()：集成 Token 的 integration_auth 标记在 view 函数内
+    （api_token 鉴权时）才设置，before_request 里调 get_current_user 会把
+    「未认证」结果写进 g._user_context 缓存，view 里再读永远是匿名 ——
+    集成 Token 的写请求会被 require_not_integration 误判成 401
+    （verify_integration_scope 真实踩过）。非网关请求不归这个档位管，
+    直接放行，不碰用户上下文。
+    """
+    if request.environ.get("BABYCARE_GATEWAY_TRUSTED") != "1":
+        return None
+    if request.method in _SAFE_METHODS:
+        return None
+    # 排除登录/鉴权自身：否则「写」登录请求也会被拦
+    if request.path.startswith("/api/auth/"):
+        return None
+    # 管理员直接放行（读头即可，不进 get_current_user 的 g 缓存）
+    if request.headers.get("X-Trim-Isadmin", "").lower() == "true":
+        return None
+    from user_context import get_current_user
+    user = get_current_user()
+    # 只拦「网关认证、非管理员」的真人成员；机器凭证与本地管理员不在此列
+    if user.source != "gateway" or user.is_admin:
+        return None
+    if _family_member_mode() != "readonly":
+        return None
+    return jsonify({
+        "success": False,
+        "message": "家庭成员账号当前为只读模式（仅可查看记录），如需记录请联系管理员在设置中调整",
+    }), 403
+
+
 
 
 
@@ -1690,7 +1805,7 @@ _AUTH_WHITELIST_EXACT = {'/', '/index.html'}
 # 它必须和 /css/ /js/ /images/ 同级放行：同意书弹窗就链到这两个页面，
 # 而「要用户同意一份他打不开的文档」既说不过去，也和 static.py 里
 # 「要在浏览器里直接打开阅读…断网时也得能读到」的设计意图自相矛盾。
-_AUTH_WHITELIST_PREFIXES = ('/css/', '/js/', '/images/', '/legal/')
+_AUTH_WHITELIST_PREFIXES = ('/css/', '/js/', '/images/', '/audio/', '/legal/')
 # webhook 是对外开放入口，靠自己的 bcw_ token 鉴权（见 blueprints/webhook.py），
 # 所以要放行全局登录校验；但该路由内部第一件事就是 verify_webhook_token，
 # 校验不过直接 401，不存在「绕过鉴权」的可能。

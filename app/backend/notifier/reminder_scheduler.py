@@ -241,6 +241,20 @@ class ReminderScheduler:
         if self.config.get("health_reminder_enabled", False):
             self._check_health_reminder(now)
 
+        # 周报 / 月报定时推送（默认关闭）。实现在 notifier.report_push，
+        # 这里只留一个挂钩：同样受 reminder_enabled 总开关与跨进程锁约束，
+        # 多 worker 下也只有持锁的那个进程会推。
+        if self.config.get("report_push_enabled", False):
+            self._check_report_push(now)
+
+    def _check_report_push(self, now: datetime):
+        """周报 / 月报到点推送。失败 / 勿扰跳过都不记账，下一轮自动重试。"""
+        try:
+            from notifier.report_push import check_and_send
+            check_and_send(self.notifier, self.db_getter, self.config, now)
+        except Exception as e:  # noqa: BLE001
+            logger.error("[Scheduler] 周期报告推送检查失败: %s", e)
+
     def _should_remind(self, key: str, interval_minutes: int) -> bool:
         """是否到点该提醒（**只读判断，不改状态**）。
 
@@ -337,10 +351,12 @@ class ReminderScheduler:
         # 逐宝宝 try：一个宝宝出错不能连累后面的（同喂奶/尿布）
         for baby in babies:
             try:
+                # 「最近一次入睡」只看不晚于现在的记录：MAX() 会把误填成未来的记录
+                # 当成最近一次，elapsed < 0 被跳过 → 一条未来记录就能让睡眠提醒一直不响。
                 last_sleep = db.execute(
                     "SELECT MAX(replace(start_time, 'T', ' ')) as last_time "
-                    "FROM sleep_records WHERE baby_id = ?",
-                    (baby["id"],),
+                    "FROM sleep_records WHERE baby_id = ? AND replace(start_time, 'T', ' ') <= ?",
+                    (baby["id"], now.strftime("%Y-%m-%d %H:%M:%S")),
                 ).fetchone()
                 if not (last_sleep and last_sleep["last_time"]):
                     continue

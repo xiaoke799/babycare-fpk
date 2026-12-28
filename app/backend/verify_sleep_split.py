@@ -136,11 +136,79 @@ chk(today_row is not None and (today_row.get("longest_night") or 0) == 240,
 chk(yday_row is not None and yday_row.get("total") == 30,
     "sleep-analysis 昨日 total=30（只含昨日小憩，不含跨夜）", str(yday_row))
 
+print("=== B2. 列表筛选/分组与统计同口径 ===")
+with app.app_context():
+    db = get_db()
+    cross_id = db.execute(
+        "SELECT id FROM sleep_records WHERE baby_id=? AND start_time=?",
+        (bid, f"{Y} 23:00:00"),
+    ).fetchone()["id"]
+r = c.get(f"/api/babies/{bid}/sleep?start={T}").get_json()
+rows_today = (r or {}).get("data") or []
+cross_row = next((x for x in rows_today if x.get("id") == cross_id), None)
+chk(cross_row is not None, "今日列表包含昨夜跨零点整觉（不再按 start_time 漏掉）",
+    f"今日 {len(rows_today)} 条")
+chk(cross_row is not None and cross_row.get("sleep_day") == T,
+    "跨夜记录 sleep_day=醒来日", str(cross_row and cross_row.get("sleep_day")))
+chk(all(x.get("sleep_day") == T for x in rows_today),
+    "今日列表每条 sleep_day 都是今天", str([x.get("sleep_day") for x in rows_today]))
+r = c.get(f"/api/babies/{bid}/sleep?start={Y}&end={Y}").get_json()
+rows_yday = (r or {}).get("data") or []
+chk(all(x.get("id") != cross_id for x in rows_yday),
+    "昨日列表不再包含已归今天的跨夜整觉", f"昨日 {len(rows_yday)} 条")
+chk(any(x.get("duration_minutes") == 30 for x in rows_yday),
+    "昨日列表仍保留昨日白天小憩", str([x.get("duration_minutes") for x in rows_yday]))
+
+print("=== B3. AI 分析窗口也按睡眠日（否则跨夜整觉被漏掉） ===")
+with app.app_context():
+    db = get_db()
+    db.execute("INSERT INTO babies (name, birthday, gender) VALUES (?,?,?)",
+               ("AI跨夜", str(today - datetime.timedelta(days=300)), "boy"))
+    bid_ai = db.execute("SELECT last_insert_rowid() AS i FROM babies").fetchone()["i"]
+    db.execute(
+        "INSERT INTO sleep_records (baby_id, start_time, end_time, duration_minutes, is_nap)"
+        " VALUES (?,?,?,?,0)",
+        (bid_ai, f"{Y} 23:00:00", f"{T} 03:00:00", 240))
+    db.commit()
+    import ai_tools
+    ai_res = ai_tools._run_analyze_baby_data({"days": 1}, db, bid_ai)
+    ai_sleep = (ai_res or {}).get("sleep") or {}
+    chk(ai_sleep.get("count") == 1,
+        "AI days=1 包含昨夜 23:00→今 03:00 的整觉",
+        str(ai_sleep))
+    chk(abs(float(ai_sleep.get("total_hours") or 0) - 4.0) < 1e-6,
+        "AI 睡眠时长=4.0h（不再少算一整段）", str(ai_sleep.get("total_hours")))
+
+print("=== B4. 成长 30 天汇总按睡眠日取窗口 ===")
+with app.app_context():
+    db = get_db()
+    db.execute("INSERT INTO babies (name, birthday, gender) VALUES (?,?,?)",
+               ("跨月界", str(today - datetime.timedelta(days=300)), "boy"))
+    bid_g = db.execute("SELECT last_insert_rowid() AS i FROM babies").fetchone()["i"]
+    lower = (today - datetime.timedelta(days=30)).isoformat()
+    before = (today - datetime.timedelta(days=31)).isoformat()
+    db.execute(
+        "INSERT INTO sleep_records (baby_id, start_time, end_time, duration_minutes, is_nap)"
+        " VALUES (?,?,?,?,0)",
+        (bid_g, f"{before} 23:00:00", f"{lower} 03:00:00", 240))
+    db.commit()
+r = c.get(f"/api/babies/{bid_g}/record-growth-correlation").get_json()
+sg = (((r or {}).get("data") or {}).get("sleep_30d") or {})
+chk(sg.get("total_sessions") == 1,
+    "成长汇总包含跨窗口下界的整觉（醒来日在窗口内）", str(sg))
+chk(abs(float(sg.get("total_hours") or 0) - 4.0) < 1e-6,
+    "成长汇总睡眠时长=4.0h", str(sg))
+
 print("=== C. 周期报告逐日柱子 ===")
 r = c.get(f"/api/babies/{bid}/periodic-report?period=week&date={T}").get_json()
 pr_daily = ((r or {}).get("data") or {}).get("daily") or []
 pr_today = next((x for x in pr_daily if x.get("date") == T), None)
 pr_yday = next((x for x in pr_daily if x.get("date") == Y), None)
+if today.weekday() == 0:
+    # 周一：昨天属于上一周，从 date=Y 的周报取昨日柱子（否则测试会跨周误红）
+    r_prev = c.get(f"/api/babies/{bid}/periodic-report?period=week&date={Y}").get_json()
+    pr_prev_daily = ((r_prev or {}).get("data") or {}).get("daily") or []
+    pr_yday = next((x for x in pr_prev_daily if x.get("date") == Y), None)
 chk(pr_today is not None and pr_today.get("sleep_minutes") == 300,
     "periodic daily 今日 sleep=300", str(pr_today))
 chk(pr_yday is not None and pr_yday.get("sleep_minutes") == 30,
@@ -175,7 +243,7 @@ print("=== G. 源码不许再用入睡日做睡眠聚合 ===")
 root = os.path.dirname(os.path.abspath(__file__))
 bad_hits = []
 for fn in ("blueprints/sleep.py", "blueprints/analytics.py", "ai_engine.py",
-           "blueprints/health.py"):
+           "blueprints/health.py", "ai_tools.py", "blueprints/growth.py"):
     path = os.path.join(root, fn)
     src = open(path, encoding="utf-8").read()
     # 睡眠聚合里出现 date(start_time) / substr(start_time,1,10) 且附近有 sleep/duration
@@ -188,8 +256,44 @@ for fn in ("blueprints/sleep.py", "blueprints/analytics.py", "ai_engine.py",
                     continue
                 bad_hits.append(f"{fn}:{i}: {line.strip()[:80]}")
 chk(not bad_hits, "睡眠聚合不再按 date(start_time) 归日", "; ".join(bad_hits[:5]))
+print("=== B5. 时间线 / 首页回看 / 最近记录同口径（锚点=醒来时间） ===")
+r = c.get(f"/api/babies/{bid}/timeline?from={T}&to={T}&limit=200&type=sleep").get_json()
+tl_today = (r or {}).get("data") or []
+tl_cross = next((e for e in tl_today if e.get("id") == cross_id), None)
+chk(tl_cross is not None, "今日时间线包含昨夜跨零点整觉（首页回看今天/时间线不漏）",
+    str([e.get("id") for e in tl_today]))
+chk(tl_cross is not None and str(tl_cross.get("time", "")).startswith(f"{T} 03:00"),
+    "时间线锚点=醒来时间 03:00（不再显示成昨天 23:00、夹在 19:00 后面倒挂）",
+    str(tl_cross and tl_cross.get("time")))
+r = c.get(f"/api/babies/{bid}/timeline?from={Y}&to={Y}&limit=200&type=sleep").get_json()
+tl_yday = (r or {}).get("data") or []
+chk(all(e.get("id") != cross_id for e in tl_yday),
+    "昨日时间线/首页回看「昨天」不再含跨夜整觉（不与今天概览重复计）", str(tl_yday))
+chk(any(e.get("duration_minutes") == 30 for e in tl_yday),
+    "昨日时间线仍保留昨日白天小憩", str([e.get("duration_minutes") for e in tl_yday]))
+r = c.get(f"/api/babies/{bid}/dashboard").get_json()
+recent = ((r or {}).get("data") or {}).get("recent_records") or []
+rec_cross = next((x for x in recent if x.get("type") == "sleep" and x.get("id") == cross_id), None)
+chk(rec_cross is not None and rec_cross.get("time") == "03:00",
+    "首页最近记录睡眠显示醒来时间 03:00", str(rec_cross))
+chk(rec_cross is not None and "4h" in (rec_cross.get("summary") or ""),
+    "首页最近记录睡眠时长仍为 4h", str(rec_cross and rec_cross.get("summary")))
+# 负向对照：时间线若退回 date(start_time)，昨日范围就会把跨夜整觉捞进昨天
+with app.app_context():
+    db = get_db()
+    row = db.execute("SELECT start_time, end_time, duration_minutes FROM sleep_records WHERE id=?",
+                     (cross_id,)).fetchone()
+    raw_hit = db.execute(
+        "SELECT id FROM sleep_records WHERE baby_id=? AND date(start_time) >= ? AND date(start_time) <= ?",
+        (bid, Y, Y)).fetchall()
+chk(any(x["id"] == cross_id for x in raw_hit),
+    "对照：若按 date(start_time) 过滤，昨日确实会捞到这条跨夜整觉（证明上面断言非恒真）",
+    str(row["start_time"]) if row else "")
+
 chk("date(COALESCE(end_time, start_time))" in open(
-    os.path.join(root, "sleep_utils.py"), encoding="utf-8").read(),
+    os.path.join(root, "sleep_utils.py"), encoding="utf-8").read()
+    or "COALESCE(NULLIF(end_time, ''), start_time)" in open(
+        os.path.join(root, "sleep_utils.py"), encoding="utf-8").read(),
     "sleep_utils 定义 wake-day 表达式")
 
 print("=== H. 无记录不编造日均 ===")

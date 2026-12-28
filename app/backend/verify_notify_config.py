@@ -27,9 +27,10 @@ NBPY_PATH = os.path.join(HERE, "blueprints", "notifications.py")
 ok = True
 
 
-def chk(label, cond):
+def chk(label, cond, detail=None):
     global ok
-    print(("  [OK]   " if cond else "  [FAIL] ") + label)
+    print(("  [OK]   " if cond else "  [FAIL] ") + label
+          + ("" if cond or detail is None else ("  got=%r" % (detail,))))
     if not cond:
         ok = False
 
@@ -127,13 +128,79 @@ print("=== 五、数值型配置的范围与后端一致 ===")
 _int_block = re.search(r"_INT_RANGES\s*=\s*\{(.*?)\}", nbpy, re.S).group(1)
 int_ranges = {k: (lo, hi) for k, lo, hi in
               re.findall(r'"([a-z_0-9]+)":\s*\((\d+),\s*(\d+)\)', _int_block)}
-for key, eid in [('vaccine_reminder_days', 'notifyVaccineDays')]:
+# 所有数值项都要在这里列：只查一项的旧版本漏了「界面 min/max 与后端夹紧区间不一致」
+for key, eid in [('vaccine_reminder_days', 'notifyVaccineDays'),
+                 ('health_reminder_days', 'notifyHealthReminderDays'),
+                 ('report_push_hour', 'notifyReportPushHour')]:
     if key in int_ranges:
         lo, hi = int_ranges[key]
         mm = re.search(r'id="%s"[^>]*?min="(\d+)"[^>]*?max="(\d+)"' % eid, html)
         chk("%s 的 min/max(%s/%s) 与后端 (%s,%s) 一致"
             % (key, mm.group(1) if mm else '?', mm.group(2) if mm else '?', lo, hi),
             bool(mm) and mm.group(1) == lo and mm.group(2) == hi)
+
+print()
+print("=== 六、真 Flask：存得进去、读得回来（不能只对静态文本） ===")
+# 前面五节全是静态字符串比对：它证明不了「点保存真的写进后端」。
+# 2026-12-27 新暴露的周报推送 / 事件 Webhook 六项配置，这里用测试客户端过一遍真接口。
+import json as _json
+import tempfile
+
+_tmp = tempfile.mkdtemp(prefix="bc_notify_gate_")
+os.environ["BABYCARE_DATA_DIR"] = _tmp
+os.environ["BABYCARE_DB_PATH"] = os.path.join(_tmp, "babycare.db")
+os.environ["BABYCARE_LOG_DIR"] = os.path.join(_tmp, "logs")
+os.environ["BABYCARE_CONFIG_DIR"] = _tmp
+sys.path.insert(0, HERE)
+
+try:
+    import server as _server
+
+    _server.app.config["TESTING"] = True
+    with _server.app.app_context():
+        _server.init_db()
+    _client = _server.app.test_client()
+    # 网关层注入的登录头：直接打 Flask 时没有它，鉴权会 401（不是配置存不进去）
+    _hdr = {"X-Trim-Userid": "gate", "X-Trim-Username": "gate", "X-Trim-Isadmin": "true"}
+    # 光带头还不够：必须显式声明「可信网关」，否则服务端按直连处理、头部一律不采信
+    _gw = {"BABYCARE_GATEWAY_TRUSTED": "1"}
+    _payload = {
+        "report_push_enabled": True, "report_push_period": "both", "report_push_hour": 9,
+        "event_webhook_enabled": True, "event_webhook_url": "https://example.com/bc-events",
+        "event_webhook_secret": "secret123456",
+    }
+    _r = _client.post("/api/notifications/config", headers=_hdr, environ_base=_gw,
+                      data=_json.dumps(_payload), content_type="application/json")
+    _cfg = ((_r.get_json() or {}).get("config")) or {}
+    _r2 = _client.get("/api/notifications/config", headers=_hdr, environ_base=_gw)
+    _cfg2 = ((_r2.get_json() or {}).get("config")) or {}
+    chk("POST 配置 200", _r.status_code == 200, _r.status_code)
+    chk("report_push_enabled 存进去了", _cfg2.get("report_push_enabled") is True,
+        _cfg2.get("report_push_enabled"))
+    chk("report_push_period = both", _cfg2.get("report_push_period") == "both",
+        _cfg2.get("report_push_period"))
+    chk("report_push_hour = 9", _cfg2.get("report_push_hour") == 9, _cfg2.get("report_push_hour"))
+    chk("event_webhook_url 存进去了",
+        _cfg2.get("event_webhook_url") == "https://example.com/bc-events",
+        _cfg2.get("event_webhook_url"))
+    chk("webhook 密钥回传打码（不泄露明文）",
+        "secret123456" not in str(_cfg2.get("event_webhook_secret")),
+        _cfg2.get("event_webhook_secret"))
+    # 打码值原样回传 = 用户没改 → 必须保持原密钥，不能写成 ****
+    _client.post("/api/notifications/config", headers=_hdr, environ_base=_gw,
+                 data=_json.dumps({"event_webhook_secret": _cfg2.get("event_webhook_secret")}),
+                 content_type="application/json")
+    _cfg3 = ((_client.get("/api/notifications/config", headers=_hdr, environ_base=_gw).get_json() or {}).get("config")) or {}
+    chk("打码值原样回传不覆盖原密钥",
+        _cfg3.get("event_webhook_secret") == _cfg2.get("event_webhook_secret"),
+        (_cfg3.get("event_webhook_secret"), _cfg2.get("event_webhook_secret")))
+    # 非法枚举必须 400，不能静默存成 "weekly"
+    _bad = _client.post("/api/notifications/config", headers=_hdr, environ_base=_gw,
+                        data=_json.dumps({"report_push_period": "weekly"}),
+                        content_type="application/json")
+    chk("report_push_period 非法值 → 400", _bad.status_code == 400, _bad.status_code)
+except Exception as err:  # noqa: BLE001
+    chk("真 Flask 往返可以跑起来（%s）" % type(err).__name__, False, err)
 
 print()
 print("通过" if ok else "存在失败项")

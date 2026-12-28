@@ -396,6 +396,18 @@ SINK_RE = re.compile(
     r"(?<![\w.])fetch\s*\(|window\.open\s*\(|<img\b|\.src\s*=|\.href\s*=|"
     r"location\.href\s*=|console\.log\s*\("
 )
+
+
+def is_prefix_sink(line):
+    """这一行是不是「自己知道要拼前缀」的直连出口。
+
+    `new Audio(...)` 与 <img src> / .src= 同类：参数就是完整 URL，浏览器不会
+    再帮忙补应用前缀，所以调用方必须自己带网关前缀（2026-12-26 安抚音效 12 首
+    音乐全 401 就是漏了这一步）。它不是接口调用，不算「先拼进变量再交 api()」。
+    """
+    if SINK_RE.search(line):
+        return True
+    return re.search(r"new\s+(?:Audio|Image)\s*\(", line) is not None
 prefix_suspicious = []
 prefix_sink_count = 0
 for lineno, line in enumerate(js_lines, 1):
@@ -406,7 +418,7 @@ for lineno, line in enumerate(js_lines, 1):
         continue
     if 'fullUrl =' in line or 'apiBase:' in line:
         continue  # api() 自身实现 / App 定义
-    if SINK_RE.search(line):
+    if is_prefix_sink(line):
         prefix_sink_count += 1
         continue
     # 允许上一行是 window.location.href = 的跨行模板串
@@ -439,6 +451,10 @@ check(not bare_call_has_prefix("window.open(`/api/babies/${App.currentBaby}/vacc
       '负向对照：未带前缀的 window.open(/api/...) 会被裸调用扫描拦下')
 check(bare_call_has_prefix("window.open(`${App.apiBase}/api/babies/${App.currentBaby}/vaccines/export?format=csv`, '_blank');"),
       '正向对照：带 ${App.apiBase} 的 window.open 通过')
+check(is_prefix_sink("const audio = new Audio((window.GATEWAY_PREFIX || '') + '/audio/x.mp3');"),
+      '正向对照：new Audio(带前缀的静态资源地址) 算直连出口，不算「先拼进变量」')
+check(not is_prefix_sink("const u = window.GATEWAY_PREFIX + '/audio/x.mp3';"),
+      '负向对照：把前缀先拼进普通变量仍会被判为可疑（挡回「拼进变量再交 api()」老写法）')
 check(method_of("{ method, body: JSON.stringify(data) }") == '?',
       '负向对照：method 是变量时判为未知（不误报成 GET）')
 check(method_of("{ method: 'PUT', body: '{}' }") == 'PUT' and method_of('') == 'GET',

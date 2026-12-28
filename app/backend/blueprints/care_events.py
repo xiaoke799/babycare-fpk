@@ -17,7 +17,8 @@ import datetime
 from flask import Blueprint, request, jsonify
 
 from utils import get_db, json_body, normalize_author
-from validators import (validate_enum, validate_date, validate_text_length, validate_datetime,
+from notifier.event_outbox import emit_record_event
+from validators import (validate_enum, validate_date, validate_text_length, validate_datetime, validate_record_time,
                         validate_duration, validate_amount,
                         VALID_CARE_EVENT_TYPES, VALID_DOSE_UNITS, NOTE_MAX_LENGTH,
                         VALID_SUPPLEMENT_SUBSTANCES)
@@ -71,7 +72,7 @@ def validate_care_fields(data, require_type=True):
         values["event_type"] = event_type
 
     if "start_time" in data or require_type:
-        ok, start_time, err = validate_datetime(data.get("start_time"), "时间")
+        ok, start_time, err = validate_record_time(data.get("start_time"), "时间")
         if not ok:
             return None, err
         if not start_time:
@@ -164,6 +165,7 @@ def add_care_event(baby_id):
     )
     db.commit()
     row = db.execute("SELECT * FROM care_events WHERE id = last_insert_rowid()").fetchone()
+    emit_record_event("care_events", row["id"])
     return jsonify({"success": True, "message": "记录已添加", "data": dict(row)})
 
 

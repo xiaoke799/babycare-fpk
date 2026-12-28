@@ -118,13 +118,34 @@ TIMELINE_FIXTURE = [
 ]
 
 ALL_TYPES = sorted({e["type"] for e in TIMELINE_FIXTURE})
-# 时间线类目的单字图标（与 app.js TIMELINE_TYPE_MAP 对齐）
+# 时间线类目的图标（与 app.js TL_ICON 对齐）：优先取 <use href="#icon-x">，回退到单字
 ICON_BY_TYPE = {
-    "feeding": "喂", "sleep": "睡", "diaper": "布", "pumping": "吸", "teething": "牙",
-    "care": "护",
-    "temperature": "温", "medication": "药", "vaccine": "苗", "checkup": "检", "diary": "记",
-    "photo": "图", "growth": "长", "milestone": "★", "solidfood": "辅", "tummy": "趴",
-    "fontanelle": "囟", "leap": "跃", "allergy": "敏",
+    "feeding": "bottle", "sleep": "moon", "diaper": "diaper", "pumping": "pumping",
+    "teething": "tooth", "care": "care",
+    "temperature": "thermometer", "medication": "pill", "vaccine": "syringe",
+    "checkup": "stethoscope", "diary": "text",
+    "photo": "image", "growth": "chart", "milestone": "trophy", "solidfood": "bowl",
+    "tummy": "activity", "fontanelle": "circle", "leap": "rocket", "allergy": "shield",
+}
+
+MILK_TODAY = {
+    "date": D_TODAY, "target_ml": 650, "min_ml": 600, "max_ml": 700,
+    "range_type": "range", "method": "auto", "detail": "12–17 月龄：奶量参考 600–700ml/天（月龄 15.2）",
+    "today_amount": 620, "today_count": 3, "unmeasured_count": 0,
+    "percent": 95, "status": "in_range",
+    "note": "按有 ml 记录的喂养统计；母乳亲喂未记量不计入",
+    "basis": "国家卫生健康委《儿童喂养与营养指导技术规范》", "method_note": "口径说明占位",
+    "disclaimer": "不构成医疗建议，不能替代医生", "source_url": "https://www.nhc.gov.cn/",
+}
+# 昨天：只喂了一次、量明显低于参考区间 —— 用来验证「换日期 = 换数字 + 换状态」
+MILK_YEST = {
+    "date": D_YEST, "target_ml": 650, "min_ml": 600, "max_ml": 700,
+    "range_type": "range", "method": "auto", "detail": "12–17 月龄：奶量参考 600–700ml/天（月龄 15.2）",
+    "today_amount": 480, "today_count": 1, "unmeasured_count": 0,
+    "percent": 74, "status": "below",
+    "note": "按有 ml 记录的喂养统计；母乳亲喂未记量不计入",
+    "basis": "国家卫生健康委《儿童喂养与营养指导技术规范》", "method_note": "口径说明占位",
+    "disclaimer": "不构成医疗建议，不能替代医生", "source_url": "https://www.nhc.gov.cn/",
 }
 
 FAKE = {
@@ -135,6 +156,7 @@ FAKE = {
         "today_feeding": {"count": 2, "total_amount": 270},
         "today_sleep": {"total_minutes": 210},
         "today_diaper": {"count": 2},
+        "milk_target": MILK_TODAY,
         "latest_growth": {"record_date": D_TODAY, "height": 75.5, "weight": 9.8,
                           "bmi": 17.2, "head_circumference": 45.0},
         "latest_milestones": [],
@@ -144,6 +166,14 @@ FAKE = {
         ],
     }},
 }
+
+
+def milk_target_payload(params):
+    """按 date 参数返回不同那天的奶量，用来验「换了日期真的换了数」。"""
+    day_arg = (params.get("date") or [""])[0][:10]
+    if day_arg == D_YEST:
+        return {"success": True, "date": D_YEST, "data": MILK_YEST}
+    return {"success": True, "date": day_arg or D_TODAY, "data": dict(MILK_TODAY, date=day_arg or D_TODAY)}
 
 
 def timeline_payload(params):
@@ -188,6 +218,9 @@ class Handler(SimpleHTTPRequestHandler):
         if path.startswith("/api/"):
             if re.match(r"^/api/babies/\d+/timeline$", path):
                 return self._send_json(timeline_payload(params))
+            # 首页回看态的奶量卡：按 date 返回那天的数（验「真的换数」而不是换了个标题）
+            if re.match(r"^/api/babies/\d+/milk-target$", path):
+                return self._send_json(milk_target_payload(params))
             return self._send_json(
                 FAKE.get(path, {"success": True, "data": [], "total": 0}))
         self.path = path
@@ -216,7 +249,11 @@ setTimeout(async function(){
   function txt(id){ var e = document.getElementById(id); return e ? e.textContent : 'NULL'; }
   function disp(id){ var e = document.getElementById(id); return e ? getComputedStyle(e).display : 'NULL'; }
   function icons(sel){ return Array.prototype.map.call(document.querySelectorAll(sel),
-      function(e){ return e.textContent.trim(); }).join(''); }
+      function(e){
+        var u = e.querySelector('use');
+        var h = u ? String(u.getAttribute('href') || '') : '';
+        return h ? h.replace(/^#icon-/, '') : e.textContent.trim();
+      }).join(','); }
   function classes(sel){
     var s = {}; Array.prototype.forEach.call(document.querySelectorAll(sel), function(el){
       Array.prototype.forEach.call(el.classList, function(c){
@@ -281,6 +318,8 @@ setTimeout(async function(){
     log.push('homeTodayQA=' + disp('homeQuickActions'));
     log.push('homeTodayBody=' + disp('homeBodySection'));
     log.push('homeTodayGreet=' + document.querySelector('.home-greeting-title').textContent);
+    log.push('homeTodayMilkTitle=' + txt('homeMilkTitleText'));
+    log.push('homeTodayMilkNow=' + txt('homeMilkNow'));
 
     document.querySelector('#homeDateBar [data-home-offset="1"]').click();
     await wait(800);
@@ -300,6 +339,22 @@ setTimeout(async function(){
       function(e){ return e.textContent; }).join('/'));
     log.push('homeYestInput=' + (document.getElementById('homeDateInput')||{}).value);
     log.push('homeYestUrl=' + lastUrl());
+    // 奶量卡：回看态必须换成那天的量、那天的标题，并且收起「调整」
+    log.push('homeYestMilkTitle=' + txt('homeMilkTitleText'));
+    log.push('homeYestMilkNow=' + txt('homeMilkNow'));
+    log.push('homeYestMilkStatus=' + txt('homeMilkPercent'));
+    log.push('homeYestMilkDetail=' + txt('homeMilkDetail'));
+    log.push('homeYestMilkCard=' + disp('homeMilkCard'));
+    log.push('homeYestMilkEdit=' + disp('milkTargetEditBtn'));
+    log.push('homeYestFeedMl=' + txt('homeFeedingMl'));
+    log.push('homeYestMilkUrl=' + (window.__milkUrls[window.__milkUrls.length-1] || 'n/a'));
+    // 说明弹窗里那块统计在回看态必须叫「当日统计」，不能还是「今日统计」
+    document.getElementById('milkInfoBtn').click();
+    await wait(200);
+    log.push('homeYestMilkInfoLabel=' + txt('milkInfoTodayLabel'));
+    log.push('homeYestMilkInfoShown=' + ((document.getElementById('milkInfoModal')||{}).className || 'NULL'));
+    document.getElementById('closeMilkInfoModal').click();
+    await wait(150);
 
     var input = document.getElementById('homeDateInput');
     input.value = window.__oldDay;
@@ -317,6 +372,10 @@ setTimeout(async function(){
     log.push('homeBackQA=' + disp('homeQuickActions'));
     log.push('homeBackBody=' + disp('homeBodySection'));
     log.push('homeBackUrl=' + lastUrl());
+    // 切回今天：奶量卡必须复原（标题、数字、调整按钮都回来）
+    log.push('homeBackMilkTitle=' + txt('homeMilkTitleText'));
+    log.push('homeBackMilkNow=' + txt('homeMilkNow'));
+    log.push('homeBackMilkEdit=' + disp('milkTargetEditBtn'));
 
     // ---------- 三、关于页二维码 ----------
     // 重点验「图片真的加载出来了」：src 是按网关前缀拼的，拼错只会在界面上留个
@@ -454,17 +513,20 @@ def main():
 window.__errs = [];
 window.addEventListener('error', function(e){ window.__errs.push(String(e.message)); });
 window.__tlUrls = [];
+window.__milkUrls = [];
 window.__oldDay = %s;
 window.__oldDay2 = %s;
 (function(){ var f = window.fetch;
-  window.fetch = function(u){ try { if (String(u).indexOf('/timeline') >= 0) window.__tlUrls.push(String(u)); } catch(e){}
+  window.fetch = function(u){ try { if (String(u).indexOf('/timeline') >= 0) window.__tlUrls.push(String(u));
+    if (String(u).indexOf('/milk-target') >= 0) window.__milkUrls.push(String(u)); } catch(e){}
     return f.apply(this, arguments); }; })();
 </script>
 </head>""" % (json.dumps(D_OLD), json.dumps(D_OLD2))
     variant = variant.replace("</head>", probe_head, 1)
     variant = variant.replace("</body>", PROBE_BODY, 1)
 
-    variant_path = os.path.join(FRONTEND, "_tmp_timeline_probe.html")
+    # 页名带 pid，避免同一门禁并发跑两份时互相删页（会假红成「页面不存在」）
+    variant_path = os.path.join(FRONTEND, "_tmp_timeline_probe_%d.html" % os.getpid())
     with open(variant_path, "w", encoding="utf-8") as f:
         f.write(variant)
 
@@ -472,7 +534,7 @@ window.__oldDay2 = %s;
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
 
     profile = tempfile.mkdtemp(prefix="edge_tl_")
-    url = "http://127.0.0.1:%d%s_tmp_timeline_probe.html" % (PORT, APP_PREFIX)
+    url = "http://127.0.0.1:%d%s/%s" % (PORT, APP_PREFIX, os.path.basename(variant_path))
     try:
         out = subprocess.run(
             [EDGE, "--headless=new", "--disable-gpu", "--no-first-run",
@@ -547,7 +609,7 @@ window.__oldDay2 = %s;
         check("类型筛选把 type 参数发到接口（服务端筛选生效）",
               "type=teething" in d("filterUrl"), d("filterUrl"))
         check("筛「出牙」后列表只剩出牙那一条",
-              d("filteredItems") == "1" and d("filteredIcons") == "牙",
+              d("filteredItems") == "1" and d("filteredIcons") == "tooth",
               {"items": d("filteredItems"), "icons": d("filteredIcons")})
         check("筛选请求带上了 limit=2000", "limit=2000" in d("filterUrl"), d("filterUrl"))
 
@@ -586,9 +648,44 @@ window.__oldDay2 = %s;
               d("homeYestUrl"))
         check("回看态列出那天的 5 条记录", d("homeYestItems") == "5", d("homeYestItems"))
         check("回看态列表用的是时间线同一套图标",
-              "温" in d("homeYestIcons") and "药" in d("homeYestIcons"), d("homeYestIcons"))
+              "thermometer" in d("homeYestIcons") and "pill" in d("homeYestIcons"), d("homeYestIcons"))
         check("回看态条目文案正确（用药名）", "布洛芬" in d("homeYestTitles"), d("homeYestTitles"))
         check("回看态日期输入框同步为所选日期", d("homeYestInput") == D_YEST, d("homeYestInput"))
+
+        # 奶量卡必须跟着日期走：标题换日期、数字换那天的、只读态收起「调整」。
+        # 这一块曾经「三卡换了、奶量卡不动」，历史日期下面顶着今天的数字和「今日奶量」。
+        yest_md = "%d月%d日" % (int(D_YEST[5:7]), int(D_YEST[8:10]))
+        check("首页初始态：奶量卡标题是「今日奶量」", d("homeTodayMilkTitle") == "今日奶量",
+              d("homeTodayMilkTitle"))
+        check("首页初始态：奶量卡显示今天的量（620）", d("homeTodayMilkNow") == "620",
+              d("homeTodayMilkNow"))
+        check("点「昨天」后奶量卡标题换成那天的日期", d("homeYestMilkTitle") == yest_md + "奶量",
+              {"实际": d("homeYestMilkTitle"), "期望": yest_md + "奶量"})
+        check("回看态奶量标题里没有「今日」", "今日" not in d("homeYestMilkTitle"),
+              d("homeYestMilkTitle"))
+        check("回看态奶量数字按那天算（480，不是今天的 620）", d("homeYestMilkNow") == "480",
+              d("homeYestMilkNow"))
+        check("回看态奶量状态跟着那天走（低于参考）", d("homeYestMilkStatus") == "低于参考",
+              d("homeYestMilkStatus"))
+        check("回看态奶量卡补了「当日 N 次」", d("homeYestMilkDetail").startswith("当日 1 次"),
+              d("homeYestMilkDetail"))
+        check("回看态奶量卡可见（不是被隐藏了事）", d("homeYestMilkCard") != "none",
+              d("homeYestMilkCard"))
+        check("回看态收起「调整」（只读视图不许改当前目标）", d("homeYestMilkEdit") == "none",
+              d("homeYestMilkEdit"))
+        check("回看态「喂奶」卡脚注写那天的奶量", d("homeYestFeedMl") == "共 480 ml",
+              d("homeYestFeedMl"))
+        check("奶量请求真的带上了 date 参数", ("date=" + D_YEST) in d("homeYestMilkUrl"),
+              d("homeYestMilkUrl"))
+        check("回看态说明弹窗的统计块改称「当日统计」", d("homeYestMilkInfoLabel") == "当日统计",
+              d("homeYestMilkInfoLabel"))
+        check("回看态说明弹窗能正常打开", "show" in d("homeYestMilkInfoShown"),
+              d("homeYestMilkInfoShown"))
+        check("点回「今天」后奶量卡标题复原", d("homeBackMilkTitle") == "今日奶量",
+              d("homeBackMilkTitle"))
+        check("点回「今天」后奶量数字复原", d("homeBackMilkNow") == "620", d("homeBackMilkNow"))
+        check("点回「今天」后「调整」按钮恢复", d("homeBackMilkEdit") != "none",
+              d("homeBackMilkEdit"))
 
         # 手选的是「30 天前」那一天（from=to=同日），那天有体检 + 日记 2 条；
         # 照片在 31 天前，属于另一天，不该被算进来 —— 顺带验了单日取数没有多捞。

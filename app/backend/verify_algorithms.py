@@ -409,24 +409,27 @@ check("出生第 5 天无体重 → 约 510ml（旧实现除锚点日外一律�
 _b8 = {"birthday": (dt.date.today() - dt.timedelta(days=250)).strftime("%Y-%m-%d"),
        "custom_milk_target": None}
 _e8 = _estimate_milk_target(_b8, None) or {}
-check("8 月龄无体重 → 720ml（240×3，落在指南 700–800 内）",
-      _e8.get("target_ml") == 720, _e8)
+check("8 月龄无体重 → 750ml（700–800 中值，落在指南区间内）",
+      _e8.get("target_ml") == 750 and _e8.get("min_ml") == 700 and _e8.get("max_ml") == 800, _e8)
 
 _b12 = {"birthday": (dt.date.today() - dt.timedelta(days=370)).strftime("%Y-%m-%d"),
         "custom_milk_target": None}
 _e12 = _estimate_milk_target(_b12, None) or {}
-check("1 岁以上 → 500ml", _e12.get("target_ml") == 500, _e12)
+check("满 12 月龄 → 650ml（12–17 月龄参考 600–700 中值）",
+      _e12.get("target_ml") == 650 and _e12.get("min_ml") == 600 and _e12.get("max_ml") == 700, _e12)
 
 print("\n=== B9. 奶量档位按满月龄，不按天数折算 ===")
 _b6 = {"birthday": gu.add_calendar_months(dt.date.today(), -6).strftime("%Y-%m-%d"),
        "custom_milk_target": None}
 _e6 = _estimate_milk_target(_b6, None) or {}
-check("满 6 月龄无体重 → 200×4 = 800ml", _e6.get("target_ml") == 800, _e6)
+check("满 6 月龄无体重 → 900ml（800–1000 中值，与区间同一真值源）",
+      _e6.get("target_ml") == 900 and _e6.get("min_ml") == 800 and _e6.get("max_ml") == 1000, _e6)
 
 _b7 = {"birthday": gu.add_calendar_months(dt.date.today(), -7).strftime("%Y-%m-%d"),
        "custom_milk_target": None}
 _e7 = _estimate_milk_target(_b7, None) or {}
-check("满 7 月龄 → 800ml（不高于 6 月龄，单调不升）", _e7.get("target_ml") == 800, _e7)
+check("满 7 月龄 → 825ml（750–900 中值，不高于 6 月龄，单调不升）",
+      _e7.get("target_ml") == 825 and _e7.get("min_ml") == 750 and _e7.get("max_ml") == 900, _e7)
 
 print("\n=== B10. 囟门闭合提示位（只提示不诊断）===")
 from blueprints.development import _fontanelle_hint
@@ -607,7 +610,8 @@ check("蛋类给出膳食宝塔的分量（15~50g 或 25~50g）",
       ("15~50g" in _all_tips or "15-50g" in _all_tips) and ("25~50g" in _all_tips or "25-50g" in _all_tips),
       _all_tips[:200])
 
-check("12 月龄写明 13~24 月龄奶量约 500ml", "500ml" in _g[12]["tips"], _g[12]["tips"])
+check("12 月龄写明 12~17 月龄 600~700ml、18~24 月龄 400~600ml",
+      "600~700ml" in _g[12]["tips"] and "400~600ml" in _g[12]["tips"], _g[12]["tips"])
 check("12 月龄不再把鲜奶写成「逐步过渡」的唯一选择",
       "母乳" in _g[12]["tips"] or "配方奶" in _g[12]["tips"], _g[12]["tips"])
 
@@ -628,11 +632,11 @@ check("7 月龄建议里出现蛋黄、且没有米汤",
       _adv7 and "蛋黄" in _adv7["content"] and "米汤" not in _adv7["content"],
       _adv7["content"][:160] if _adv7 else None)
 
-# 14 月龄走 12 档，仍要看到 500ml 与「母乳可以继续」的表述（不是「必须换鲜奶」）
+# 14 月龄走 12 档，仍要看到 12~17 月龄 600~700ml 与「母乳可以继续」的表述（不是「必须换鲜奶」）
 _baby14 = {'birthday': _birthday_months_ago(14), 'name': '测试'}
 _adv14 = _ai.get_solid_food_advice(_baby14)
-check("14 月龄建议走 12 档并含 500ml",
-      _adv14 and "500ml" in _adv14["content"], _adv14["content"][:160] if _adv14 else None)
+check("14 月龄建议走 12 档并含 12~17 月龄 600~700ml",
+      _adv14 and "600~700ml" in _adv14["content"], _adv14["content"][:160] if _adv14 else None)
 
 # ---- 第三十八轮：2 岁以上不再借用「13~24 月龄」那一条 ----
 # 旧取表是 SOLID_FOOD_GUIDE.get(min(age, 12))：3 岁、5 岁的孩子都收到
@@ -689,8 +693,8 @@ _sfstage = _ai.solid_food_stage
 check("档位标题：6~11 月龄 = 辅食添加建议",
       _sfstage(6)["title"] == "辅食添加建议" and _sfstage(11)["title"] == "辅食添加建议",
       (_sfstage(6)["title"], _sfstage(11)["title"]))
-check("档位标题：12 档（12~23 月龄）不再叫「辅食添加」，并写明 13~24 月龄口径",
-      "辅食" not in _sfstage(12)["title"] and "13~24" in _sfstage(12)["title"],
+check("档位标题：12 档不再叫「辅食添加」，并按满 12 月龄起覆盖 12~24 月龄",
+      "辅食" not in _sfstage(12)["title"] and "12~24" in _sfstage(12)["title"],
       _sfstage(12)["title"])
 check("档位标题：24 档与 36 档分别标明 2~3 岁 / 4~5 岁，不再共用「学龄前」",
       "2~3 岁" in _sfstage(24)["title"] and "4~5 岁" in _sfstage(36)["title"]
@@ -867,24 +871,24 @@ def _feed_rec(ftype, amount, day_offset=0):
 
 
 _baby18 = {'birthday': _birthday_months_ago(18), 'name': '测试'}
-# 18 月龄：三餐（amount 单位克）+ 两次奶（250×2 = 500ml），正是指南 13–24 月龄的口径
+# 18 月龄：三餐（amount 单位克）+ 两次奶（250×2 = 500ml），落在国家指南 18–24 月龄 400–600ml 内
 _r18 = [_feed_rec('solid', 100), _feed_rec('solid', 100), _feed_rec('solid', 100),
         _feed_rec('bottle', 250), _feed_rec('bottle', 250)]
 _t18 = [i['title'] for i in _ai.analyze_feeding(_baby18, _r18)]
-check("18 月龄 500ml/日 + 三餐：不判「喂养频率」（次数不适用于 13 月龄以上）",
+check("18 月龄 500ml/日 + 三餐：不判「喂养频率」（次数不适用于 18 月龄以上）",
       not any('频率' in t for t in _t18), _t18)
-check("18 月龄 500ml/日：既不报偏少也不报偏多",
-      '每日奶量偏少' not in _t18 and '每日奶量偏多' not in _t18, _t18)
+check("18 月龄 500ml/日：既不报低于参考也不报高于参考",
+      '奶量低于参考' not in _t18 and '奶量高于参考' not in _t18, _t18)
 
 _t18b = [i['title'] for i in _ai.analyze_feeding(
     _baby18, [_feed_rec('bottle', 100), _feed_rec('bottle', 100)])]
-check("18 月龄每日 200ml：报「每日奶量偏少」", '每日奶量偏少' in _t18b, _t18b)
-check("18 月龄每日 200ml：不复用「单次奶量偏少」（13 月龄以上不判单次量）",
+check("18 月龄每日 200ml：报「奶量低于参考」", '奶量低于参考' in _t18b, _t18b)
+check("18 月龄每日 200ml：不复用「单次奶量偏少」（12 月龄以上不判单次量）",
       '单次奶量偏少' not in _t18b, _t18b)
 
 _t18c = [i['title'] for i in _ai.analyze_feeding(
     _baby18, [_feed_rec('bottle', 300) for _ in range(5)])]
-check("18 月龄每日 1500ml：报「每日奶量偏多」", '每日奶量偏多' in _t18c, _t18c)
+check("18 月龄每日 1500ml：报「奶量高于参考」", '奶量高于参考' in _t18c, _t18c)
 
 # 10 月龄：150ml×3 是正常奶量；辅食 100g×4 若按「所有 amount 一起平均」
 # 会得到 (450+400)/7 = 121ml，被判成「单次奶量偏少」。
@@ -894,10 +898,14 @@ _t10 = [i['title'] for i in _ai.analyze_feeding(_baby10, _r10)]
 check("10 月龄：辅食克数不参与「单次奶量」平均（150ml 不判偏少）",
       '单次奶量偏少' not in _t10, _t10)
 
-check("TODDLER_MILK_ML = 500（全仓唯一真值源）", _ai.TODDLER_MILK_ML == 500, _ai.TODDLER_MILK_ML)
+check("TODDLER_MILK_ML = 650（12–17 月龄 600–700 中值；18–24 另走 500 档）",
+      _ai.TODDLER_MILK_ML == 650 and _ai.TODDLER_MILK_LOW_ML == 600 and _ai.TODDLER_MILK_HIGH_ML == 700,
+      _ai.TODDLER_MILK_ML)
 _ans20 = _ai._answer_feeding("奶量够吗", None, None, {'age_months': 20})
-check("_answer_feeding 20 月龄写「约 500ml」，不再写 400-500ml",
-      "约 500ml" in _ans20 and "400-500" not in _ans20, _ans20[:160])
+check("_answer_feeding 20 月龄写「18–24 月龄 400–600ml」，不再写旧约 500ml",
+      "400–600ml" in _ans20 and "18–24 月龄" in _ans20 and "约 500ml" not in _ans20, _ans20[:180])
+check("_answer_feeding 末尾附「记录参考，不构成医疗建议」",
+      "不构成医疗建议" in _ans20, _ans20[-120:])
 
 print("\n=== B17. 喂奶间隔只算奶：辅食不参与间隔与「上次喂奶」===")
 
@@ -973,44 +981,46 @@ check("analyze_feeding 的 is_toddler 门槛 = 满 12 月龄（不是 13）",
       "is_toddler = age_months is not None and age_months >= 12" in _src_ai18)
 check("源码里不再有「>= 13」的 toddler 门槛",
       "is_toddler = age_months is not None and age_months >= 13" not in _src_ai18)
-check("_answer_feeding 逐月档止于 11 月龄（12 月龄起不再给 600ml 档）",
-      "age_months is not None and age_months <= 11" in _src_ai18)
+check("_answer_feeding 1–11 月龄走 INFANT_MILK_BANDS（12 月龄起走 MILK_BANDS）",
+      "elif band and int(age_months) <= 11:" in _src_ai18
+      and "band = milk_band_for_age(age_months)" in _src_ai18)
 _src_ana18 = open(os.path.join(BACKEND, "blueprints", "analytics.py"), encoding="utf-8").read()
 check("奶量卡 _estimate_milk_target 同样以 12 月龄为界",
       "if age_months >= 12:" in _src_ana18)
 
 _baby12 = {'birthday': _birthday_months_ago(12), 'name': '测试'}
 _r12ok = [_feed_rec('solid', 100), _feed_rec('solid', 100), _feed_rec('solid', 100),
-          _feed_rec('bottle', 250), _feed_rec('bottle', 250)]
+          _feed_rec('bottle', 300), _feed_rec('bottle', 300)]
 _t12ok = [i['title'] for i in _ai.analyze_feeding(_baby12, _r12ok)]
-check("满 12 月龄 500ml/日 + 三餐：不判「喂养频率」（1 岁后次数不适用）",
+check("满 12 月龄 600ml/日 + 三餐：不判「喂养频率」（1 岁后次数不适用）",
       not any('频率' in t for t in _t12ok), _t12ok)
-check("满 12 月龄 500ml/日：既不报偏少也不报偏多",
-      '每日奶量偏少' not in _t12ok and '每日奶量偏多' not in _t12ok, _t12ok)
+check("满 12 月龄 600ml/日（参考下界）：既不报低于参考也不报高于参考",
+      '奶量低于参考' not in _t12ok and '奶量高于参考' not in _t12ok, _t12ok)
 
 _t12b = [i['title'] for i in _ai.analyze_feeding(
     _baby12, [_feed_rec('bottle', 100) for _ in range(2)])]
-check("满 12 月龄每日 200ml：报「每日奶量偏少」", '每日奶量偏少' in _t12b, _t12b)
+check("满 12 月龄每日 200ml：报「奶量低于参考」", '奶量低于参考' in _t12b, _t12b)
 check("满 12 月龄每日 200ml：不判「单次奶量偏少」", '单次奶量偏少' not in _t12b, _t12b)
 
-# 反向对照：11 月龄仍是婴儿档 —— 200×3=600 属正常，且不给「每日奶量」结论
+# 反向对照：11 月龄按 10–11 月龄参考 650–750ml 判，600ml 已低于下限
 _baby11 = {'birthday': _birthday_months_ago(11), 'name': '测试'}
 _t11 = [i['title'] for i in _ai.analyze_feeding(
     _baby11, [_feed_rec('bottle', 200) for _ in range(3)])]
-check("11 月龄 600ml/日：不给「每日奶量偏少」（仍走逐月档）",
-      '每日奶量偏少' not in _t11, _t11)
+check("11 月龄 600ml/日：低于 10–11 月龄参考 650–750ml → 报「奶量低于参考」",
+      '奶量低于参考' in _t11, _t11)
 check("11 月龄 600ml/日 3 次：报「喂养频率正常」", '喂养频率正常' in _t11, _t11)
 
 _ans12 = _ai._answer_feeding("奶量够吗", None, None, {'age_months': 12})
-check("_answer_feeding 12 月龄写「约 500ml」，不再给 600ml 档",
-      "约 500ml" in _ans12 and "每次奶量约 200ml" not in _ans12, _ans12[:160])
+check("_answer_feeding 12 月龄写「12–17 月龄 600–700ml」，不再给 600ml 档",
+      "600–700ml" in _ans12 and "12–17 月龄" in _ans12 and "每次奶量约 200ml" not in _ans12, _ans12[:180])
 _e12b = _estimate_milk_target(
     {'birthday': _birthday_months_ago(12), 'custom_milk_target': None}, None) or {}
-check("奶量卡 12 月龄 = 500ml（与 AI 回答同一目标）", _e12b.get('target_ml') == 500, _e12b)
+check("奶量卡 12 月龄：目标 650ml、参考区间 600–700（与 AI 回答同一口径）",
+      _e12b.get('target_ml') == 650 and _e12b.get('min_ml') == 600 and _e12b.get('max_ml') == 700, _e12b)
 _e11b = _estimate_milk_target(
     {'birthday': _birthday_months_ago(11), 'custom_milk_target': None}, None) or {}
-check("反向对照：11 月龄奶量卡 = 600ml（边界确有实质差异）",
-      _e11b.get('target_ml') == 600, _e11b)
+check("反向对照：11 月龄奶量卡 target=700ml（650–750 中值，旧实现 600 低于下限）",
+      _e11b.get('target_ml') == 700 and _e11b.get('min_ml') == 650 and _e11b.get('max_ml') == 750, _e11b)
 
 print("\n=== B19. 每日奶量：分子只算奶，分母也数「有喝奶记录的天数」 ===")
 
@@ -1021,32 +1031,34 @@ check("toddler 每日奶量走 _sum_by_active_day(milk_records…)",
       "milk_total, milk_days = _sum_by_active_day(" in _src_ai19
       and "daily_milk = milk_total / milk_days" in _src_ai19)
 
-# 12 月龄：4 天每天 500ml，另外 3 天只记了三餐（奶没记，不等于喝了 0ml）
+# 12 月龄：4 天每天 700ml，另外 3 天只记了三餐（奶没记，不等于喝了 0ml）
 _r19 = []
 for _d in range(4):
-    _r19 += [_feed_rec('bottle', 250, _d), _feed_rec('bottle', 250, _d)]
+    _r19 += [_feed_rec('bottle', 350, _d), _feed_rec('bottle', 350, _d)]
 for _d in range(4, 7):
     _r19 += [_feed_rec('solid', 100, _d), _feed_rec('solid', 100, _d)]
 _t19t = [i['title'] for i in _ai.analyze_feeding(_baby12, _r19)]
-check("12 月龄 4 天各 500ml + 3 天只记饭：不报「每日奶量偏少」",
-      '每日奶量偏少' not in _t19t, _t19t)
-check("同上：不报「每日奶量偏多」", '每日奶量偏多' not in _t19t, _t19t)
-check("反向对照：旧口径 2000/7 ≈ 286ml 会跌破 350 阈值（判据非空转）",
-      abs(2000 / 7 - 285.7) < 0.2 and 2000 / 7 < _ai.TODDLER_MILK_ML * 0.7, 2000 / 7)
+check("12 月龄 4 天各 700ml + 3 天只记饭：不报「奶量低于参考」",
+      '奶量低于参考' not in _t19t, _t19t)
+check("同上：不报「奶量高于参考」", '奶量高于参考' not in _t19t, _t19t)
+check("反向对照：旧口径 2800/7 = 400ml 会跌破 600 阈值（判据非空转）",
+      abs(2800 / 7 - 400) < 0.2 and 2800 / 7 < _ai.TODDLER_MILK_LOW_ML, 2800 / 7)
 
-# 12 月龄只记了 2 天、每天 100ml：仍要报偏少，并写清按几天统计
+# 12 月龄只记了 2 天、每天 100ml：仍要报低于参考，并写清按几天统计
 _t19b = _ai.analyze_feeding(_baby12, [_feed_rec('bottle', 100, 0),
                                      _feed_rec('bottle', 100, 1)])
 _t19bt = [i['title'] for i in _t19b]
-check("12 月龄 2 天各 100ml：报「每日奶量偏少」", '每日奶量偏少' in _t19bt, _t19bt)
-_note19 = [i['content'] for i in _t19b if i['title'] == '每日奶量偏少']
+check("12 月龄 2 天各 100ml：报「奶量低于参考」", '奶量低于参考' in _t19bt, _t19bt)
+_note19 = [i['content'] for i in _t19b if i['title'] == '奶量低于参考']
 check("文案标明「按 2 天有喝奶记录统计」",
       bool(_note19) and "按 2 天有喝奶记录统计" in _note19[0], _note19)
+check("奶量低于参考文案带「不构成医疗建议」而非处方式措辞",
+      bool(_note19) and "不构成医疗建议" in _note19[0], _note19)
 
-# 18 月龄 7 天每天 200ml：仍判偏少，满 7 天不加注
+# 18 月龄 7 天每天 200ml：仍判低于参考，满 7 天不加注
 _t19c = _ai.analyze_feeding(_baby18, [_feed_rec('bottle', 200, _d) for _d in range(7)])
-_c19c = [i['content'] for i in _t19c if i['title'] == '每日奶量偏少']
-check("18 月龄 7 天每天 200ml：仍报「每日奶量偏少」",
+_c19c = [i['content'] for i in _t19c if i['title'] == '奶量低于参考']
+check("18 月龄 7 天每天 200ml：仍报「奶量低于参考」",
       bool(_c19c), [i['title'] for i in _t19c])
 check("满 7 天有记录不加「按 N 天统计」的注",
       bool(_c19c) and "有喝奶记录" not in _c19c[0], _c19c)
@@ -1075,7 +1087,8 @@ for _d in range(2):
 _conn19.commit()
 
 _ans19 = _ai._answer_feeding("奶量够吗", _conn19, 5, {'age_months': 12})
-check("12 月龄对话回答按「日均喝奶」给：约 500ml", "日均喝奶约 500ml" in _ans19, _ans19[:260])
+check("12 月龄对话回答按「日均喝奶」给：实记 500ml，并附 12–17 月龄 600–700ml 参考",
+      "日均喝奶约 500ml" in _ans19 and "600–700ml" in _ans19, _ans19[:280])
 check("12 月龄对话回答不再出现「平均每次」",
       "平均每次" not in _ans19, _ans19[:260])
 check("反向对照：同数据按旧口径算 175ml（克当毫升），差值真实存在",
@@ -1083,10 +1096,11 @@ check("反向对照：同数据按旧口径算 175ml（克当毫升），差值�
 
 _ans19b = _ai._answer_feeding("奶量够吗", _conn19, 3, {'age_months': 8})
 _conn19.close()
-check("8 月龄对话回答「平均每次喝奶 150ml」（不把 100g 泥糊算进去）",
-      "平均每次喝奶 150ml" in _ans19b, _ans19b[:260])
-check("8 月龄对话回答不出现 125ml（旧口径把 6 条记录一起平均的结果）",
-      "125ml" not in _ans19b, _ans19b[:260])
+check("8 月龄对话回答按「日均喝奶」给：当日 450ml/1天=450ml，并附 8 月龄 700–800ml 参考",
+      "日均喝奶约 450ml" in _ans19b and "700–800ml" in _ans19b
+      and "平均每次" not in _ans19b, _ans19b[:260])
+check("8 月龄对话回答不把泥糊算进奶量，也不再给单次硬指标",
+      "125ml" not in _ans19b and "150ml" not in _ans19b, _ans19b[:260])
 
 print("\n=== B20. 里程碑表只放 CDC 2022 真正的检查点月龄 ===")
 _cdc_months = [2, 4, 6, 9, 12, 15, 18, 24, 30, 36, 48, 60]
@@ -1203,27 +1217,35 @@ check("兜底不再把「坐稳」写成 4-6 月龄能力",
 check("兜底保留「发育明显落后建议就医」",
       "发育明显落后" in _fb and "医生" in _fb)
 
-print("\n=== B22. 奶量档位按年龄分（12~24 / 25~71 / ≥72），不再一律 13–24 月龄的 500ml ===")
+print("\n=== B22. 奶量档位按年龄分（12–17 / 18–24 / 25–71 / ≥72），不再一律 500ml ===")
 
 # 第三十九轮：与第三十八轮「学龄前膳食」同一类病 —— 取表/判定的年龄被截断。
 # 旧实现 analyze_feeding / _answer_feeding / analytics 奶量卡对 12 月龄以上一律用
 # 500ml 且标签写死「13–24 月龄」：4 岁孩子被按 13–24 月龄口径说，6 岁孩子喝 400ml
 # 被报「每日奶量偏少」—— 学龄期口径是「至少 300g」，400ml 完全达标，纯误报。
 
-check("MILK_BANDS 三档起点 = 12 / 25 / 72 月龄",
-      [b[0] for b in _ai.MILK_BANDS] == [12, 25, 72], [b[0] for b in _ai.MILK_BANDS])
+check("MILK_BANDS 四档起点 = 12 / 18 / 25 / 72 月龄",
+      [b[0] for b in _ai.MILK_BANDS] == [12, 18, 25, 72], [b[0] for b in _ai.MILK_BANDS])
 check("milk_band(11) 返回 None（≤11 月龄仍走逐月档）", _ai.milk_band(11) is None, _ai.milk_band(11))
 check("milk_band(None) 返回 None（没生日不硬给档）", _ai.milk_band(None) is None)
 _b14 = _ai.milk_band(14) or {}
-check("14 月龄 = 13–24 月龄档，目标 500ml（旧行为不变）",
-      _b14.get('target') == 500 and _b14.get('label') == '13–24 月龄'
-      and _b14.get('ref_text') == '约 500ml', _b14)
-check("24 月龄仍在 13–24 月龄档（区间含右端）",
-      (_ai.milk_band(24) or {}).get('label') == '13–24 月龄', _ai.milk_band(24))
+check("14 月龄 = 12–17 月龄档，参考 600–700ml、下限 600、上限 700",
+      _b14.get('target') == 650 and _b14.get('low') == 600 and _b14.get('high') == 700
+      and _b14.get('label') == '12–17 月龄' and _b14.get('ref_text') == '600–700ml', _b14)
+_b24 = _ai.milk_band(24) or {}
+check("24 月龄在 18–24 月龄档（区间含右端）：参考 400–600ml",
+      _b24.get('label') == '18–24 月龄' and _b24.get('low') == 400 and _b24.get('high') == 600, _b24)
+check("17 月龄仍属 12–17 月龄档",
+      (_ai.milk_band(17) or {}).get('label') == '12–17 月龄', _ai.milk_band(17))
+check("18 月龄切到 18–24 月龄档",
+      (_ai.milk_band(18) or {}).get('label') == '18–24 月龄', _ai.milk_band(18))
 _b25 = _ai.milk_band(25) or {}
-check("25 月龄进入学龄前档：350~500ml、目标 500、下限 350",
+check("25 月龄进入学龄前档：350~500ml、目标 500、下限 350、上限 500",
       _b25.get('label') == '2~5 岁（学龄前）' and _b25.get('ref_text') == '350~500ml'
-      and _b25.get('target') == 500 and _b25.get('low') == 350, _b25)
+      and _b25.get('target') == 500 and _b25.get('low') == 350
+      and _b25.get('high') == 500, _b25)
+check("学龄前档上限与首页/成长关联一致（500，不再是分裂的 800）",
+      (_ai.milk_band(48) or {}).get('high') == 500, _ai.milk_band(48))
 check("48 月龄属学龄前档", (_ai.milk_band(48) or {}).get('label') == '2~5 岁（学龄前）',
       _ai.milk_band(48))
 check("71 月龄仍是学龄前档（6 岁之前）",
@@ -1236,14 +1258,14 @@ check("学龄期档的上限是 None 而不是 800（「至少」口径没有上
       (_ai.milk_band(96) or {}).get('high') is None, _ai.milk_band(96))
 
 _src_ai39 = open(os.path.join(BACKEND, "ai_engine.py"), encoding="utf-8").read()
-check("analyze_feeding 的奶量判定走 milk_band(age_months)",
-      "band = milk_band(age_months) if is_toddler else None" in _src_ai39)
+check("analyze_feeding 的奶量判定走 milk_band_for_age（全月龄统一入口）",
+      "band = milk_band_for_age(age_months) if age_months is not None else None" in _src_ai39)
 check("不再有 daily_milk < TODDLER_MILK_ML * 0.7 这类对全年龄段同一阈值",
       "daily_milk < TODDLER_MILK_ML * 0.7" not in _src_ai39
       and "daily_milk > TODDLER_MILK_ML * 1.6" not in _src_ai39)
-check("_answer_feeding 也改成 milk_band，不再写死「已过周岁…500ml」",
-      "band = milk_band(age_months) if (age_months is not None and age_months > 11) else None"
-      in _src_ai39 and "已过周岁：以一日三餐家庭饮食为主" not in _src_ai39)
+check("_answer_feeding 也改成 milk_band_for_age，不再写死「已过周岁…500ml」",
+      "band = milk_band_for_age(age_months)" in _src_ai39
+      and "已过周岁：以一日三餐家庭饮食为主" not in _src_ai39)
 _src_ana39 = open(os.path.join(BACKEND, "blueprints", "analytics.py"), encoding="utf-8").read()
 check("奶量卡 _estimate_milk_target 同样走 milk_band，不再写死「1 岁以上：辅食为主」",
       "band = milk_band(age_months)" in _src_ana39 and "1 岁以上：辅食为主" not in _src_ana39)
@@ -1251,42 +1273,74 @@ check("奶量卡 _estimate_milk_target 同样走 milk_band，不再写死「1 �
 _b48 = {'birthday': _birthday_months_ago(48), 'name': '测试'}
 _t48a = _ai.analyze_feeding(_b48, [_feed_rec('bottle', 300, _d) for _d in range(7)])
 _t48at = [i['title'] for i in _t48a]
-_c48a = [i['content'] for i in _t48a if i['title'] == '每日奶量偏少']
-check("4 岁 300ml/日（低于宝塔下限 350）：报「每日奶量偏少」", '每日奶量偏少' in _t48at, _t48at)
-check("4 岁偏少文案写「2~5 岁（学龄前）建议每天 350~500ml」，不再写「13–24 月龄」",
-      bool(_c48a) and '2~5 岁（学龄前）建议每天350~500ml' in _c48a[0]
+_c48a = [i['content'] for i in _t48a if i['title'] == '奶量低于参考']
+check("4 岁 300ml/日（低于宝塔下限 350）：报「奶量低于参考」", '奶量低于参考' in _t48at, _t48at)
+check("4 岁低位文案写「低于2~5 岁（学龄前）参考区间：每天奶量参考 350~500ml」，不再写「13–24 月龄」",
+      bool(_c48a) and '低于2~5 岁（学龄前）参考区间：每天奶量参考 350~500ml' in _c48a[0]
       and '13–24' not in _c48a[0], _c48a)
 
 _t48b = [i['title'] for i in _ai.analyze_feeding(
     _b48, [_feed_rec('bottle', 300, _d) for _d in range(7) for _ in (0, 1)])]      # 600ml/日
-check("4 岁 600ml/日：既不报偏少也不报偏多（落在 350~500 之上、800 之下）",
-      '每日奶量偏少' not in _t48b and '每日奶量偏多' not in _t48b, _t48b)
+check("4 岁 600ml/日：报「奶量高于参考」（500 上限与首页一致，不再静默放行）",
+      '奶量高于参考' in _t48b and '奶量低于参考' not in _t48b, _t48b)
+_t48bound = [i['title'] for i in _ai.analyze_feeding(
+    _b48, [_feed_rec('bottle', 250, _d) for _d in range(7) for _ in (0, 1)])]      # 500ml/日
+check("4 岁 500ml/日（恰好上限）：不报低于/高于参考",
+      '奶量高于参考' not in _t48bound and '奶量低于参考' not in _t48bound, _t48bound)
 _t48c = [i['title'] for i in _ai.analyze_feeding(
     _b48, [_feed_rec('bottle', 300, _d) for _d in range(7) for _ in (0, 1, 2)])]   # 900ml/日
-check("4 岁 900ml/日：报「每日奶量偏多」（800 上限仍在起作用）", '每日奶量偏多' in _t48c, _t48c)
+check("4 岁 900ml/日：报「奶量高于参考」（500 上限起作用）", '奶量高于参考' in _t48c, _t48c)
+
+# Round 11：自定义奶量目标优先于标准月龄区间，避免与首页/医嘱冲突
+_b48c = {'birthday': _birthday_months_ago(48), 'name': '测试', 'custom_milk_target': 700}
+_t48custom = _ai.analyze_feeding(_b48c, [_feed_rec('bottle', 300, _d) for _d in range(7)])
+_t48ct = [i['title'] for i in _t48custom]
+_t48cc = [i['content'] for i in _t48custom if i['title'] == '已设置自定义奶量目标']
+check("自定义目标 700ml：AI 分析不按标准区间报低于/高于参考，改说明自定义目标",
+      '已设置自定义奶量目标' in _t48ct
+      and '奶量低于参考' not in _t48ct and '奶量高于参考' not in _t48ct
+      and bool(_t48cc) and '700ml' in _t48cc[0] and '不按标准月龄参考区间判高低' in _t48cc[0],
+      _t48ct)
+check("custom_milk_target_ml 只接受 30–3000 的合法值",
+      _ai.custom_milk_target_ml({'custom_milk_target': 30}) == 30
+      and _ai.custom_milk_target_ml({'custom_milk_target': 3000}) == 3000
+      and _ai.custom_milk_target_ml({'custom_milk_target': 29}) is None
+      and _ai.custom_milk_target_ml({'custom_milk_target': 3001}) is None
+      and _ai.custom_milk_target_ml({'custom_milk_target': None}) is None)
+_ans_custom = _ai._answer_feeding("奶量够吗", None, None,
+                                  {'age_months': 2, 'custom_milk_target': 750})
+check("对话设置有自定义目标时优先说明自定义目标、仍给出参考区间文案不判高低",
+      '已设置自定义每日奶量目标 750ml/日' in _ans_custom
+      and '不按标准月龄参考区间判高低' in _ans_custom, _ans_custom[:240])
+_badcustom = {'birthday': _birthday_months_ago(48), 'name': '测试', 'custom_milk_target': 5}
+_tbad = [i['title'] for i in _ai.analyze_feeding(
+    _badcustom, [_feed_rec('bottle', 300, _d) for _d in range(7)])]
+check("非法自定义目标（<30）被忽略，仍按标准区间判「奶量低于参考」",
+      '奶量低于参考' in _tbad and '已设置自定义奶量目标' not in _tbad, _tbad)
 
 _b78 = {'birthday': _birthday_months_ago(78), 'name': '测试'}
 _t78b = [i['title'] for i in _ai.analyze_feeding(_b78, [_feed_rec('bottle', 300, _d) for _d in range(7)])]
 _t78a = [i['title'] for i in _ai.analyze_feeding(_b78, [_feed_rec('bottle', 200, _d) for _d in range(7)])]
-# 300ml 正是学龄儿童宝塔的下限：旧口径按 500×0.7=350 判，300ml 会被报成「偏少」——
-# 实测旧实现对 78 月龄 100ml/日 输出的正是「13–24 月龄建议每天约 500ml」。
-check("6.5 岁 300ml/日（学龄期下限）：不报偏少（旧口径 350 会把 300 判成偏少）",
-      '每日奶量偏少' not in _t78b, _t78b)
-check("6.5 岁 200ml/日：仍报偏少（至少 300g 的下限在起作用）", '每日奶量偏少' in _t78a, _t78a)
+# 300ml 正是学龄儿童宝塔的下限：旧口径按 500×0.7=350 判，300ml 会被报成「偏少」。
+check("6.5 岁 300ml/日（学龄期下限）：不报低于参考（旧口径 350 会把 300 判成低位）",
+      '奶量低于参考' not in _t78b, _t78b)
+check("6.5 岁 200ml/日：仍报「奶量低于参考」（至少 300g 的下限在起作用）", '奶量低于参考' in _t78a, _t78a)
 _c78a = [i['content'] for i in _ai.analyze_feeding(_b78, [_feed_rec('bottle', 200, _d) for _d in range(7)])
-         if i['title'] == '每日奶量偏少']
-check("6.5 岁偏少文案写「6 岁以上（学龄期）至少 300ml」",
+         if i['title'] == '奶量低于参考']
+check("6.5 岁低位文案写「6 岁以上（学龄期）至少 300ml」",
       bool(_c78a) and '学龄' in _c78a[0] and '至少 300ml' in _c78a[0], _c78a)
-check("学龄期只判偏少、不判偏多（high=None 生效）",
-      '每日奶量偏多' not in [i['title'] for i in
+check("学龄期只判低于参考、不判高于参考（high=None 生效）",
+      '奶量高于参考' not in [i['title'] for i in
                         _ai.analyze_feeding(_b78, [_feed_rec('bottle', 700, _d) for _d in range(7)])])
 
 _b14b = {'birthday': _birthday_months_ago(14), 'name': '测试'}
 _c14 = [i['content'] for i in _ai.analyze_feeding(_b14b, [_feed_rec('bottle', 100, _d) for _d in range(7)])
-        if i['title'] == '每日奶量偏少']
-check("反向对照：14 月龄偏少文案与旧版逐字相同（未带偏 13–24 段）",
+        if i['title'] == '奶量低于参考']
+check("14 月龄低位文案写 12–17 月龄 600–700ml，并带免责声明",
       bool(_c14) and _c14[0] == ('近7天平均每天喝奶约 100ml，'
-                                 '13–24 月龄建议每天约 500ml（母乳、配方奶都可以）。'), _c14)
+                                 '低于12–17 月龄参考区间：每天奶量参考 600–700ml（母乳、配方奶都可以）。'
+                                 '仅作记录参考，不构成医疗建议；如体重增长、尿量或精神状态异常，请咨询儿科医生。'),
+      _c14)
 
 _ans48 = _ai._answer_feeding("奶量够吗", None, None, {'age_months': 48})
 check("对话 48 月龄写「2~5 岁（学龄前）350~500ml」，不再说「已过周岁」",
@@ -1297,13 +1351,97 @@ _ans78 = _ai._answer_feeding("奶量够吗", None, None, {'age_months': 78})
 check("对话 78 月龄写「6 岁以上（学龄期）至少 300ml」",
       '学龄' in _ans78 and '至少 300ml' in _ans78, _ans78[:160])
 _ans14 = _ai._answer_feeding("奶量够吗", None, None, {'age_months': 14})
-check("反向对照：对话 14 月龄仍是「约 500ml」",
-      '约 500ml' in _ans14 and '13–24 月龄' in _ans14, _ans14[:160])
+check("对话 14 月龄写「12–17 月龄 600–700ml」，不再写旧约 500ml",
+      '600–700ml' in _ans14 and '12–17 月龄' in _ans14 and '约 500ml' not in _ans14, _ans14[:180])
 
 _e12c = _estimate_milk_target({'birthday': _birthday_months_ago(12),
                                'custom_milk_target': None}, None) or {}
-check("奶量卡 12 月龄：目标 500ml、说明写 13–24 月龄（旧行为不变）",
-      _e12c.get('target_ml') == 500 and '13–24 月龄' in (_e12c.get('detail') or ''), _e12c)
+check("奶量卡 12 月龄：target 650ml 为区间中值，参考区间 600–700（12–17 月龄）",
+      _e12c.get('target_ml') == 650 and '12–17 月龄' in (_e12c.get('detail') or '')
+      and _e12c.get('min_ml') == 600 and _e12c.get('max_ml') == 700, _e12c)
+
+# 合规：参考依据 / 计算口径 / 免责声明由后端统一提供，前端只渲染
+from blueprints.analytics import (
+    _milk_target_payload, MILK_REFERENCE_BASIS, MILK_REFERENCE_METHOD_NOTE,
+    MILK_REFERENCE_DISCLAIMER, MILK_REFERENCE_URL,
+)
+_auto_payload = _milk_target_payload(
+    None, {'birthday': _birthday_months_ago(14), 'custom_milk_target': None}, None,
+    {'total': 300, 'count': 2}) or {}
+check("奶量 payload 带 basis / method_note / disclaimer / source_url",
+      all(k in _auto_payload for k in ('basis', 'method_note', 'disclaimer', 'source_url')),
+      sorted(_auto_payload.keys()))
+check("依据写明「国家卫健委…评估服务指南」和文号，不误称「国标」",
+      '国家卫生健康委' in _auto_payload.get('basis', '')
+      and '国卫办妇幼函〔2024〕452号' in _auto_payload.get('basis', '')
+      and '国标' not in (_auto_payload.get('basis', '') + _auto_payload.get('detail', '')),
+      _auto_payload.get('basis'))
+check("依据区分 2–5 岁与 6 岁以上两份膳食指南",
+      '学龄前儿童平衡膳食宝塔' in _auto_payload.get('basis', '')
+      and '中国学龄儿童膳食指南（2022）' in _auto_payload.get('basis', ''),
+      _auto_payload.get('basis'))
+check("计算口径声明出生首月/非关键月龄为估算或衔接值、纯母乳不按毫升评估",
+      '不是指南原文固定区间' in _auto_payload.get('method_note', '')
+      and '纯母乳喂养按需' in _auto_payload.get('method_note', ''),
+      _auto_payload.get('method_note'))
+check("免责声明含不构成医疗建议、不能替代医生、特殊宝宝遵医嘱、异常及时就医",
+      all(k in _auto_payload.get('disclaimer', '') for k in
+          ('不构成医疗建议', '不能替代医生', '早产', '及时就医')),
+      _auto_payload.get('disclaimer'))
+check("来源链接指向国家卫健委官网原文",
+      (_auto_payload.get('source_url') or '') == MILK_REFERENCE_URL
+      and 'nhc.gov.cn' in (_auto_payload.get('source_url') or ''),
+      _auto_payload.get('source_url'))
+_custom_payload = _milk_target_payload(
+    None, {'birthday': _birthday_months_ago(14), 'custom_milk_target': 750}, None,
+    {'total': 500, 'count': 2}) or {}
+check("自定义目标 status=custom，口径说明写明首页/AI/成长关联均按自定义目标且不构成医嘱",
+      _custom_payload.get('status') == 'custom'
+      and '首页、AI 分析与成长关联' in _custom_payload.get('method_note', '')
+      and '不按标准月龄区间判高低' in _custom_payload.get('method_note', '')
+      and '不构成医生处方或医嘱' in _custom_payload.get('method_note', ''),
+      _custom_payload.get('method_note'))
+_prem_payload = _milk_target_payload(
+    None, {'birthday': _birthday_months_ago(2), 'custom_milk_target': None,
+           'is_premature': 1, 'birth_weight': 2.2}, None,
+    {'total': 300, 'count': 2}) or {}
+check("早产/低出生体重自动估算时下发特别提示，自定义目标时不重复提示",
+      '早产' in _prem_payload.get('caution', '')
+      and '医生' in _prem_payload.get('caution', '')
+      and _custom_payload.get('caution') == '', _prem_payload.get('caution'))
+_normal_payload = _milk_target_payload(
+    None, {'birthday': _birthday_months_ago(2), 'custom_milk_target': None,
+           'is_premature': 0, 'birth_weight': 3.3}, None,
+    {'total': 300, 'count': 2}) or {}
+check("普通宝宝无早产/低出生体重特别提示",
+      _normal_payload.get('caution') == '', _normal_payload.get('caution'))
+_src_idx0 = open(os.path.join(os.path.dirname(BACKEND), 'frontend', 'index.html'), encoding='utf-8').read()
+_src_appjs0 = open(os.path.join(os.path.dirname(BACKEND), 'frontend', 'js', 'app.js'), encoding='utf-8').read()
+check("首页说明弹窗新增今日统计与特别提示块，前端按 caution 动态显隐",
+      'id="milkInfoTodayNote"' in _src_idx0 and 'id="milkInfoCautionBlock"' in _src_idx0
+      and "setText('milkInfoCaution', cur.caution" in _src_appjs0)
+_approx_payload = _milk_target_payload(
+    None, {'birthday': _birthday_months_ago(0),
+           'custom_milk_target': None}, None,
+    {'total': 0, 'count': 0}) or {}
+check("0 月龄无体重且今日无记录：status=empty（待记录）而非 approx",
+      _approx_payload.get('range_type') == 'approx'
+      and _approx_payload.get('status') == 'empty', _approx_payload.get('status'))
+check("全仓奶量相关文案不再出现「国标」",
+      '国标' not in open(os.path.join(BACKEND, 'blueprints', 'analytics.py'), encoding='utf-8').read()
+      and '国标' not in _src_ai39)
+_src_idx = open(os.path.join(os.path.dirname(BACKEND), 'frontend', 'index.html'), encoding='utf-8').read()
+_src_appjs = open(os.path.join(os.path.dirname(BACKEND), 'frontend', 'js', 'app.js'), encoding='utf-8').read()
+check("首页奶量卡有「参考依据/免责声明」入口与说明弹窗",
+      'id="milkInfoBtn"' in _src_idx and 'id="milkInfoModal"' in _src_idx
+      and 'id="milkInfoBasis"' in _src_idx and 'id="milkInfoDisclaimer"' in _src_idx)
+check("前端说明弹窗文案由 payload 下发，不写死医学结论",
+      "setText('milkInfoBasis', cur.basis" in _src_appjs
+      and "setText('milkInfoDisclaimer', cur.disclaimer" in _src_appjs)
+check("关联统计奶量判定改用参考性措辞，不再比对旧「偏低/正常/偏高」",
+      "feeding.assessment === '偏低'" not in _src_appjs
+      and "feeding.assessment === '低于参考'" in _src_appjs
+      and "feeding.assessment === '参考范围内'" in _src_appjs)
 _e48c = _estimate_milk_target({'birthday': _birthday_months_ago(48),
                                'custom_milk_target': None}, None) or {}
 check("奶量卡 48 月龄：目标 500ml、说明写学龄前 350~500ml，不再写「辅食为主」",
@@ -1473,10 +1611,13 @@ check("生日缺失时不硬给单个毫升数，改说「出生首月 60→800m
       "出生首月" in _a0n and "不按固定毫升硬灌" in _a0n
       and "每次奶量约 60ml" not in _a0n, _a0n)
 _a1m = _ai._answer_feeding("奶量够吗", None, None, {"age_months": 1})
-check("回归：1 月龄仍走逐月档（每次 90ml、每天 7 次）",
-      "90ml" in _a1m and "7 次" in _a1m, _a1m)
+check("1 月龄走指南满月参考：每天奶量参考 600–700ml，不再给「每次 90ml、每天 7 次」",
+      "600–700ml" in _a1m and "满月" in _a1m and "按需喂养" in _a1m
+      and "90ml" not in _a1m and "7 次" not in _a1m, _a1m)
 _a11m = _ai._answer_feeding("奶量够吗", None, None, {"age_months": 11})
-check("回归：11 月龄仍走逐月档（200ml×3）", "200ml" in _a11m and "3 次" in _a11m, _a11m)
+check("11 月龄走 10–11 月龄参考 650–750ml，不再给「200ml×3」逐月处方",
+      "650–750ml" in _a11m and "10–11 月龄" in _a11m
+      and "200ml" not in _a11m and "3 次" not in _a11m, _a11m)
 _rows3 = []
 for _i in range(3):
     _day = (dt.date.today() - dt.timedelta(days=_i)).isoformat()
@@ -2023,6 +2164,190 @@ for _pat in ("height_velocity < 2", "height_velocity < 1", "weight_velocity < 40
     check("旧写死阈值已移除：" + _pat, _pat not in _hr)
 check("端点走 velocity_from_points + velocity_band 同源判定",
       "velocity_from_points" in _hr and "velocity_band" in _hr)
+
+print("\n=== B80. 1–11 月龄奶量参考单一真值源 + 记录不完整/弹窗无障碍 ===")
+# 旧实现两套口径：首页 _infant_milk_range vs AI/成长页「每次量×次数」。
+# 10–11 月龄 AI 目标 600 低于首页参考下限 650；6m/7m/8m 也不一致。
+# 现统一到 ai_engine.INFANT_MILK_BANDS / milk_band_for_age。
+_inf_covered = []
+for _b in _ai.INFANT_MILK_BANDS:
+    _lo_m, _hi_m, _tgt, _low, _high, _lbl, _ref, _src = _b
+    _inf_covered.extend(range(_lo_m, _hi_m + 1))
+    check(f"1–11 月龄档 {_lbl}：target 为区间中值且 low<=target<=high",
+          _low <= _tgt <= _high and abs(_tgt - (_low + _high) / 2) <= 1,
+          _b)
+check("INFANT_MILK_BANDS 恰好连续覆盖 1–11 月龄、无重叠无空洞",
+      sorted(_inf_covered) == list(range(1, 12)), sorted(_inf_covered))
+check("6 月龄 800–1000 / 8 月龄 700–800 / 10–11 月龄 650–750 与 2024 评估指南及衔接一致",
+      (_ai.infant_milk_band(6) or {}).get('low') == 800
+      and (_ai.infant_milk_band(6) or {}).get('high') == 1000
+      and (_ai.infant_milk_band(8) or {}).get('low') == 700
+      and (_ai.infant_milk_band(8) or {}).get('high') == 800
+      and (_ai.infant_milk_band(10) or {}).get('low') == 650
+      and (_ai.infant_milk_band(11) or {}).get('high') == 750,
+      (_ai.infant_milk_band(6), _ai.infant_milk_band(8), _ai.infant_milk_band(11)))
+check("milk_band_for_age 覆盖 1–11 月龄与 ≥12 月龄；0 月龄/None 返回 None",
+      all(_ai.milk_band_for_age(m) for m in range(1, 13))
+      and (_ai.milk_band_for_age(11) or {}).get('label') == '10–11 月龄'
+      and (_ai.milk_band_for_age(12) or {}).get('label') == '12–17 月龄'
+      and _ai.milk_band_for_age(0) is None and _ai.milk_band_for_age(None) is None,
+      (_ai.milk_band_for_age(11), _ai.milk_band_for_age(12)))
+for _m in range(1, 12):
+    _band_m = _ai.infant_milk_band(_m)
+    _card_m = _estimate_milk_target({'birthday': _birthday_months_ago(_m),
+                                     'custom_milk_target': None}, None) or {}
+    check(f"{_m} 月龄首页奶量卡与 INFANT_MILK_BANDS 同源（target/上下限/detail）",
+          _card_m.get('target_ml') == _band_m['target']
+          and _card_m.get('min_ml') == _band_m['low']
+          and _card_m.get('max_ml') == _band_m['high']
+          and _band_m['label'] in (_card_m.get('detail') or '')
+          and _band_m['ref_text'] in (_card_m.get('detail') or ''),
+          (_card_m, _band_m))
+
+_baby10 = {'birthday': _birthday_months_ago(10), 'name': '测试'}
+_t10_600 = [i['title'] for i in _ai.analyze_feeding(
+    _baby10, [_feed_rec('bottle', 200) for _ in range(3)])]
+check("10 月龄 600ml/日 → 低于 650–750 参考，报「奶量低于参考」",
+      '奶量低于参考' in _t10_600, _t10_600)
+_t10_750 = [i['title'] for i in _ai.analyze_feeding(
+    _baby10, [_feed_rec('bottle', 250) for _ in range(3)])]
+check("10 月龄 750ml 落在区间上界（含）→ 不报低于/高于参考",
+      '奶量低于参考' not in _t10_750 and '奶量高于参考' not in _t10_750, _t10_750)
+_t10_1040 = [i['title'] for i in _ai.analyze_feeding(
+    _baby10, [_feed_rec('bottle', 260) for _ in range(4)])]
+check("10 月龄 1040ml/日 → 高于上限 750，报「奶量高于参考」",
+      '奶量高于参考' in _t10_1040, _t10_1040)
+_baby6 = {'birthday': _birthday_months_ago(6), 'name': '测试'}
+_t6_800 = [i['title'] for i in _ai.analyze_feeding(
+    _baby6, [_feed_rec('bottle', 200) for _ in range(4)])]
+check("6 月龄 800ml/日（旧目标）落在 800–1000 下界（含）→ 不报低于参考",
+      '奶量低于参考' not in _t6_800, _t6_800)
+
+_baby8 = {'birthday': _birthday_months_ago(8), 'name': '测试'}
+_baby12d = {'birthday': _bd_days(12), 'name': '测试'}
+_t_nb_unm = [i['title'] for i in _ai.analyze_feeding(_baby12d, [_feed_rec('breast', None)])]
+check("出生 12 天纯亲喂未记量：给「未记量亲喂，暂不按毫升评估」，不误报奶量低于参考",
+      '未记量亲喂，暂不按毫升评估' in _t_nb_unm and '奶量低于参考' not in _t_nb_unm,
+      _t_nb_unm)
+_b20w = _estimate_milk_target({'birthday': _bd_days(20), 'custom_milk_target': None},
+                              {'weight': 4.0}) or {}
+check("出生首月有体重时按日龄×体重估算，detail 明确标「应用内估算」",
+      '4kg ×' in (_b20w.get('detail') or '') and '应用内估算' in (_b20w.get('detail') or ''),
+      _b20w)
+_t8_unm = _ai.analyze_feeding(_baby8, [_feed_rec('bottle', 100), _feed_rec('breast', None)])
+_t8_unm_titles = [i['title'] for i in _t8_unm]
+check("8 月龄 100ml + 1 次未记量亲喂：标「记录不完整」，不直接判「奶量低于参考」",
+      '奶量记录不完整' in _t8_unm_titles and '奶量低于参考' not in _t8_unm_titles,
+      _t8_unm_titles)
+check("记录不完整文案写明未记量次数与实际可能更高",
+      any('1 次' in (i.get('content') or '') and '可能高于' in (i.get('content') or '')
+          for i in _t8_unm), _t8_unm)
+_src_ai80 = open(os.path.join(BACKEND, 'ai_engine.py'), encoding='utf-8').read()
+check("单次奶量『偏少』警告分支已移除（不再给单次量硬指标）",
+      "'title': '单次奶量偏少'" not in _src_ai80 and 'suggested_amount * 0.7' not in _src_ai80)
+_src_grow80 = open(os.path.join(BACKEND, 'blueprints', 'growth.py'), encoding='utf-8').read()
+_src_ana80 = open(os.path.join(BACKEND, 'blueprints', 'analytics.py'), encoding='utf-8').read()
+check("成长关联统计改用 milk_band_for_age（1–11 月龄不再用旧 target×0.7/1.3）",
+      "_band = milk_band_for_age(int(age_months))" in _src_grow80
+      and "_band = milk_band(int(age_months))" not in _src_grow80
+      and "出生首月参考约" in _src_grow80)
+check("成长关联统计：平均每次只算已记 ml，并输出 unmeasured_count 与「记录不完整」",
+      "COALESCE(amount, 0) > 0" in _src_grow80
+      and "as unmeasured_count" in _src_grow80
+      and "_unmeasured_30d > 0" in _src_grow80
+      and "'记录不完整'" in _src_grow80)
+check("首页奶量估算不再按 FEEDING_GUIDELINES 的每次量×次数另算 target",
+      'per_feed * times' not in _src_ana80 and 'per_feed, times' not in _src_ana80)
+check("10 月龄辅食建议的奶量改为 650–750ml，不再写「600ml 左右」",
+      '650–750ml' in _ai.SOLID_FOOD_GUIDE[10]['tips']
+      and '600ml 左右' not in _ai.SOLID_FOOD_GUIDE[10]['tips'],
+      _ai.SOLID_FOOD_GUIDE[10]['tips'])
+
+# 首页 payload：未记量亲喂 → partial；同数据无未记量 → below
+_pay8_below = _milk_target_payload(
+    None, _baby8, None, {'total': 300, 'count': 3, 'unmeasured_count': 0}) or {}
+_pay8_part = _milk_target_payload(
+    None, _baby8, None, {'total': 300, 'count': 4, 'unmeasured_count': 1}) or {}
+_pay8_zero = _milk_target_payload(
+    None, _baby8, None, {'total': 0, 'count': 1, 'unmeasured_count': 1}) or {}
+check("首页 payload 无未记量时 300ml 仍判 below（判据非空转）",
+      _pay8_below.get('status') == 'below' and _pay8_below.get('unmeasured_count') == 0,
+      _pay8_below.get('status'))
+check("首页 payload 有 1 次未记量亲喂且已记 300ml → status=partial，note 写明 1 次",
+      _pay8_part.get('status') == 'partial' and _pay8_part.get('unmeasured_count') == 1
+      and '1 次' in (_pay8_part.get('note') or '')
+      and '可能更高' in (_pay8_part.get('note') or ''), _pay8_part)
+check("首页 payload 只有 1 次未记量亲喂、0ml → partial（不是「待记录」）",
+      _pay8_zero.get('status') == 'partial', _pay8_zero.get('status'))
+_t8_in_unm = _ai.analyze_feeding(
+    _baby8, [_feed_rec('bottle', 250) for _ in range(3)] + [_feed_rec('breast', None)])
+_t8_in_titles = [i['title'] for i in _t8_in_unm]
+check("8 月龄已记 750ml（区间内）+ 1 次未记量亲喂：仍标「记录不完整」，不判区间内",
+      '奶量记录不完整' in _t8_in_titles and '奶量低于参考' not in _t8_in_titles
+      and '奶量高于参考' not in _t8_in_titles
+      and any('不能仅凭已记 ml' in (i.get('content') or '') for i in _t8_in_unm),
+      _t8_in_unm)
+_t8_pure = _ai.analyze_feeding(_baby8, [_feed_rec('breast', None)])
+_t8_pure_titles = [i['title'] for i in _t8_pure]
+check("8 月龄纯亲喂未记量：给出「暂不按毫升评估」，不硬判低于参考",
+      '未记量亲喂，暂不按毫升评估' in _t8_pure_titles
+      and '奶量低于参考' not in _t8_pure_titles, _t8_pure_titles)
+# 查询喂养记录：只按有 ml 的记录求平均，未记量亲喂单独说明（不再 0 当分母）
+_conn80 = sqlite3.connect(TMP_DB)
+_conn80.row_factory = sqlite3.Row
+_conn80.execute("INSERT INTO babies (id, name, birthday, gender) VALUES (80, '混合宝宝', ?, 'girl')",
+                (_birthday_months_ago(8),))
+for _dt80, _ft80, _am80 in ((0, 'bottle', 120), (0, 'breast', None), (0, 'breast', None),
+                             (1, 'bottle', 120)):
+    _ts80 = (dt.datetime.now() - dt.timedelta(days=_dt80)).strftime('%Y-%m-%d 09:00:00')
+    _conn80.execute("INSERT INTO feeding_records (baby_id, start_time, feeding_type, amount)"
+                    " VALUES (80, ?, ?, ?)", (_ts80, _ft80, _am80))
+_conn80.commit()
+_ans_q80 = _ai._answer_query_feeding(_conn80, 80, {'name': '混合宝宝'}) or ''
+_conn80.close()
+check("查询喂养记录：2 次记 ml 合计 240ml、已记量次均 120ml（不再按 4 条算出 60ml）",
+      "有 2 次记了毫升数" in _ans_q80 and "合计约 240ml" in _ans_q80
+      and "平均每次（已记量）约 120ml" in _ans_q80 and "60ml" not in _ans_q80,
+      _ans_q80[:260])
+check("查询喂养记录：另说明 2 次未记量亲喂、实际可能更高",
+      "另有 2 次奶类/亲喂未记量" in _ans_q80 and "实际摄入可能更高" in _ans_q80,
+      _ans_q80[:260])
+_pay8_in = _milk_target_payload(
+    None, _baby8, None, {'total': 750, 'count': 4, 'unmeasured_count': 1}) or {}
+check("首页 payload 已记 750ml 在区间内但仍有 1 次未记量 → partial（不轻易断言参考范围内）",
+      _pay8_in.get('status') == 'partial', _pay8_in.get('status'))
+check("计算口径说明补充「未记量 → 记录不完整，不直接判低于参考」",
+      '记录不完整' in MILK_REFERENCE_METHOD_NOTE
+      and '不直接判低于参考' in MILK_REFERENCE_METHOD_NOTE, MILK_REFERENCE_METHOD_NOTE)
+
+_src_idx80 = open(os.path.join(os.path.dirname(BACKEND), 'frontend', 'index.html'),
+                  encoding='utf-8').read()
+_src_app80 = open(os.path.join(os.path.dirname(BACKEND), 'frontend', 'js', 'app.js'),
+                  encoding='utf-8').read()
+check("首页奶量两弹窗补齐 role=dialog / aria-modal / aria-labelledby / aria-hidden",
+      _src_idx80.count('role="dialog"') >= 2
+      and 'id="milkInfoTitle"' in _src_idx80 and 'id="milkTargetTitle"' in _src_idx80
+      and _src_idx80.count('aria-modal="true"') >= 2
+      and 'id="milkInfoModal" aria-hidden="true"' in _src_idx80
+      and 'id="milkTargetModal" aria-hidden="true"' in _src_idx80)
+check("弹窗支持 Esc 关闭 + 焦点恢复 + 关闭后 aria-hidden 复位",
+      "e.key !== 'Escape'" in _src_app80 and '_milkModalRestoreFocus' in _src_app80
+      and "setAttribute('aria-hidden', on ? 'false' : 'true')" in _src_app80)
+check("奶量弹窗补齐 Tab 焦点循环（不逃到背景页面）",
+      "if (e.key === 'Tab')" in _src_app80 and "focus({ preventScroll: true })" in _src_app80
+      and "e.shiftKey && (active === first" in _src_app80)
+check("保存/恢复按钮有防重复提交（disabled 门闩）",
+      'if (saveBtn.disabled) return;' in _src_app80
+      and 'if (clearBtn.disabled) return;' in _src_app80
+      and '_setMilkTargetBusy(true)' in _src_app80)
+check("非自定义目标时隐藏「恢复自动估算」按钮",
+      "clearBtn.style.display = cur && cur.method === 'custom' ? '' : 'none'" in _src_app80)
+check("前端新增 partial「记录不完整」徽标与 is-partial 样式类",
+      "partial: '记录不完整'" in _src_app80
+      and "card.classList.toggle('is-partial', status === 'partial')" in _src_app80)
+check("成长关联前端：有未记量时标「平均每次（已记量）」并说明记录不完整",
+      "平均每次（已记量）" in _src_app80
+      and "奶量记录不完整，暂不判断" in _src_app80)
 
 print("\n" + "=" * 46)
 print(f"通过 {_passed} 项，失败 {_failed} 项")

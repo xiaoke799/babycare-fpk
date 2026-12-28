@@ -8,9 +8,12 @@
 import datetime
 from flask import Blueprint, request, jsonify
 
+from logger import get_logger
 from utils import get_db, get_baby_age_months, row_to_dict, rows_to_list, json_body
 from user_context import require_admin
 from validators import as_text, TITLE_MAX_LENGTH, CONTENT_MAX_LENGTH, NAME_MAX_LENGTH, NOTE_MAX_LENGTH
+
+logger = get_logger("knowledge")
 
 bp = Blueprint("knowledge", __name__)
 
@@ -322,6 +325,15 @@ def get_recommended_recipes(baby_id):
 
     # 获取所有食谱
     rows = db.execute('SELECT * FROM baby_recipes ORDER BY id').fetchall()
+    # 已确认过敏的食材：来自辅食观察闭环（blueprints.development 实时派生）。
+    # 延迟导入避免蓝图注册阶段循环依赖（与 webhook.py 引 FEVER_THRESHOLDS 同法）。
+    baby_allergens = []
+    try:
+        from blueprints.development import derive_food_watch_status
+        _, baby_allergens = derive_food_watch_status(db, baby_id)
+    except Exception as e:  # noqa: BLE001
+        logger.warning('派生过敏食材失败（推荐照常返回，只是没有警示）: %s', e)
+
     recipes = []
     for row in rows:
         r = row_to_dict(row)
@@ -331,6 +343,16 @@ def get_recommended_recipes(baby_id):
             r['ingredients_list'] = [x.strip() for x in (r.get('ingredients') or '').split('、') if x.strip()]
             r['allergens_list'] = [x.strip() for x in (r.get('allergens') or '').split('、') if x.strip() and x.strip() != '无']
             r['_age_match'] = recipe_age  # 用于排序
+            # 过敏警示：宝宝已过敏的食材若出现在食谱配料或自带过敏原标注里，
+            # 列出命中项（匹配「配料文本包含食材名」，土豆 命中 土豆泥）。
+            # 「推荐了含过敏食材的食谱」不是错误——食谱库不知道宝宝的过敏史，
+            # 家长需要的是红字提醒，而不是把这道菜藏起来。
+            hits = []
+            hay = '、'.join(r['ingredients_list'] + r['allergens_list'])
+            for name in baby_allergens:
+                if name and name in hay.lower():
+                    hits.append(name)
+            r['allergy_hits'] = hits
             recipes.append(r)
 
     # 按匹配度排序（最接近宝宝月龄的优先）

@@ -145,8 +145,60 @@ def row_to_dict(row):
 
 
 def rows_to_list(rows):
-    """将 sqlite3.Row 列表转为 dict 列表"""
+    """将 sqlite3.Row 转为 dict 列表"""
     return [dict(r) for r in rows]
+
+
+def to_local_iso(value):
+    """naive 本地时间/日期字符串 → 带时区的 ISO8601（末尾 +08:00）；解不出返回 None。
+
+    为什么要有：库里的时间一直是 naive 字符串（'2026-10-03 10:00:00'、growth 甚至是
+    纯日期），Home Assistant 的 TIMESTAMP 传感器明确要求「带时区的 datetime」，
+    naive 直接上会被按 UTC 解释、算出错的时间（ha-integration/sensor.py 为此
+    一直挂着 device_class: TIMESTAMP 不加）。读端统一补 `*_iso` 字段：
+    消费方拿到就能用，存量 naive 字段原样保留 —— 接口只加宽，不改既有字段。
+
+    日期（无时刻）按当地零点算 —— growth record_date 转 '...T00:00:00+08:00'，
+    对「最近量身高是哪天」的语义是准确的。
+    """
+    if not value:
+        return None
+    text = str(value).replace("T", " ").strip()[:19]
+    dt = None
+    # 兼容三种历史写法：带秒 / 不带秒（datetime-local 的 'T' 写法归一化后遗留）/ 纯日期
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
+        try:
+            dt = datetime.datetime.strptime(text, fmt)
+            break
+        except ValueError:
+            continue
+    if dt is None:
+        return None
+    try:
+        return dt.astimezone().isoformat(timespec="seconds")
+    except (OSError, OverflowError, ValueError):
+        return None
+
+
+def add_local_iso(rows, *fields):
+    """给每行记录补 `<时间列>_iso`（带时区 ISO8601，HA TIMESTAMP 传感器消费）。
+
+    原始 naive 列**原样保留**（前端与既有契约都依赖它），只加宽不改动；
+    解不出的值不补键，消费方按「没有 iso 字段」回退旧逻辑。
+    """
+    out = []
+    for row in rows:
+        if not isinstance(row, dict):
+            row = dict(row)
+        for f in fields:
+            v = row.get(f)
+            if v is None:
+                continue
+            iso = to_local_iso(v)
+            if iso:
+                row[f + "_iso"] = iso
+        out.append(row)
+    return out
 
 
 def get_baby_age(birthday_str, on_date=None):

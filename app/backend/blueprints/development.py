@@ -12,6 +12,7 @@ import json
 from flask import Blueprint, request, jsonify
 
 from utils import get_db, row_to_dict, rows_to_list, json_body, normalize_author
+from notifier.event_outbox import emit_record_event
 from logger import get_logger
 from user_context import require_not_integration
 from validators import (validate_enum, validate_date, validate_text_length, as_text, as_flag,
@@ -679,14 +680,22 @@ def add_checkup_record(baby_id):
                 except (ValueError, ZeroDivisionError):
                     pass
 
-            db.execute(
+            growth_cur = db.execute(
                 """INSERT INTO growth_records (baby_id, record_date, height, weight, head_circumference, bmi, note)
                    VALUES (?, ?, ?, ?, ?, ?, ?)""",
                 (baby_id, checkup_date, height, weight, head_circumference, bmi,
                  f"体检自动同步: {hospital or ''}")
             )
+        else:
+            growth_cur = None
+    else:
+        growth_cur = None
 
     db.commit()
+    # 体检自动同步出的成长记录同样要 emit（C18）；checkup_records 本身不在
+    # 出站事件范围（低频、可编辑，消费方关心的是日常记录）。
+    if growth_cur is not None:
+        emit_record_event("growth_records", growth_cur.lastrowid)
     return jsonify({"success": True, "message": "体检记录已添加（已自动同步到成长记录）"})
 
 
@@ -710,6 +719,163 @@ def get_checkup_list(baby_id):
 
 
 # ==================== API: 辅食添加记录 ====================
+
+# 辅食观察期（天）：新食材首次尝试后，观察 3 天无不良反应即视为耐受。
+# 这是「读取时实时派生」的规则（solid_food/overview），不落第二份状态表 ——
+# 落了表就会出现「记录改成严重过敏、观察状态还是安全」的两份真相漂移。
+FOOD_OBSERVE_DAYS = 3
+
+
+def _norm_food_name(name):
+    """食材名归一：去首尾空白 + 英文统一小写（中文无大小写）。"""
+    return str(name or "").strip().lower()
+
+
+def derive_food_watch_status(db, baby_id, today=None):
+    """派生每个食材的观察状态。返回 (foods dict, allergens list)，纯函数。
+
+    数据源两张表合并：
+      solid_food_records —— 家长的喂养记录（reaction: none/mild/severe）
+      allergy_tests      —— 过敏测试（status: testing/passed/failed）
+    状态判定（谁严听谁的）：
+      allergy —— 辅食记录里出现过 mild/severe，或过敏测试 failed
+      testing —— 观察期内（首次尝试 + FOOD_OBSERVE_DAYS 天没到）；
+                 过敏测试 status='passed' 可以提前确认（正向证据）
+      safe    —— 观察期满且从未出现不良反应（自动确认）
+    """
+    today = today or datetime.date.today()
+    foods = {}
+    rows = db.execute(
+        "SELECT food_name, food_category, first_try_date, reaction FROM solid_food_records"
+        " WHERE baby_id = ? ORDER BY first_try_date ASC, id ASC",
+        (baby_id,),
+    ).fetchall()
+    for r in rows:
+        name = _norm_food_name(r["food_name"])
+        if not name:
+            continue
+        f = foods.setdefault(name, {
+            "food_name": r["food_name"],
+            "first_try_date": r["first_try_date"],
+            "tries": 0,
+            "worst_reaction": "none",
+            "test_failed": False,
+            "test_passed": False,
+        })
+        f["tries"] += 1
+        # first_try 取最早（观察期从「第一次入口」起算）
+        try:
+            if r["first_try_date"] and r["first_try_date"] < f["first_try_date"]:
+                f["first_try_date"] = r["first_try_date"]
+        except TypeError:
+            pass
+        if r["reaction"] in ("mild", "severe"):
+            # severe 比 mild 严重，状态只升不降
+            if r["reaction"] == "severe" or f["worst_reaction"] != "severe":
+                f["worst_reaction"] = r["reaction"]
+
+    tests = db.execute(
+        "SELECT food_name, status FROM allergy_tests WHERE baby_id = ?"
+        " ORDER BY test_date ASC, id ASC",
+        (baby_id,),
+    ).fetchall()
+    for t in tests:
+        name = _norm_food_name(t["food_name"])
+        if not name or name not in foods:
+            continue
+        if t["status"] == "failed":
+            foods[name]["test_failed"] = True
+        elif t["status"] == "passed":
+            foods[name]["test_passed"] = True
+
+    allergens = []
+    for name, f in foods.items():
+        if f["worst_reaction"] in ("mild", "severe") or f["test_failed"]:
+            f["status"] = "allergy"
+            f["days_left"] = None
+            allergens.append(name)
+        else:
+            try:
+                first = datetime.date.fromisoformat(str(f["first_try_date"])[:10])
+            except (ValueError, TypeError):
+                first = None
+            days_left = (first + datetime.timedelta(days=FOOD_OBSERVE_DAYS) - today).days if first else None
+            if days_left is not None and days_left > 0 and not f["test_passed"]:
+                f["status"] = "testing"
+                f["days_left"] = days_left
+            else:
+                f["status"] = "safe"
+                f["days_left"] = 0
+    return foods, sorted(allergens)
+
+
+@bp.route("/api/babies/<int:baby_id>/solid-food/overview", methods=["GET"])
+def solid_food_overview(baby_id):
+    """食材观察状态总览：观察中 / 已确认安全 / 已过敏 三态 + 剩余天数。
+
+    ⚠ 状态在这里**实时派生**，不建第二份状态表（derive_food_watch_status 的
+    docstring 说了为什么）。前端辅食页的「食材状态」区、食谱页的过敏警示
+    都吃这个接口。
+    """
+    db = get_db()
+    baby = db.execute("SELECT id FROM babies WHERE id = ?", (baby_id,)).fetchone()
+    if not baby:
+        return jsonify({"success": False, "message": "宝宝不存在"}), 404
+
+    foods, allergens = derive_food_watch_status(db, baby_id)
+    items = []
+    for name, f in foods.items():
+        items.append({
+            "food_name": f["food_name"],
+            "status": f["status"],
+            "days_left": f["days_left"],
+            "first_try_date": f["first_try_date"],
+            "tries": f["tries"],
+            "worst_reaction": f["worst_reaction"],
+        })
+    # 观察中的排最前（家长眼下要盯的），其后过敏（要避开的），安全垫底；
+    # 同状态内按首试日期倒序（最近尝的在前面）。Python 排序稳定：先按日期排，
+    # 再按状态排，两次即得「状态优先级 + 日期倒序」。
+    rank = {"testing": 0, "allergy": 1, "safe": 2}
+    items.sort(key=lambda x: str(x["first_try_date"]), reverse=True)
+    items.sort(key=lambda x: rank.get(x["status"], 3))
+    watchlist = [i for i in items if i["status"] == "testing"]
+    return jsonify({
+        "success": True,
+        "data": {
+            "observe_days": FOOD_OBSERVE_DAYS,
+            "foods": items,
+            "watchlist": watchlist,
+            "allergens": allergens,
+        },
+    })
+
+
+def _ensure_food_watch_countdown(db, baby_id, food_name, first_try_date):
+    """新食材首次记录时自动建一条「观察 N 天」倒计时（幂等）。
+
+    同名食材 + 同目标日期已存在就不重复建 —— 同一天记两次或编辑重存不该
+    产生两条一样的倒计时。失败不抛：倒计时只是提醒，不该挡住辅食记录。
+    """
+    try:
+        first = datetime.date.fromisoformat(str(first_try_date)[:10])
+    except (ValueError, TypeError):
+        return False
+    target = (first + datetime.timedelta(days=FOOD_OBSERVE_DAYS)).isoformat()
+    title = f"辅食观察：{food_name}"
+    exists = db.execute(
+        "SELECT 1 FROM countdowns WHERE baby_id = ? AND title = ? AND target_date = ?",
+        (baby_id, title, target),
+    ).fetchone()
+    if exists:
+        return False
+    db.execute(
+        "INSERT INTO countdowns (baby_id, title, target_date, note) VALUES (?, ?, ?, ?)",
+        (baby_id, title, target,
+         f"{food_name} 首次尝试于 {first_try_date[:10]}；观察到 {target}，无不良反应即可放心"),
+    )
+    return True
+
 
 @bp.route("/api/babies/<int:baby_id>/solid-food", methods=["GET"])
 def list_solid_food_records(baby_id):
@@ -794,8 +960,24 @@ def add_solid_food_record(baby_id):
         # 而前端只提示「添加失败」，看不出是这里的问题。
         (baby_id,) + tuple(values) + (author,)
     )
+    # 观察倒计时：新食材首次记录时自动建「观察 3 天」的倒计时（幂等）。
+    # 必须在 commit **之前**：与辅食记录同一事务，要么都进要么都不进 ——
+    # 记录进去了倒计时没建，家长就少了一层提醒（正是这个功能存在的意义）。
+    # 已经记了不良反应（mild/severe）的不再建：都过敏了还倒计时三天没有意义，
+    # 过敏状态由 solid-food/overview 实时给出。
+    watch_created = False
+    if values[4] == "none":
+        try:
+            watch_created = _ensure_food_watch_countdown(db, baby_id, values[0], values[2])
+        except Exception as e:  # noqa: BLE001
+            logger.warning("辅食观察倒计时创建失败（不影响记录）: %s", e)
     db.commit()
-    return jsonify({"success": True, "message": "辅食记录已添加"})
+    emit_record_event("solid_food_records", db.execute(
+        "SELECT last_insert_rowid()").fetchone()[0])
+    msg = "辅食记录已添加"
+    if watch_created:
+        msg += f"；已创建观察倒计时（{FOOD_OBSERVE_DAYS} 天后到期，无不良反应即可放心）"
+    return jsonify({"success": True, "message": msg})
 
 
 @bp.route("/api/solid-food/<int:record_id>", methods=["DELETE"])

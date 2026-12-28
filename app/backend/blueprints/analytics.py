@@ -19,8 +19,11 @@ import growth_utils
 import vaccine_utils
 from sleep_utils import (
     SLEEP_DAY_EXPR,
+    SLEEP_END_EXPR,
     galland_band,
     sleep_judge_band,
+    sleep_judgment_applicable,
+    sleep_window,
     evaluate_bisq,
     night_wakes_from_sessions,
     night_wakeful_gaps,
@@ -28,7 +31,8 @@ from sleep_utils import (
 # 睡眠达标判定复用 ai_engine 的一套口径（SLEEP_GUIDELINES + ±2 小时容差），
 # 不在这里另立第二份参考值 —— 否则「睡眠分析」和「AI 睡眠洞察」会给出互相打架的结论。
 from ai_engine import (SLEEP_GUIDELINES, FEEDING_GUIDELINES, TODDLER_MILK_ML,
-                       NEWBORN_DAILY_ML, milk_band, get_age_months, newborn_daily_ml)
+                       NEWBORN_DAILY_ML, milk_band, milk_band_for_age,
+                       infant_milk_band, get_age_months, newborn_daily_ml)
 
 bp = Blueprint("analytics", __name__)
 logger = get_logger("analytics")
@@ -38,23 +42,118 @@ logger = get_logger("analytics")
 SLEEP_QUALITY_LABELS = {3: "好", 2: "一般", 1: "差"}
 
 
-# ==================== 奶量目标估算（今日目标 vs 实际达成） ====================
-# 按日龄分段 × 最新体重估算每日总奶量。系数取自国内通行喂养指导的常用区间
-# （只做提示不判读——跟「本月要点」同一立场：给参考值，不给诊断结论）。
-# 达成率口径：当天有 amount 的喂养记录之和（母乳亲喂常不记量，detail 里注明）。
-_MILK_STAGE_COEFFS = [
-    # (日龄上限, ml/kg 系数或 None=固定值, 固定 ml, 说明)
-    (0, None, 60, "出生首日"),
-    (1, 60, None, "日龄 1 天"),
-    (3, 80, None, "日龄 2-3 天"),
-    (7, 100, None, "日龄 4-7 天"),
-    (14, 120, None, "日龄 8-14 天"),
-    (28, 135, None, "日龄 15-28 天"),
-    (90, 150, None, "1-3 月龄"),
-    (180, 150, None, "4-6 月龄（900ml 封顶）"),
+# ==================== 奶量参考区间估算（今日参考区间 vs 实际） ====================
+# 主口径：国家卫健委《婴幼儿营养喂养评估服务指南（试行）》
+# （国卫办妇幼函〔2024〕452 号，2024-11-27）的“奶类哺喂情况评估”：
+#   • 混合/人工喂养：满月 600–700ml/日，3 月龄 800–900ml/日；纯母乳喂养 3 月龄内
+#     按需 8–10 次/日以上，不按毫升评估。出生首月国家指南未给固定毫升数，仍按日龄×体重估算。
+#   • 6 月龄 800–1000ml；8 月龄 700–800ml；12 月龄 600–700ml；18、24 月龄 400–600ml。
+#   • 24 月龄后国家指南未给固定量，按《中国居民膳食指南（2022）》：2–5 岁 350–500ml，
+#     6 岁以上至少 300ml。
+# 关键月龄之间的月份（2、4–5、7、10–11 月龄）按相邻指南关键月龄区间平滑衔接，不假装精确。
+# target_ml 保留旧字段（与 AI 回答/旧接口兼容），前端首页以 min_ml/max_ml 展示参考区间。
+# 统计口径：当天有 amount 的喂养记录之和（母乳亲喂常不记量，detail 里注明）。
+# 出生首月（未满 1 月龄）国家指南未规定固定毫升数：保留日龄 × 体重估算
+# （应用内估算，不是指南原文固定值）。满月～11 月龄的固定区间已统一上移到
+# ai_engine.INFANT_MILK_BANDS，这里不再另存一份月龄档。
+_NEWBORN_STAGE_COEFFS = [
+    # (日龄上限, 目标系数, 下限系数, 上限系数, 固定目标, 固定下限, 固定上限, 说明)
+    (0, None, None, None, 60, 40, 60, "出生首日"),
+    (1, 60, 60, 80, None, None, None, "日龄 1 天"),
+    (3, 80, 80, 100, None, None, None, "日龄 2-3 天"),
+    (7, 100, 100, 120, None, None, None, "日龄 4-7 天"),
+    (14, 120, 120, 150, None, None, None, "日龄 8-14 天"),
+    (28, 135, 135, 160, None, None, None, "日龄 15-28 天"),
 ]
 
-_MILK_CAP_4_6 = 900
+# 首页奶量参考说明（单一来源，前端只负责渲染，避免页面文案与后端标准脱节）。
+MILK_REFERENCE_BASIS = (
+    "主要依据：国家卫生健康委办公厅《婴幼儿营养喂养评估服务指南（试行）》"
+    "（国卫办妇幼函〔2024〕452号）；2–5 岁参考《中国居民膳食指南（2022）》"
+    "学龄前儿童平衡膳食宝塔，6 岁以上参考《中国学龄儿童膳食指南（2022）》。"
+)
+MILK_REFERENCE_METHOD_NOTE = (
+    "满月、3、6、8、12、18、24 月龄取《婴幼儿营养喂养评估服务指南（试行）》关键月龄值，"
+    "其他月龄按相邻月龄衔接；出生首月按日龄分档并结合体重估算；"
+    "2–5 岁按学龄前儿童平衡膳食宝塔，6 岁以上按学龄儿童膳食指南「至少 300ml」。"
+    "出生首月及非关键月龄不是指南原文固定区间。"
+    "仅统计有 ml 记录的喂养；母乳亲喂未记量不计入，纯母乳喂养按需哺喂，不按毫升数评估。"
+    "当日有未记量的奶类/亲喂且已记 ml 低于参考下限或在区间内时，首页标为「记录不完整」，"
+    "不直接判低于参考，也不判为完全达标。"
+)
+MILK_REFERENCE_DISCLAIMER = (
+    "本区间仅用于日常记录和就医沟通参考，不构成医疗建议、诊断或喂养处方，"
+    "不能替代医生或临床营养师判断。母乳是婴儿最理想的天然食物；早产、低出生体重、"
+    "患病或有特殊喂养需求的宝宝，请遵医嘱；如体重增长、尿量、精神或进食异常，请及时就医。"
+)
+def _special_feeding_caution(baby):
+    """早产/低出生体重宝宝的动态提示：标准月龄区间未按这些情况校正。"""
+    if not baby:
+        return ""
+    is_prem = baby.get("is_premature") in (1, True, "1", "true", "yes")
+    bw = baby.get("birth_weight")
+    try:
+        bw = float(bw) if bw not in (None, "", 0) else None
+    except (ValueError, TypeError):
+        bw = None
+    if is_prem or (bw is not None and bw < 2.5):
+        return ("宝宝档案登记为早产或低出生体重，以上标准月龄参考区间未按早产/低出生体重"
+                "校正，仅供记录参考，请以医生或临床营养师方案为准。")
+    return ""
+
+
+MILK_REFERENCE_URL = (
+    "https://www.nhc.gov.cn/fys/c100078/202502/19903ff647694f3a85ed6fe332380b34.shtml"
+)
+
+
+def _milk_estimate(target, method, detail, low=None, high=None, range_type="approx"):
+    """统一奶量估算返回结构；target_ml 保留旧口径，min/max 是首页展示的参考区间。"""
+    target_ml = round(target)
+    low_ml = round(low) if low is not None else None
+    high_ml = round(high) if high is not None else None
+    if low_ml is not None and high_ml is not None and low_ml > high_ml:
+        low_ml, high_ml = high_ml, low_ml
+    return {
+        "target_ml": target_ml,
+        "min_ml": low_ml,
+        "max_ml": high_ml,
+        "range_type": range_type,
+        "method": method,
+        "detail": detail,
+    }
+
+
+def _infant_milk_range(age_months):
+    """1–11 月龄每日奶量参考区间（ml/日）及出处。
+
+    唯一真值源是 ai_engine.INFANT_MILK_BANDS（2024 评估指南关键月龄 + 相邻
+    月龄衔接）；本函数只做旧调用兼容，不保留第二份数值。
+    """
+    band = infant_milk_band(age_months)
+    if not band:
+        return None, None, None
+    return band["low"], band["high"], band["source"]
+
+
+def _older_milk_range(age_months, band):
+    """12 月龄以上的参考区间；返回 (min, max, range_type, text, label, source)。
+
+    数值与档位标签直接取 ai_engine.MILK_BANDS 的同一行，不再另抄一份数字——
+    否则 2–5 岁的 350–500 上限很容易在一处改了、另一处没改。
+    """
+    if not band:
+        return None, None, None, None, None, None
+    if age_months <= 24:
+        source = "国家卫健委喂养评估指南"
+    elif age_months <= 71:
+        source = "中国居民膳食指南（2022）"
+    else:
+        source = "学龄儿童膳食指南（2022）"
+    if band["high"] is None:
+        return band["low"], None, "at_least", "至少300ml", band["label"], source
+    return (band["low"], band["high"], "range",
+            band["ref_text"].replace("~", "–"), band["label"], source)
 
 
 # 新生儿每日总奶量锚点（出生天数 → ml/日）已上移到 ai_engine.NEWBORN_DAILY_ML /
@@ -65,12 +164,32 @@ _MILK_CAP_4_6 = 900
 _NEONATAL_DAILY_ML = NEWBORN_DAILY_ML
 
 
-def _estimate_milk_target(baby, latest_growth):
+def _age_months_as_of(birth, as_of):
+    """指定日期当天「已满 N 个月」的日历月龄。
+
+    与 ai_engine.get_age_months 同一口径（age_months_floor），区别只在于把
+    「今天」换成调用方给的参考日 —— 首页回看历史某天时，参考区间必须按
+    **那天的月龄**算，否则 6 月龄时看的记录会拿 1 岁后的档位去比。
     """
-    估算每日奶量目标。
-    返回 dict：target_ml / method(custom/auto/no-weight) / detail
+    if birth is None or as_of is None or as_of < birth:
+        return 0
+    months = growth_utils.age_months_floor(birth, as_of)
+    if months is None:
+        months = int(round((as_of - birth).days / 30.4375))
+    return max(months, 0)
+
+
+def _estimate_milk_target(baby, latest_growth, as_of=None):
+    """
+    估算每日奶量参考区间。
+    返回 dict：target_ml / min_ml / max_ml / range_type / method / detail
     优先级：宝宝级自定义目标（医生给定制方案时手填）> 日龄×体重自动估算。
     没有体重也能按纯月龄给粗略档（6-12 月、1 岁+ 与体重无关）。
+    range_type: range=闭区间；at_least=仅有下限；target=自定义目标；approx=仅有估值。
+
+    as_of：参考日期（date）。缺省 = 今天（首页「今日奶量」）；
+           传历史日期时月龄/日龄按那天算（首页回看某一天）。
+           ⚠ 体重档（出生首月）请调用方传「该日及之前最近一次测量」，别用未来的体重回算过去。
     """
     # 自定义目标优先：早产追重、医嘱加奶这类场景，自动公式必然算错
     custom = baby.get("custom_milk_target") if baby else None
@@ -79,11 +198,8 @@ def _estimate_milk_target(baby, latest_growth):
     except (ValueError, TypeError):
         custom = None
     if custom and 30 <= custom <= 3000:
-        return {
-            "target_ml": round(custom),
-            "method": "custom",
-            "detail": "自定义目标（在首页奶量卡修改）",
-        }
+        return _milk_estimate(custom, "custom", "自定义目标（在首页奶量卡修改）",
+                              custom, custom, "target")
 
     birthday = (baby.get("birthday") or "")[:10]
     if not birthday:
@@ -92,68 +208,68 @@ def _estimate_milk_target(baby, latest_growth):
         birth = datetime.datetime.strptime(birthday, "%Y-%m-%d").date()
     except (ValueError, TypeError):
         return None
-    age_days = (datetime.date.today() - birth).days
+    ref_date = as_of or datetime.date.today()
+    age_days = (ref_date - birth).days
     if age_days < 0:
         return None
-    age_months = get_age_months(birthday)      # 日历月口径，与疫苗/辅食档位同源
-    age_m = round(age_days / 30.4375, 1)       # 仅用于文案展示
+    age_months = _age_months_as_of(birth, ref_date)   # 日历月口径，与疫苗/辅食档位同源
     weight = (latest_growth.get("weight") if latest_growth else None) or None
 
-    # 6 月龄以上：奶量随辅食占比递减，与体重脱钩。
-    # 直接取 AI 侧同一份月龄档（每次量×次数），不再自造 "800 − 30×(月龄−6)" 的
-    # 线性公式 —— 那条与月龄档最多差 20ml，两处数字不同会让家长在首页奶量卡
-    # 和 AI 回答里看到两个目标，反而不知道该按哪个喂。
-    # ⚠ 档位必须用**满月龄**（日历月），不能用 int(天/30.44)：2 月出生的宝宝
-    # 满 6 月龄是第 181 天，181/30.44=5.94 → 取到 5 月龄档（900ml），比实际多 100ml。
-    # ⚠ 门槛 12 = 满 1 周岁，与 ai_engine.analyze_feeding 的 is_toddler、_answer_feeding
-    # 同一道门槛。三处曾分别为 12 / 13 / 12：刚过生日的宝宝首页奶量卡写 500ml，
-    # AI 回答却说 600ml（12 月龄档 200×3）。指南的「7–12 月龄」到满 12 个月为止。
+    # 1 月龄起：每日奶量参考区间与体重脱钩，统一走 ai_engine 的月龄参考档
+    # （1–11 月龄 INFANT_MILK_BANDS；≥12 月龄 MILK_BANDS）。不再自造
+    # "800 − 30×(月龄−6)" 的线性公式，也不再按「每次量×次数」另算一个 target ——
+    # 旧实现 6m=800、7m=800、8m=720、9m=720、10–11m=600，其中 10–11m 目标甚至
+    # 低于首页参考下限 650，同一屏出现两个口径。
+    # ⚠ 档位必须用**满月龄**（日历月）：2 月出生的宝宝满 6 月龄是第 181 天，
+    # 181/30.44=5.94 → 若按天数折算会取到 5 月龄档（900ml），比实际多 100ml。
+    # ⚠ 门槛 12 = 满 1 周岁，与 ai_engine 的 milk_band 同一道门槛。
     if age_months >= 12:
-        # 按月龄取档（12~24 / 25~71 / ≥72），与 ai_engine.analyze_feeding、_answer_feeding
-        # 同一个 milk_band()。第三十九轮之前这里对 12 月龄以上一律 500ml 且写「辅食为主」：
-        # 4 岁孩子的首页奶量目标仍是「辅食为主 500ml」，6 岁孩子也照样按 500 算进度。
+        # target_ml 仍取 milk_band（兼容旧接口与 AI 回答）；首页展示的参考区间按
+        # 国家指南细分：12–17 月龄 600–700、18–24 月龄 400–600。
         band = milk_band(age_months)
-        target, detail = band['target'], (
-            f"{band['label']}：奶量{band['ref_text']}/天（月龄 {age_m:g}）")
-    elif age_months >= 6:
-        per_feed, times, _note = FEEDING_GUIDELINES[min(age_months, 12)]
-        target = per_feed * times
-        detail = f"{age_months} 月龄：辅食渐入，奶量约 {target}ml/天"
-    else:
-        if not weight or weight <= 0:
-            # 没体重时的兜底：**不另造一张口径**，直接复用 AI 侧同一份月龄档
-            # （每次量 × 每日次数），首页奶量卡与 AI 回答才不会互相打脸。
-            # 新生儿（≤28 天）例外，按天给：第 1 天总奶量也就 60ml（胃容量 5–7ml），
-            # 拿"满月 480ml/日"套第 3 天会高 7 倍。
-            if age_days <= 28:
-                fallback = newborn_daily_ml(age_days)
-                detail = f"{_stage_label(age_days, birthday)}（未录入体重，按出生天数参考）"
-            else:
-                per_feed, times, _note = FEEDING_GUIDELINES[min(age_months, 12)]
-                fallback = per_feed * times
-                detail = f"{age_months} 月龄（未录入体重，按月龄中位参考值）"
-            return {
-                "target_ml": round(fallback),
-                "method": "no-weight",
-                "detail": detail,
-            }
-        for max_day, coeff, fixed, label in _MILK_STAGE_COEFFS:
-            if age_days <= max_day:
-                if fixed is not None:
-                    target, detail = fixed, f"{label}：固定 {fixed}ml/天"
-                else:
-                    target = weight * coeff
-                    detail = f"{label}：{weight:g}kg × {coeff}ml/kg"
-                break
+        target = band['target']
+        low, high, range_type, range_text, range_label, source = _older_milk_range(age_months, band)
+        if range_type == "at_least":
+            detail = f"{range_label}：奶量{range_text}/天（{source}）"
         else:
-            target = min(weight * 150, _MILK_CAP_4_6)
-            detail = f"4-6 月龄：{weight:g}kg × 150ml/kg（900ml 封顶）"
-        if age_days > 150:
-            target = min(target, _MILK_CAP_4_6)
-    return {"target_ml": round(target), "method": "auto", "detail": detail}
+            detail = f"{range_label}：奶量参考 {range_text}/天（{source}）"
+        return _milk_estimate(target, "auto", detail, low, high, range_type)
+    # 满月～11 月龄：1–11 月龄走同一份 INFANT_MILK_BANDS（关键月龄取指南值，
+    # 非关键月龄按相邻月龄衔接）。跨月边界用 age_days >= 29 兜住「差一两天才满
+    # 日历月」的宝宝，避免 29–30 天仍按出生首日公式算。
+    if age_months >= 1 or age_days >= 29:
+        band = infant_milk_band(max(1, age_months))
+        target = band['target']
+        low, high = band['low'], band['high']
+        detail = f"{band['label']}：奶量参考 {band['ref_text']}/天（{band['source']}）"
+        return _milk_estimate(target, "auto", detail, low, high, "range")
+
+    if not weight or weight <= 0:
+        # 出生首月没体重时的兜底：按出生天数给粗略参考（国家指南只规定满月及以后毫升数）。
+        fallback = newborn_daily_ml(age_days)
+        detail = f"{_stage_label(age_days, birthday, ref_date)}（未录入体重，按出生天数参考）"
+        return _milk_estimate(fallback, "no-weight", detail, range_type="approx")
+
+    for (max_day, coeff, low_coeff, high_coeff,
+         fixed, fixed_low, fixed_high, label) in _NEWBORN_STAGE_COEFFS:
+        if age_days <= max_day:
+            if fixed is not None:
+                target, low, high = fixed, fixed_low, fixed_high
+                detail = f"{label}：参考 {low:g}–{high:g}ml/天（应用内估算）"
+            else:
+                target = weight * coeff
+                low = weight * low_coeff
+                high = weight * high_coeff
+                detail = f"{label}：{weight:g}kg × {low_coeff:g}–{high_coeff:g}ml/kg（应用内估算）"
+            break
+    else:
+        fallback = newborn_daily_ml(age_days) or 60
+        detail = f"{_stage_label(age_days, birthday, ref_date)}（按出生天数参考）"
+        return _milk_estimate(fallback, "no-weight", detail, range_type="approx")
+    return _milk_estimate(target, "auto", detail, low, high, "range")
 
 
-def _stage_label(age_days, birthday=None):
+def _stage_label(age_days, birthday=None, on_date=None):
     """文案用的阶段名。
 
     ⚠ 不能用 age_days // 30 反推月龄：天数 / 30 与「满几个月」不是一回事
@@ -167,7 +283,8 @@ def _stage_label(age_days, birthday=None):
     months = None
     if birthday:
         try:
-            months = growth_utils.age_months_floor(birthday)
+            # on_date 缺省 = 今天；回看历史某天时按那天的月龄说阶段名
+            months = growth_utils.age_months_floor(birthday, on_date)
         except Exception:
             months = None
     if months is None:
@@ -175,24 +292,80 @@ def _stage_label(age_days, birthday=None):
     return f"{int(months)} 月龄"
 
 
-def _milk_target_payload(db, baby, latest_growth, feeding):
-    """组装首页「今日奶量目标」卡的数据。估算不可用时返回 None，前端留白不硬编。"""
+def _milk_target_payload(db, baby, latest_growth, feeding, as_of=None):
+    """组装首页奶量卡的数据。估算不可用时返回 None，前端留白不硬编。
+
+    当日有「奶类但未记量」的记录（典型是母乳亲喂只记类型/时间）且已记 ml 低于
+    参考下限时，状态返回 partial（记录不完整），不直接判「低于参考」——未记量的
+    亲喂不是 0ml，直接判低会让混合喂养/亲喂家庭被误报。
+
+    as_of：统计与月龄的参考日，缺省今天。传历史日期时 feeding 必须也是那天的
+           聚合（首页回看某一天），today_amount / today_count 沿用旧字段名
+           只为兼容既有前端与门禁，语义是「as_of 当天的量」。
+    """
     try:
-        estimate = _estimate_milk_target(row_to_dict(baby) if baby else None,
-                                         row_to_dict(latest_growth) if latest_growth else None)
+        baby_dict = row_to_dict(baby) if baby else None
+        estimate = _estimate_milk_target(baby_dict,
+                                         row_to_dict(latest_growth) if latest_growth else None,
+                                         as_of)
         if not estimate:
             return None
         today_amount = round((feeding["total"] if feeding else 0) or 0)
+        unmeasured = 0
+        if feeding is not None:
+            try:
+                if "unmeasured_count" in feeding.keys():
+                    unmeasured = int(feeding["unmeasured_count"] or 0)
+            except Exception:
+                unmeasured = 0
         target = estimate["target_ml"]
         percent = round(today_amount / target * 100) if target > 0 else 0
+        min_ml = estimate.get("min_ml")
+        max_ml = estimate.get("max_ml")
+        range_type = estimate.get("range_type") or "approx"
+        if estimate["method"] == "custom":
+            status = "custom"
+        elif today_amount <= 0 and unmeasured <= 0:
+            status = "empty"
+        elif range_type == "approx":
+            status = "approx"
+        elif min_ml is not None and today_amount < min_ml:
+            status = "partial" if unmeasured > 0 else "below"
+        elif max_ml is not None and today_amount > max_ml:
+            status = "above"
+        elif unmeasured > 0 and max_ml is not None:
+            # 已记 ml 在区间内，但还有未记量亲喂：实际可能高于上限，不能断言「参考范围内」
+            status = "partial"
+        else:
+            status = "in_range"
+        custom = estimate["method"] == "custom"
+        note = ("按有 ml 记录的喂养统计；母乳亲喂未记量不计入" if unmeasured <= 0
+                else f"按有 ml 记录的喂养统计；另有 {unmeasured} 次奶类/亲喂未记量，"
+                     "未计入，实际摄入可能更高")
         return {
+            "date": (as_of or datetime.date.today()).strftime("%Y-%m-%d"),
             "target_ml": target,
+            "min_ml": min_ml,
+            "max_ml": max_ml,
+            "range_type": range_type,
             "method": estimate["method"],
             "detail": estimate["detail"],
             "today_amount": today_amount,
             "today_count": feeding["count"] if feeding else 0,
+            "unmeasured_count": unmeasured,
             "percent": percent,
-            "note": "按有奶量记录的喂养统计；母乳亲喂未记量不计入",
+            "status": "custom" if custom else status,
+            "note": note,
+            "basis": MILK_REFERENCE_BASIS,
+            "method_note": (
+                "当前显示为手动填写的自定义目标，首页、AI 分析与成长关联均按此目标说明、"
+                "不按标准月龄区间判高低；仅作记录参考，不构成医生处方或医嘱，"
+                "请按医生或临床营养师方案执行。"
+                if custom else MILK_REFERENCE_METHOD_NOTE
+            ),
+            "disclaimer": MILK_REFERENCE_DISCLAIMER,
+            "caution": "" if custom else _special_feeding_caution(baby_dict),
+            "source_url": MILK_REFERENCE_URL,
         }
     except Exception as e:
         logger.error("milk_target error: %s", e, exc_info=True)
@@ -488,13 +661,16 @@ def _get_recent_records(db, baby_id, limit=6):
             "id": r["id"],
         })
 
+    # 睡眠用醒来时间做锚点（SLEEP_END_EXPR）：与睡眠日同口径。
+    # 用 start_time 的话，昨晚 23:00 睡到今晨 03:00 的记录会显示成「23:00」，
+    # 排在今早 06:00 的喂奶后面，看起来像时间倒流；归到醒来时间就顺了。
     sleeps = db.execute(
-        """SELECT id, start_time, duration_minutes, is_nap, note
-           FROM sleep_records WHERE baby_id = ? ORDER BY start_time DESC LIMIT ?""",
+        f"""SELECT id, {SLEEP_END_EXPR} AS wake_time, duration_minutes, is_nap, note
+           FROM sleep_records WHERE baby_id = ? ORDER BY wake_time DESC LIMIT ?""",
         (baby_id, limit),
     ).fetchall()
     for r in sleeps:
-        t = _parse_time_str(r["start_time"])
+        t = _parse_time_str(r["wake_time"])
         summary_parts = []
         dur = _format_duration(r["duration_minutes"])
         if dur:
@@ -675,7 +851,8 @@ def get_dashboard(baby_id):
         ).fetchone()
 
         feeding = db.execute(
-            f"""SELECT COUNT(*) as count, COALESCE(SUM(amount), 0) as total
+            f"""SELECT COUNT(*) as count, COALESCE(SUM(amount), 0) as total,
+                       COALESCE(SUM(CASE WHEN COALESCE(amount, 0) > 0 THEN 0 ELSE 1 END), 0) as unmeasured_count
                FROM feeding_records WHERE baby_id = ? AND start_time >= ? AND start_time < ?
                  AND feeding_type IN {MILK_TYPES_SQL}""",
             (baby_id, today, tomorrow),
@@ -800,6 +977,55 @@ def get_dashboard(baby_id):
         return jsonify({"success": False, "message": "数据加载失败，请稍后重试"}), 500
 
 
+@bp.route("/api/babies/<int:baby_id>/milk-target", methods=["GET"])
+def get_milk_target(baby_id):
+    """首页奶量卡：指定日期的「已记录奶量 vs 参考区间」。
+
+    首页顶部选了某一天回看时，卡片必须显示**那天**的奶量，而不是今天的：
+      · 奶量 SUM 按 date 换成 [当天 00:00, 次日 00:00) 半开区间，仍只取奶类类型
+        （MILK_TYPES_SQL，辅食克数不许混进来）；
+      · 参考区间按**那天的月龄**估（6 月龄时的记录不能拿 1 岁后的档位去比）；
+      · 体重取「该日及之前最近一次测量」，不用未来的测量回算过去。
+    与 dashboard.milk_target 同一个 _milk_target_payload，口径不可能走岔。
+
+    参数：date —— YYYY-MM-DD，缺省为今天（前端只在回看态带这个参数）。
+    返回：{"success": true, "date": "...", "data": <payload|null>}
+    """
+    db = get_db()
+    baby = db.execute("SELECT * FROM babies WHERE id = ?", (baby_id,)).fetchone()
+    if not baby:
+        return jsonify({"success": False, "message": "宝宝不存在"}), 404
+
+    date_arg = (request.args.get("date") or "").strip()[:10]
+    if date_arg:
+        day = growth_utils.parse_date(date_arg)
+        if day is None:
+            return jsonify({"success": False, "message": "日期格式不正确"}), 400
+    else:
+        day = datetime.date.today()
+
+    day_str = day.strftime("%Y-%m-%d")
+    next_str = (day + datetime.timedelta(days=1)).strftime("%Y-%m-%d")
+    try:
+        feeding = db.execute(
+            f"""SELECT COUNT(*) as count, COALESCE(SUM(amount), 0) as total,
+                       COALESCE(SUM(CASE WHEN COALESCE(amount, 0) > 0 THEN 0 ELSE 1 END), 0) as unmeasured_count
+               FROM feeding_records WHERE baby_id = ? AND start_time >= ? AND start_time < ?
+                 AND feeding_type IN {MILK_TYPES_SQL}""",
+            (baby_id, day_str, next_str),
+        ).fetchone()
+        growth = db.execute(
+            """SELECT * FROM growth_records WHERE baby_id = ? AND record_date <= ?
+               ORDER BY record_date DESC LIMIT 1""",
+            (baby_id, day_str),
+        ).fetchone()
+        payload = _milk_target_payload(db, baby, growth, feeding, as_of=day)
+        return jsonify({"success": True, "date": day_str, "data": payload})
+    except Exception as e:
+        logger.error("milk-target error: %s", e, exc_info=True)
+        return jsonify({"success": False, "message": "数据加载失败，请稍后重试"}), 500
+
+
 @bp.route("/api/babies/<int:baby_id>/feeding-interval", methods=["GET"])
 def get_feeding_interval(baby_id):
     """分析喂奶间隔规律，预测下次喂奶时间"""
@@ -849,7 +1075,11 @@ _TIMELINE_SOURCES = [
     # ---- 原有 5 类：字段名保持不变，前端已在用 ----
     ("feeding", "feeding_records", "start_time",
      [("subtype", "feeding_type"), ("amount", "amount"), ("side", "side"), ("note", "note")], ""),
-    ("sleep", "sleep_records", "start_time",
+    # 睡眠锚点用「醒来时间」（SLEEP_END_EXPR）：跨夜整觉 23:00→次日 03:00 归醒来日，
+    # 和睡眠页/统计/首页今日概览同一口径。若仍用 start_time，首页回看「昨天」会把
+    # 昨晚 23:00 的整觉算进昨天，与今天概览重复计；时间线上也会出现 03:00 醒的记录
+    # 显示成 23:00、夹在 19:00 之后的时间倒挂。
+    ("sleep", "sleep_records", SLEEP_END_EXPR,
      [("end_time", "end_time"), ("duration_minutes", "duration_minutes"),
       ("is_nap", "is_nap"), ("sleep_quality", "sleep_quality"), ("note", "note")], ""),
     ("diaper", "diaper_records", "change_time",
@@ -980,6 +1210,88 @@ def get_timeline(baby_id):
     events.sort(key=lambda x: x["time"], reverse=True)
     events = events[:limit]
     return jsonify({"success": True, "data": events})
+
+
+@bp.route("/api/babies/<int:baby_id>/month-grid", methods=["GET"])
+def get_month_grid(baby_id):
+    """首页「记录月历」：某个月每天的各项计数，前端画月历热力格。
+
+    参数：
+      month —— 可选，YYYY-MM，缺省当前月；早于宝宝出生或晚于今天的月份照常
+               返回（前端负责禁用未来月份的翻页）。
+
+    一次 GROUP BY 拿全月（月历是首页常驻组件，逐天循环查库在这个量级没问题，
+    但一次聚合永远更快，也和周期报告的 daily 是同一套口径）；恒返定长数组
+    （日历补零），全 0 月前端要能判「这个月没记」而不是画一张全空的图。
+    """
+    db = get_db()
+    baby = db.execute("SELECT id, birthday FROM babies WHERE id = ?", (baby_id,)).fetchone()
+    if not baby:
+        return jsonify({"success": False, "message": "宝宝不存在"}), 404
+
+    raw_month = (request.args.get("month") or "").strip()
+    if raw_month:
+        try:
+            first = datetime.date.fromisoformat(raw_month + "-01")
+        except ValueError:
+            return jsonify({"success": False, "message": "month 格式应为 YYYY-MM"}), 400
+    else:
+        today = datetime.date.today()
+        first = today.replace(day=1)
+    end = (first + datetime.timedelta(days=32)).replace(day=1)
+    s, e = first.isoformat(), end.isoformat()
+
+    def _scalar(sql, params):
+        try:
+            return dict(db.execute(sql, params).fetchall())
+        except Exception as ex:  # noqa: BLE001
+            logger.warning("月历聚合查询失败 %s：%s", sql[:60], ex)
+            return {}
+
+    feed = _scalar(
+        "SELECT date(start_time) d, COUNT(*) v FROM feeding_records"
+        " WHERE baby_id = ? AND start_time >= ? AND start_time < ? GROUP BY d",
+        (baby_id, s, e))
+    milk = _scalar(
+        "SELECT date(start_time) d, SUM(amount) v FROM feeding_records"
+        f" WHERE baby_id = ? AND start_time >= ? AND start_time < ?"
+        f" AND feeding_type IN {MILK_TYPES_SQL}"
+        " GROUP BY d", (baby_id, s, e))
+    sleep = _scalar(
+        f"SELECT {SLEEP_DAY_EXPR} d, SUM(duration_minutes) v FROM sleep_records"
+        f" WHERE baby_id = ? AND {SLEEP_DAY_EXPR} >= ? AND {SLEEP_DAY_EXPR} < ? GROUP BY d",
+        (baby_id, s, e))
+    diaper = _scalar(
+        "SELECT date(change_time) d, COUNT(*) v FROM diaper_records"
+        " WHERE baby_id = ? AND change_time >= ? AND change_time < ? GROUP BY d",
+        (baby_id, s, e))
+    care = _scalar(
+        "SELECT date(start_time) d, COUNT(*) v FROM care_events"
+        " WHERE baby_id = ? AND start_time >= ? AND start_time < ? GROUP BY d",
+        (baby_id, s, e))
+
+    days = []
+    for i in range((end - first).days):
+        day = (first + datetime.timedelta(days=i)).isoformat()
+        days.append({
+            "date": day,
+            "feeding_count": int(feed.get(day, 0)),
+            "feeding_ml": round(float(milk.get(day, 0) or 0)),
+            "sleep_minutes": int(sleep.get(day, 0) or 0),
+            "diaper_count": int(diaper.get(day, 0)),
+            "care_count": int(care.get(day, 0)),
+        })
+
+    today_iso = datetime.date.today().isoformat()
+    return jsonify({
+        "success": True,
+        "data": {
+            "month": first.strftime("%Y-%m"),
+            "days": days,
+            "today": today_iso,
+            "birthday": baby["birthday"],
+        },
+    })
 
 
 @bp.route("/api/babies/<int:baby_id>/memories/today", methods=["GET"])
@@ -1406,7 +1718,7 @@ def _build_sleep_reference(db, baby_id, total_minutes, days, data_days=None):
         nap_times_override = None
         night_stretch_override = None
 
-    if age_months is not None and age_months < 4:
+    if age_months is not None and not sleep_judgment_applicable(age_months):
         status = "not_applicable" if total_minutes else "none"
         note = "0–3 月龄睡眠个体差异极大，不做达标判定；以吃奶量、尿量、精神反应为观察重点"
     elif age_months is not None and age_months > 59:
@@ -1459,7 +1771,9 @@ def get_sleep_analysis(baby_id):
     if err:
         return err
 
-    start_date = (today - datetime.timedelta(days=days - 1)).strftime("%Y-%m-%d")
+    # 「近 N 天」= 含今天在内往前数 N 个睡眠日，且不含未来日期（sleep_utils.sleep_window）。
+    # 旧查询只有下界没有上界：一条误填成明天醒来的记录会被算进「近 7 天」，把日均拉高。
+    start_date, end_exclusive = sleep_window(days, today)
 
     # 每日睡眠统计
     # 注意 sleep_quality 是文本（good/normal/poor），不能直接 AVG：
@@ -1476,19 +1790,19 @@ def get_sleep_analysis(baby_id):
                                          WHEN 'normal' THEN 2
                                          WHEN 'poor' THEN 1 END) as quality_score
            FROM sleep_records
-           WHERE baby_id = ? AND {SLEEP_DAY_EXPR} >= ?
+           WHERE baby_id = ? AND {SLEEP_DAY_EXPR} >= ? AND {SLEEP_DAY_EXPR} < ?
            GROUP BY date
            ORDER BY date""",
-        (baby_id, start_date),
+        (baby_id, start_date, end_exclusive),
     ).fetchall()
 
     # 夜觉段明细（算段间清醒近似 WASO）：只取夜觉，按入睡时间排
     night_rows = db.execute(
         f"""SELECT {SLEEP_DAY_EXPR} as date, start_time, end_time, duration_minutes
            FROM sleep_records
-           WHERE baby_id = ? AND {SLEEP_DAY_EXPR} >= ? AND COALESCE(is_nap, 0) = 0
+           WHERE baby_id = ? AND {SLEEP_DAY_EXPR} >= ? AND {SLEEP_DAY_EXPR} < ? AND COALESCE(is_nap, 0) = 0
            ORDER BY start_time""",
-        (baby_id, start_date),
+        (baby_id, start_date, end_exclusive),
     ).fetchall()
     night_by_day: dict[str, list[tuple]] = {}
     for r in night_rows:
@@ -1502,17 +1816,17 @@ def get_sleep_analysis(baby_id):
                   AVG(CASE WHEN COALESCE(is_nap, 0) = 0 THEN duration_minutes ELSE NULL END) as avg_night,
                   SUM(duration_minutes) as sum_total,
                   COUNT(*) as total_sessions
-           FROM sleep_records WHERE baby_id = ? AND {SLEEP_DAY_EXPR} >= ?""",
-        (baby_id, start_date),
+           FROM sleep_records WHERE baby_id = ? AND {SLEEP_DAY_EXPR} >= ? AND {SLEEP_DAY_EXPR} < ?""",
+        (baby_id, start_date, end_exclusive),
     ).fetchone()
 
     # 睡眠质量分布
     quality_dist = db.execute(
         f"""SELECT sleep_quality, COUNT(*) as count
            FROM sleep_records
-           WHERE baby_id = ? AND {SLEEP_DAY_EXPR} >= ? AND sleep_quality IS NOT NULL
+           WHERE baby_id = ? AND {SLEEP_DAY_EXPR} >= ? AND {SLEEP_DAY_EXPR} < ? AND sleep_quality IS NOT NULL
            GROUP BY sleep_quality""",
-        (baby_id, start_date),
+        (baby_id, start_date, end_exclusive),
     ).fetchall()
 
     # 入睡时间分析（夜间睡眠）——入睡钟点按环处理，不做线性平均。
@@ -1522,8 +1836,9 @@ def get_sleep_analysis(baby_id):
         for r in db.execute(
             f"""SELECT CAST(strftime('%H', start_time) AS INTEGER) * 60 + CAST(strftime('%M', start_time) AS INTEGER) as bedtime_minutes
                FROM sleep_records
-               WHERE baby_id = ? AND {SLEEP_DAY_EXPR} >= ? AND COALESCE(is_nap, 0) = 0 AND start_time IS NOT NULL""",
-            (baby_id, start_date),
+               WHERE baby_id = ? AND {SLEEP_DAY_EXPR} >= ? AND {SLEEP_DAY_EXPR} < ?
+                 AND COALESCE(is_nap, 0) = 0 AND start_time IS NOT NULL""",
+            (baby_id, start_date, end_exclusive),
         ).fetchall()
         if r["bedtime_minutes"] is not None
     ]
@@ -1579,6 +1894,21 @@ def get_sleep_analysis(baby_id):
     reference = _build_sleep_reference(
         db, baby_id, stats["sum_total"] or 0, days, wake_days_with_data
     )
+    # 0–3 月龄不做 BISQ 筛查判定：新生儿夜里每 2–3 小时醒一次吃奶是生理常态，
+    # 用「夜醒 > 3 次 / 24h < 9h」的切点几乎天天命中，等于把正常新生儿报成
+    # 「建议咨询儿保」——与睡眠达标卡「0–3 月龄不判定」口径不一致（AASM 2016
+    # 也不对 <4 月龄给推荐时长）。这里清空 flags、不提示咨询，只留 age_note
+    # 让前端显示观察重点；details 里的原始数值仍保留，家长能看到记了多少。
+    _sc_age = reference["age_months"] if reference else None
+    if wake_days_with_data and _sc_age is not None and not sleep_judgment_applicable(_sc_age):
+        screening["flags"] = []
+        screening["should_consult"] = False
+        screening["age_note"] = (
+            "0–3 月龄的夜醒次数和睡眠时长个体差异极大，不做 BISQ 筛查判定；"
+            "请以吃奶量、尿量、精神状态和体重增长为观察重点，有疑问及时咨询儿保医生。"
+        )
+    else:
+        screening["age_note"] = None
     bands = galland_band(reference["age_months"] if reference else None)
 
     return jsonify({
@@ -1698,12 +2028,14 @@ def get_sleep_prediction(baby_id):
     """基于历史数据预测下次睡眠时间"""
     db = get_db()
     today = datetime.date.today()
-    start_date = (today - datetime.timedelta(days=13)).strftime("%Y-%m-%d")
+    # 近 14 个睡眠日（含今天），不含未来日期：误填成明天醒来的记录不能参与
+    # 「上次入睡 + 平均间隔」的推算，否则预测会把下次入睡时间推到更远的将来。
+    start_date, end_exclusive = sleep_window(14, today)
     records = db.execute(
         f"""SELECT start_time, end_time, duration_minutes, is_nap FROM sleep_records
-           WHERE baby_id = ? AND {SLEEP_DAY_EXPR} >= ?
+           WHERE baby_id = ? AND {SLEEP_DAY_EXPR} >= ? AND {SLEEP_DAY_EXPR} < ?
            ORDER BY start_time DESC""",
-        (baby_id, start_date),
+        (baby_id, start_date, end_exclusive),
     ).fetchall()
 
     if not records:
@@ -1779,30 +2111,12 @@ def get_sleep_prediction(baby_id):
 # 之前只有 yearly-report，feeding_summary 表里又只有月度汇总没有月报接口，
 # 于是「最近一周」这个问题只能自己翻记录。
 
-@bp.route("/api/babies/<int:baby_id>/periodic-report", methods=["GET"])
-def get_periodic_report(baby_id):
-    """周报 / 月报：本周期关键指标 + 与上一周期的环比。
+def periodic_bounds(period, ref):
+    """周期边界：(start, end_exclusive, prev_start)。period 为 week / month，ref 为周期内任意一天。
 
-    参数：
-      period —— week（默认，周一到周日）或 month（自然月）
-      date   —— 可选，周期内的任意一天，默认今天
+    ⚠ 对外（JSON）给的是闭区间最后一天，这里返回的 end 是**查询用的右开边界**，
+    调用方自己换算，别直接把 end 印成「~ 12-28」配 7 天的数字。
     """
-    logger = get_logger(__name__)
-    db = get_db()
-    baby = db.execute("SELECT * FROM babies WHERE id = ?", (baby_id,)).fetchone()
-    if not baby:
-        return jsonify({"success": False, "message": "宝宝不存在"}), 404
-
-    period = (request.args.get("period") or "week").strip().lower()
-    if period not in ("week", "month"):
-        return jsonify({"success": False, "message": "period 只能是 week 或 month"}), 400
-
-    raw_date = (request.args.get("date") or "").strip()
-    try:
-        ref = datetime.date.fromisoformat(raw_date) if raw_date else datetime.date.today()
-    except ValueError:
-        return jsonify({"success": False, "message": "date 格式应为 YYYY-MM-DD"}), 400
-
     if period == "week":
         start = ref - datetime.timedelta(days=ref.weekday())   # 周一为一周之始
         end = start + datetime.timedelta(days=7)
@@ -1811,6 +2125,24 @@ def get_periodic_report(baby_id):
         start = ref.replace(day=1)
         end = (start + datetime.timedelta(days=32)).replace(day=1)
         prev_start = (start - datetime.timedelta(days=1)).replace(day=1)
+    return start, end, prev_start
+
+
+def build_periodic_report(db, baby, period, ref_date=None):
+    """周报 / 月报的数据体（纯函数：只依赖 db 连接与 baby 行，不碰 request）。
+
+    抽出来的原因：定时推送（reminder_scheduler._check_report_push）要在没有
+    请求上下文的后台线程里生成同一份报告。此前计算体长在路由函数里，推送
+    只能另抄一份 —— 两份算法迟早算出两个不同的「本周奶量」。现在路由与
+    推送共用这一份，verify_report_push 会逐键比对「接口 JSON == 函数输出」。
+
+    period 为 week（周一到周日）或 month（自然月）；ref_date 为周期内任意一天，
+    缺省今天。返回值与接口的 data 字段逐键相同。
+    """
+    logger = get_logger(__name__)
+    baby_id = baby["id"]
+    ref = ref_date or datetime.date.today()
+    start, end, prev_start = periodic_bounds(period, ref)
     prev_end = start
 
     s_cur, e_cur = start.isoformat(), end.isoformat()
@@ -1922,27 +2254,60 @@ def get_periodic_report(baby_id):
         return None if not b else a - b
 
     days = (end - start).days
-    return jsonify({
-        "success": True,
-        "data": {
-            "period": period,
-            "start_date": s_cur,
-            "end_date": e_cur,
-            "prev_start_date": s_prev,
-            "prev_end_date": e_prev,
-            "days": days,
-            "baby": {"name": baby["name"], "birthday": baby["birthday"]},
-            "current": cur,
-            "previous": prev,
-            "daily": daily,
-            "delta": {k: _delta(k) for k in
-                      ("feeding_count", "feeding_ml", "sleep_minutes",
-                       "diaper_count", "fever_count",
-                       "care_count", "early_items", "supplement_count")},
-            "growth": growth_cur,
-            "milestone_count": int(_scalar(
-                "SELECT COUNT(*) FROM milestones WHERE baby_id = ?"
-                " AND date(achieved_date) >= ? AND date(achieved_date) < ?",
-                (baby_id, s_cur, e_cur)) or 0),
-        },
-    })
+    # end / prev_end 是查询用的右开边界（< end），直接回给前端会印成「12-21 ~ 12-28 共 7 天」
+    # 这种 8 天跨度配 7 天数字的自相矛盾区间。对外一律给闭区间的最后一天。
+    last_cur = end - datetime.timedelta(days=1)
+    last_prev = prev_end - datetime.timedelta(days=1)
+    return {
+        "period": period,
+        "start_date": s_cur,
+        "end_date": last_cur.isoformat(),
+        "end_exclusive": e_cur,
+        "prev_start_date": s_prev,
+        "prev_end_date": last_prev.isoformat(),
+        "prev_end_exclusive": e_prev,
+        "days": days,
+        "baby": {"name": baby["name"], "birthday": baby["birthday"]},
+        "current": cur,
+        "previous": prev,
+        "daily": daily,
+        "delta": {k: _delta(k) for k in
+                  ("feeding_count", "feeding_ml", "sleep_minutes",
+                   "diaper_count", "fever_count",
+                   "care_count", "early_items", "supplement_count")},
+        "growth": growth_cur,
+        "milestone_count": int(_scalar(
+            "SELECT COUNT(*) FROM milestones WHERE baby_id = ?"
+            " AND date(achieved_date) >= ? AND date(achieved_date) < ?",
+            (baby_id, s_cur, e_cur)) or 0),
+    }
+
+
+@bp.route("/api/babies/<int:baby_id>/periodic-report", methods=["GET"])
+def get_periodic_report(baby_id):
+    """周报 / 月报：本周期关键指标 + 与上一周期的环比。
+
+    参数：
+      period —— week（默认，周一到周日）或 month（自然月）
+      date   —— 可选，周期内的任意一天，默认今天
+
+    本函数只做参数校验与 JSON 包装；计算全部在 build_periodic_report 里
+    （与定时推送共用，别在这里另写一份）。
+    """
+    db = get_db()
+    baby = db.execute("SELECT * FROM babies WHERE id = ?", (baby_id,)).fetchone()
+    if not baby:
+        return jsonify({"success": False, "message": "宝宝不存在"}), 404
+
+    period = (request.args.get("period") or "week").strip().lower()
+    if period not in ("week", "month"):
+        return jsonify({"success": False, "message": "period 只能是 week 或 month"}), 400
+
+    raw_date = (request.args.get("date") or "").strip()
+    try:
+        ref = datetime.date.fromisoformat(raw_date) if raw_date else None
+    except ValueError:
+        return jsonify({"success": False, "message": "date 格式应为 YYYY-MM-DD"}), 400
+
+    return jsonify({"success": True,
+                    "data": build_periodic_report(db, baby, period, ref)})

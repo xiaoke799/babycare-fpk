@@ -6,29 +6,30 @@
 
 时间格式约定与喂奶一致：库里一律 'YYYY-MM-DD HH:MM:SS'。
 前端 datetime-local 给 'YYYY-MM-DDTHH:MM'，快捷按钮给 'YYYY-MM-DD HH:MM:SS'，
-混存会让按日期范围筛选漏记录（'T' > ' '）。入参走 validate_datetime 归一化，
-查询用 substr(start_time,1,10) 比日期、排序直接按 start_time
-（库里格式既已统一，排序键再套 replace() 只会让索引失效、首屏全表扫）。
+混存会让按日期范围筛选漏记录（'T' > ' '）。入参走 validate_datetime 归一化。
+日期筛选/分组一律按「睡眠日」SLEEP_DAY_EXPR（醒来日，见 sleep_utils）：
+23:00→次日 03:00 的整觉归醒来那天，列表与统计同一口径；排序先按睡眠日、
+同一天内再按入睡时间倒序（库里格式已统一，不套 replace()）。
 """
 
 import datetime
 import math
 from flask import Blueprint, request, jsonify
 
-from utils import get_db, json_body, normalize_author
+from utils import get_db, json_body, normalize_author, add_local_iso
+from notifier.event_outbox import emit_record_event
 from validators import (
-    validate_enum, validate_text_length, validate_datetime, parse_datetime,
+    validate_enum, validate_text_length, validate_datetime, validate_record_time, parse_datetime,
     validate_date,
     as_flag, VALID_SLEEP_QUALITY, NOTE_MAX_LENGTH,
 )
 from sleep_utils import SLEEP_DAY_EXPR
+from report_utils import (
+    ReportWindowError, resolve_report_window, iter_days, previous_window,
+    ratio_change,
+)
 
 bp = Blueprint("sleep", __name__)
-
-# 记录里"结束早于开始"时，用来区分「跨夜」与「白天填反」的窗口。
-# 只防 10:00→09:00 这种明显填反；不拿来判小睡（见下方 nap_window）。
-FILL_ERROR_START_HOUR = 6
-FILL_ERROR_END_HOUR = 18
 
 # 小睡判定的默认窗口（拿不到月龄时使用）：6:00–18:00 之间入睡算白天小憩
 NAP_START_HOUR = 6
@@ -54,10 +55,13 @@ def nap_window(age_months=None):
 
 
 def _calc_duration(start_dt, end_dt):
-    """算睡眠时长（分钟），正确处理跨夜。
+    """算睡眠时长（分钟）。
 
-    夜里 22:00 睡到次日 06:00，直接相减是 -960 分钟，会把"今日总睡眠"统计拉成负数。
-    这里发现 end <= start 就按跨天算（与 ai_tools._sleep_minutes 同一口径）。
+    起止时间都是完整的「日期 + 时刻」：真正的跨夜记录，结束日期本来就是次日
+    （22:00 → 次日 06:00），直接相减即可。
+    同一天结束时间早于或等于开始时间，是填反 / 误填：返回 None 由调用方报错，
+    绝不自动 +1 天 —— 旧逻辑只看入睡钟点，18:50 → 18:45 会被静默算成
+    23 小时 55 分，把当日总睡眠拉到 37 小时以上。
     """
     if not start_dt or not end_dt:
         return None
@@ -66,14 +70,8 @@ def _calc_duration(start_dt, end_dt):
         e = datetime.datetime.strptime(end_dt[:19], "%Y-%m-%d %H:%M:%S")
     except (ValueError, TypeError):
         return None
-    if e == s:
-        return 0
-    if e < s:
-        # 仅晚间入睡允许跨夜 +1 天。白天记录「结束早于开始」多半是填反了，
-        # 若一律 +1 天会把 10:00–09:00 静默记成 23 小时睡眠。
-        if FILL_ERROR_START_HOUR <= s.hour < FILL_ERROR_END_HOUR:
-            return None
-        e += datetime.timedelta(days=1)
+    if e <= s:
+        return None
     return int((e - s).total_seconds() // 60)
 
 
@@ -128,25 +126,33 @@ def _clean_sleep_payload(data, existing=None, age_months=None):
             return None if v in (None, "") else v
         return src.get(key, default)
 
-    ok, start_time, err = validate_datetime(pick("start_time"), "开始时间")
+    ok, start_time, err = validate_record_time(pick("start_time"), "开始时间")
     if not ok:
         return None, err
     if not start_time:
         return None, "请填写开始时间"
     out["start_time"] = start_time
 
-    ok, end_time, err = validate_datetime(pick("end_time"), "结束时间")
+    ok, end_time, err = validate_record_time(pick("end_time"), "结束时间")
     if not ok:
         return None, err
     out["end_time"] = end_time
 
     # 时长：传了就用传的；没传、或改了起止时间，就按新的起止重算（含跨夜）。
     # 编辑场景只改结束时间却不重算，会让时长停留在旧值。
+    # 结束时间存在时，必须先满足「结束晚于开始」：同一天 18:50→18:45 属于填反，
+    # 旧实现静默按次日 +1 天算成 23h55m；这里直接 400，让用户改对时间（跨夜选次日）。
     duration = pick("duration_minutes")
     times_changed = ("start_time" in data) or ("end_time" in data)
-    if (duration is None or times_changed) and end_time:
+    # 编辑时把结束时间清空（改成「进行中」）却没显式给时长：旧的 duration 不能留着 ——
+    # 否则会出现「没有结束时间、却仍记着 8 小时」的记录，进行中的睡眠还在往统计里加时长。
+    if existing and ("end_time" in data) and not end_time and ("duration_minutes" not in data):
+        duration = None
+    if end_time:
         computed = _calc_duration(start_time, end_time)
-        if computed is not None:
+        if computed is None:
+            return None, "结束时间必须晚于开始时间；若跨夜，请把结束日期选为次日"
+        if duration is None or times_changed:
             duration = computed
     if duration is not None:
         # float("inf") 走 round()/int() 抛的是 OverflowError（不在旧捕获列表里）→ 500；
@@ -205,6 +211,7 @@ def add_sleep_record(baby_id):
          clean["sleep_quality"], clean["is_nap"], clean["note"], normalize_author(data)),
     )
     db.commit()
+    emit_record_event("sleep_records", cur.lastrowid)
     return jsonify({"success": True, "message": "记录已添加", "id": cur.lastrowid})
 
 
@@ -220,20 +227,24 @@ def list_sleep_records(baby_id):
     if not ok:
         return jsonify({"success": False, "message": err}), 400
 
-    query = "SELECT * FROM sleep_records WHERE baby_id = ?"
+    # 列表与统计必须同一口径：日期筛选按「睡眠日」（醒来日）而不是 start_time。
+    # 否则 23:00→次日 03:00 的整觉会出现在昨天列表里，却被统计算进今天，
+    # 用户看到的就是「记录在前一天、时长计入第二天」。sleep_day 一并返回，
+    # 前端按它分组，不再自己从 start_time 截日期。
+    query = f"SELECT sleep_records.*, {SLEEP_DAY_EXPR} AS sleep_day FROM sleep_records WHERE baby_id = ?"
     params = [baby_id]
     if start:
-        query += " AND start_time >= ?"
+        query += f" AND {SLEEP_DAY_EXPR} >= ?"
         params.append(start)
     if end:
-        # 同 feeding：用「次日零点」上界，兼容历史带 T 的脏时间且不破索引
-        query += " AND start_time < ?"
-        params.append((datetime.date.fromisoformat(end) + datetime.timedelta(days=1)).isoformat())
+        # 睡眠日是纯日期，结束日直接闭区间即可；无需再推到次日零点
+        query += f" AND {SLEEP_DAY_EXPR} <= ?"
+        params.append(end)
 
-    # 排序直接按时间列：库内格式由写入端统一成 'YYYY-MM-DD HH:MM:SS'
-    # （启动清洗 + verify_time_normalization 门禁盯着），再套 replace() 会让
-    # SQLite 用不上 (baby_id, 时间列) 索引，首屏每次都要全表扫再排序。
-    query += " ORDER BY start_time DESC"
+    # 排序：先按睡眠日倒序分组，同一天内再按入睡时间倒序。
+    # 库内格式由写入端统一成 'YYYY-MM-DD HH:MM:SS'（启动清洗 +
+    # verify_time_normalization 门禁盯着），不要套 replace()，否则用不上索引。
+    query += " ORDER BY sleep_day DESC, start_time DESC"
 
     try:
         limit = int(request.args.get("limit", 100))
@@ -244,7 +255,8 @@ def list_sleep_records(baby_id):
     params.append(limit)
 
     rows = db.execute(query, params).fetchall()
-    return jsonify({"success": True, "data": [dict(r) for r in rows]})
+    # `*_iso`：带时区 ISO8601（HA TIMESTAMP 传感器消费），原始 naive 列原样保留
+    return jsonify({"success": True, "data": add_local_iso([dict(r) for r in rows], "start_time", "end_time")})
 
 
 @bp.route("/api/sleep/<int:record_id>", methods=["DELETE"])
@@ -256,6 +268,123 @@ def delete_sleep_record(record_id):
     if cur.rowcount == 0:
         return jsonify({"success": False, "message": "记录不存在"}), 404
     return jsonify({"success": True, "message": "已删除"})
+
+
+@bp.route("/api/babies/<int:baby_id>/sleep/report", methods=["GET"])
+def get_sleep_report(baby_id):
+    """睡眠报表（服务端聚合，不依赖明细列表）。
+
+    ⚠ 列表接口默认 limit=100：0-1 岁一天睡 8~12 段，30 天 240~360 段，
+      报表只算最近 100 段 —— 总时长偏小、日均偏小、趋势图只剩十来天。
+
+    口径：
+      · 按「睡眠日」SLEEP_DAY_EXPR 归日（醒来日），与列表 / 首页 / 周期报告一致；
+      · 只统计 duration_minutes > 0 的记录（负数/0 是脏数据，不能拉低平均，
+        也不能把「总睡眠 -20h」这种结论画上页面）；异常条数单独回传，
+        前端要能提示「N 条时长异常，未计入」；
+      · 日均分母 = 有记录的天数（days_counted）；
+      · is_nap=1 是白天小憩，其余按夜间睡眠统计（与记录页一致）。
+    """
+    db = get_db()
+    try:
+        start_d, end_d = resolve_report_window(
+            request.args.get("start"), request.args.get("end"))
+    except ReportWindowError as err:
+        return jsonify({"success": False, "message": str(err)}), 400
+
+    span = (end_d - start_d).days + 1
+    prev_start_d, prev_end_d = previous_window(start_d, end_d)
+
+    def _window(s_d, e_d):
+        lo, hi = s_d.isoformat(), (e_d + datetime.timedelta(days=1)).isoformat()
+
+        rows = db.execute(
+            f"""SELECT {SLEEP_DAY_EXPR} AS d,
+                       COUNT(*) AS sessions,
+                       COALESCE(SUM(CASE WHEN duration_minutes > 0 THEN duration_minutes END), 0) AS minutes,
+                       COALESCE(SUM(CASE WHEN duration_minutes > 0 AND is_nap = 1 THEN duration_minutes END), 0) AS nap_minutes,
+                       COALESCE(SUM(CASE WHEN duration_minutes > 0 AND COALESCE(is_nap, 0) = 0 THEN duration_minutes END), 0) AS night_minutes,
+                       COALESCE(SUM(CASE WHEN is_nap = 1 THEN 1 ELSE 0 END), 0) AS nap_sessions,
+                       COALESCE(SUM(CASE WHEN duration_minutes > 0 THEN 1 ELSE 0 END), 0) AS valid_sessions,
+                       COALESCE(SUM(CASE WHEN duration_minutes IS NULL OR duration_minutes <= 0 THEN 1 ELSE 0 END), 0) AS invalid_sessions
+                FROM sleep_records
+                WHERE baby_id = ? AND {SLEEP_DAY_EXPR} >= ? AND {SLEEP_DAY_EXPR} < ?
+                GROUP BY d""",
+            (baby_id, lo, hi),
+        ).fetchall()
+        day_map = {r["d"]: r for r in rows}
+
+        daily = []
+        active_days = 0
+        total_minutes = 0
+        valid_sessions = 0
+        invalid_sessions = 0
+        nap_minutes = 0
+        night_minutes = 0
+        nap_sessions = 0
+        for day in iter_days(s_d, e_d):
+            key = day.isoformat()
+            r = day_map.get(key)
+            minutes = int(r["minutes"] or 0) if r else 0
+            sessions = int(r["valid_sessions"] or 0) if r else 0
+            if r and (int(r["sessions"] or 0) > 0):
+                active_days += 1
+                total_minutes += minutes
+                valid_sessions += sessions
+                invalid_sessions += int(r["invalid_sessions"] or 0)
+                nap_minutes += int(r["nap_minutes"] or 0)
+                night_minutes += int(r["night_minutes"] or 0)
+                nap_sessions += int(r["nap_sessions"] or 0)
+            daily.append({
+                "date": key,
+                "minutes": minutes,
+                "sessions": sessions,
+            })
+
+        # 最长 / 最短只认有效时长（和列表里能看到的正常记录一致）
+        stat = db.execute(
+            f"""SELECT MAX(duration_minutes) AS longest, MIN(duration_minutes) AS shortest
+                FROM sleep_records
+                WHERE baby_id = ? AND {SLEEP_DAY_EXPR} >= ? AND {SLEEP_DAY_EXPR} < ?
+                  AND duration_minutes > 0""",
+            (baby_id, lo, hi),
+        ).fetchone()
+
+        return {
+            "start": s_d.isoformat(),
+            "end": e_d.isoformat(),
+            "days": (e_d - s_d).days + 1,
+            "total_minutes": int(total_minutes),
+            "sessions": int(valid_sessions),
+            "days_counted": active_days,
+            "invalid_sessions": int(invalid_sessions),
+            "avg_session_minutes": int(round(total_minutes / valid_sessions)) if valid_sessions else 0,
+            "avg_minutes_per_day": int(round(total_minutes / active_days)) if active_days else 0,
+            "longest_minutes": int(stat["longest"]) if stat and stat["longest"] is not None else None,
+            "shortest_minutes": int(stat["shortest"]) if stat and stat["shortest"] is not None else None,
+            "night_minutes": int(night_minutes),
+            "nap_minutes": int(nap_minutes),
+            "nap_sessions": int(nap_sessions),
+            "daily": daily,
+        }
+
+    current = _window(start_d, end_d)
+    previous = _window(prev_start_d, prev_end_d)
+    current["window_days"] = span
+    current["previous"] = {
+        "start": previous["start"],
+        "end": previous["end"],
+        "total_minutes": previous["total_minutes"],
+        "sessions": previous["sessions"],
+        "days_counted": previous["days_counted"],
+        "avg_minutes_per_day": previous["avg_minutes_per_day"],
+    }
+    current["change"] = {
+        "total_minutes_pct": ratio_change(current["total_minutes"], previous["total_minutes"]),
+        "avg_minutes_per_day_pct": ratio_change(
+            current["avg_minutes_per_day"], previous["avg_minutes_per_day"]),
+    }
+    return jsonify({"success": True, "data": current})
 
 
 @bp.route("/api/babies/<int:baby_id>/sleep/<int:record_id>", methods=["GET"])
@@ -346,8 +475,10 @@ def get_sleep_stats(baby_id):
             minutes_since_last = int((datetime.datetime.now() - last_dt).total_seconds() // 60)
 
     # 近 7 天平均：只统计有记录的天，没记录的天不算进去；「有记录的日子」= 睡眠日
+    # 只算「记了时长」的睡眠日：一条刚点「夜间睡眠」还没结束的「进行中」记录
+    # （duration 为 NULL）不算「这天有睡眠数据」，否则当天总量 0 却进分母，把日均拉低。
     days_with_record = db.execute(
-        f"SELECT COUNT(DISTINCT {SLEEP_DAY_EXPR}) FROM sleep_records "
+        f"SELECT COUNT(DISTINCT CASE WHEN duration_minutes IS NOT NULL THEN {SLEEP_DAY_EXPR} END) FROM sleep_records "
         f"WHERE baby_id = ? AND {SLEEP_DAY_EXPR} >= ? AND {SLEEP_DAY_EXPR} < ?",
         (baby_id, week_start, day_after_week),
     ).fetchone()[0]

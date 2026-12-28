@@ -314,6 +314,39 @@ def validate_datetime(value, field_name="时间", default_now=False):
     return True, dt.strftime("%Y-%m-%d %H:%M:%S"), None
 
 
+# 记录类时间的未来容差：给设备时钟漂移留 10 分钟，再往后一律当「不可能发生的事」
+FUTURE_TOLERANCE_MIN = 10
+
+
+def validate_record_time(value, field_name="时间", tolerance_min=None, default_now=False):
+    """归一化**记录类**时间，并拒绝「明显晚于现在」的时刻。
+
+    为什么要单拎一条（2026-12-27 破坏性实测复现）：手机时区/时钟错乱或手输错年份时，
+    一条 2026-12-29 的喂奶记录可以顺利入库；而「上次喂奶」「距上次多久」「预计下次」
+    全都按 MAX(time) 算 —— 从那以后「上次」永远停在未来，提醒条再也不响，
+    报表还会把未来那条算进「最近 7 天」。所以记录时间不许超过 now + 10 分钟。
+
+    注意：预约类（疫苗计划、随访预约、提醒 remind_at）不走这条，那些天生是未来时间。
+    """
+    ok, dt_text, err = validate_datetime(value, field_name, default_now=default_now)
+    if not ok:
+        return False, None, err
+    if not dt_text:
+        return True, None, None
+
+    tol = FUTURE_TOLERANCE_MIN if tolerance_min is None else tolerance_min
+    try:
+        parsed = datetime.datetime.strptime(dt_text, "%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return True, dt_text, None
+    if (parsed - datetime.datetime.now()).total_seconds() > tol * 60:
+        return False, None, (
+            f"{field_name}（{parsed:%Y-%m-%d %H:%M}）晚于当前时间，"
+            "请检查手机时间，或改成已经发生的时间"
+        )
+    return True, dt_text, None
+
+
 def validate_date(value, field_name="日期", default_today=False):
     """归一化**纯日期**为 'YYYY-MM-DD'。返回 (ok, 值, 错误)。
 

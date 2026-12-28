@@ -423,10 +423,16 @@ setTimeout(async function(){
     log.push('eruptedBefore=' + items('#page-teeth .tooth-item.erupted'));
     log.push('teethCardsBefore=' + items('#teethList .teeth-item-card'));
 
-    window.prompt = function(){ return '2026-10-05'; };
     var t51 = document.querySelector('#teethUpperRight .tooth-item[onclick*="51"]');
     log.push('tooth51Found=' + (!!t51));
     if (t51) t51.dispatchEvent(new MouseEvent('click', {bubbles:true, cancelable:true, view:window}));
+    await wait(500);
+    // 2026-12 UI 重构：出牙新增从原生 prompt 改成站内弹窗，探针同步走弹窗保存。
+    var toothDate = document.getElementById('teethRecordDate');
+    if (toothDate) toothDate.value = '2026-10-05';
+    var toothSave = document.querySelector('#genericModal .modal-footer .btn-primary');
+    log.push('toothModalSaveFound=' + (!!toothSave));
+    if (toothSave) toothSave.dispatchEvent(new MouseEvent('click', {bubbles:true, cancelable:true, view:window}));
     await wait(1500);
     log.push('eruptedAfterAdd=' + items('#page-teeth .tooth-item.erupted'));
     log.push('teethCardsAfterAdd=' + items('#teethList .teeth-item-card'));
@@ -518,7 +524,8 @@ window.addEventListener('error', function(e){ window.__errs.push(String(e.messag
 </head>""", 1)
     variant = variant.replace("</body>", PROBE, 1)
 
-    vp = os.path.join(FRONTEND, "_tmp_record_probe.html")
+    # 页名带 pid，避免同一门禁并发跑两份时互相删页（会假红成「页面不存在」）
+    vp = os.path.join(FRONTEND, "_tmp_record_probe_%d.html" % os.getpid())
     with open(vp, "w", encoding="utf-8") as f:
         f.write(variant)
 
@@ -528,7 +535,7 @@ window.addEventListener('error', function(e){ window.__errs.push(String(e.messag
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
 
     profile = tempfile.mkdtemp(prefix="edge_rec_")
-    url = "http://127.0.0.1:%d%s_tmp_record_probe.html" % (PORT, APP_PREFIX)
+    url = "http://127.0.0.1:%d%s/%s" % (PORT, APP_PREFIX, os.path.basename(vp))
     try:
         out = subprocess.run(
             [EDGE, "--headless=new", "--disable-gpu", "--no-first-run",
@@ -627,8 +634,12 @@ window.addEventListener('error', function(e){ window.__errs.push(String(e.messag
         check("编辑提示是「已更新」", "已更新" in d("editToast"), d("editToast"))
         check("被编辑的那条记录还在（按 id 找，不是列表第一条）",
               d("r401Found") == "true", d("r401Found"))
-        check("编辑不会抹掉原来的 end_time（假后端复刻了「收不到就置空」）",
-              d("endTimeAfterEdit") not in ("NULL", "NOT_FOUND", ""), d("endTimeAfterEdit"))
+        # 语义在 2026-12-25 变过：把时长改成 8 分钟后，原来那条「10:00–10:03 / 3 分钟」
+        # 的起止时间就和新的时长自相矛盾了（统计按 duration_minutes、成就按时长派生）。
+        # 现在前端遇到「时长被改动」就清掉 end_time，把记录按手动记录存 —— 这里断言
+        # 「清空」而不是「还在」，否则等于把自相矛盾的数据当成正确行为锁进 CI。
+        check("改时长后 end_time 被清空（起止时间与时长不再自相矛盾）",
+              d("endTimeAfterEdit") in ("", "NULL"), d("endTimeAfterEdit"))
         # ---- 出牙记录（牙位图）----
         check("出牙页牙位图渲染出 20 颗乳牙", d("toothTotal") == "20", d("toothTotal"))
         check("预置出牙记录被高亮（GET /teething 真的走通了）",

@@ -29,6 +29,7 @@ import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from utils import get_db
+from notifier.event_outbox import emit_record_event
 from validators import (
     validate_amount,
     validate_duration,
@@ -1081,10 +1082,10 @@ def _feeding_row_for_ai(row: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def _sleep_minutes(start_dt: str, end_dt: str) -> Optional[int]:
-    """算睡眠时长（分钟），正确处理跨夜。
+    """算睡眠时长（分钟）；跨夜靠结束日期为次日直接相减。
 
-    跨夜睡眠（20:00 → 次日 06:00）直接相减是负数，先前被 max(0, ...) 抹成 0，
-    等于夜里那觉时长全丢。这里发现 end <= start 就按跨天处理。
+    结束时间早于开始时间（尤其同一天 18:50→18:45）是误填，返回 None 让调用方
+    报错，不再静默 +1 天算成 23 小时 55 分。
     """
     try:
         s = datetime.datetime.strptime(start_dt[:19], "%Y-%m-%d %H:%M:%S")
@@ -1094,7 +1095,7 @@ def _sleep_minutes(start_dt: str, end_dt: str) -> Optional[int]:
     if e == s:
         return 0
     if e < s:
-        e += datetime.timedelta(days=1)
+        return None
     return int((e - s).total_seconds() // 60)
 
 
@@ -1784,6 +1785,18 @@ def _run_query_records(args: Dict[str, Any], db: sqlite3.Connection, baby_id: in
                 f"SELECT * FROM {table} WHERE baby_id = ? ORDER BY {time_col} DESC LIMIT ?",
                 (baby_id, limit),
             ).fetchall()
+        elif record_type == "sleep":
+            # 睡眠按「睡眠日」（醒来日）过滤，与睡眠页 / 统计 / analyze_baby_data 同口径：
+            # 23:00→次日 07:00 的整觉属于醒来那天，按 start_time 筛会在「今天 / 近 1 天」
+            # 里整段漏掉；同时加明天上界，误填成未来醒来的记录不算进「近 N 天」。
+            import sleep_utils
+            _sleep_end_excl = (datetime.date.today() + datetime.timedelta(days=1)).strftime("%Y-%m-%d")
+            rows = db.execute(
+                f"SELECT * FROM {table} WHERE baby_id = ?"
+                f" AND {sleep_utils.SLEEP_DAY_EXPR} >= ? AND {sleep_utils.SLEEP_DAY_EXPR} < ?"
+                f" ORDER BY {time_col} DESC LIMIT ?",
+                (baby_id, win_start, _sleep_end_excl, limit),
+            ).fetchall()
         else:
             rows = db.execute(
                 f"SELECT * FROM {table} WHERE baby_id = ? AND {time_col} >= ? ORDER BY {time_col} DESC LIMIT ?",
@@ -2317,6 +2330,7 @@ def _run_create_feeding_record(args: Dict[str, Any], db: sqlite3.Connection, bab
             (baby_id, start_time, end_time, feeding_type, amount, side, note, left_sec, right_sec),
         )
         db.commit()
+        emit_record_event("feeding_records", cur.lastrowid)
         return {
             "success": True,
             "message": f"已添加喂养记录（ID={cur.lastrowid}）",
@@ -2342,15 +2356,31 @@ def _run_create_sleep_record(args: Dict[str, Any], db: sqlite3.Connection, baby_
     if not ok:
         return {"success": False, "error": err}
 
-    # 没给时长就用起止时间算；跨夜也能算对（此前被 max(0,...) 抹成 0）。
-    # 注意：这里不要因为 end_time < start_time 就报错——跨夜是正常场景，
-    # _sleep_minutes 会按「次日」处理，22:00 → 06:00 算 480 分钟。
-    if duration is None and end_time:
-        duration = _sleep_minutes(start_time, end_time)
-        if duration is None:
-            # 起止时间都在却算不出来，只可能是时间格式解析失败，别静默写成 NULL
+    # 起止时间都给时：必须「结束晚于开始」且单次 ≤ 24 小时；时长一律由起止算出来。
+    # 旧注释为避免「跨夜报错」允许 end < start，结果同一天 18:50→18:45 被静默
+    # 算成 23h55m。Round 12 只拦了 None，漏了两处：
+    #   · 模型同时传了 duration_minutes 时，旧逻辑 `if duration is None` 才用算出来的值，
+    #     于是模型自报的 0 分钟 / 与起止对不上的数会覆盖真实时长；
+    #   · 起止相同（0 分钟）当时 `_sleep_minutes` 返回 0 不算错；
+    #   · 起止跨了两天以上（> 1440 分钟）当时不拦。
+    if end_time:
+        computed = _sleep_minutes(start_time, end_time)
+        if computed is None:
             return {"success": False,
-                    "error": f"无法根据入睡/醒来时间计算时长，请检查时间格式（{start_time} → {end_time}）"}
+                    "error": f"醒来时间（{end_time}）早于入睡时间（{start_time}），请检查；若跨夜，请把醒来日期写为次日"}
+        if computed <= 0:
+            return {"success": False,
+                    "error": f"醒来时间（{end_time}）与入睡时间（{start_time}）相同，睡眠时长不能为 0 分钟，请检查；若跨夜，请把醒来日期写为次日"}
+        if computed > 24 * 60:
+            return {"success": False,
+                    "error": f"单次睡眠时长不能超过 24 小时（按起止算是 {computed // 60} 小时 {computed % 60} 分钟），请检查入睡 / 醒来时间"}
+        # 起止齐全时以起止为准：模型自报的 duration_minutes 与起止不一致就忽略它。
+        duration = computed
+    elif duration is not None and duration <= 0:
+        # 只有入睡时间、没给醒来时间，却报 0 分钟：不是有效记录。
+        # 还在睡 → 两个都别填（记为「进行中」）；睡完了 → 补上醒来时间或正的时长。
+        return {"success": False,
+                "error": "睡眠时长必须大于 0 分钟；若宝宝还在睡，请不要填 duration_minutes（稍后补醒来时间或时长）"}
 
     quality = args.get("quality")
     if quality in (None, ""):
@@ -2382,6 +2412,7 @@ def _run_create_sleep_record(args: Dict[str, Any], db: sqlite3.Connection, baby_
             (baby_id, start_time, end_time, duration, quality, is_nap, note),
         )
         db.commit()
+        emit_record_event("sleep_records", cur.lastrowid)
         extra = f"，{duration} 分钟" if duration is not None else ""
         return {
             "success": True,
@@ -2430,6 +2461,7 @@ def _run_create_diaper_record(args: Dict[str, Any], db: sqlite3.Connection, baby
             (baby_id, time_str, diaper_type, color, skin, brand, note),
         )
         db.commit()
+        emit_record_event("diaper_records", cur.lastrowid)
         return {
             "success": True,
             "message": f"已添加如厕记录（ID={cur.lastrowid}）",
@@ -2480,6 +2512,7 @@ def _run_create_growth_record(args: Dict[str, Any], db: sqlite3.Connection, baby
             (baby_id, date_str, weight, height, head, bmi, note),
         )
         db.commit()
+        emit_record_event("growth_records", cur.lastrowid)
         parts = []
         if weight is not None:
             parts.append(f"体重 {weight}kg")
@@ -3624,6 +3657,41 @@ def _run_update_record(args: Dict[str, Any], db: sqlite3.Connection, baby_id: in
         sets.append("bmi = ?")
         values.append(_calc_bmi(w, h))
 
+    # 睡眠记录：时长是起止时间的派生值。旧版 AI 改睡眠记录时什么都不校验：
+    #   · 把醒来时间改到早于入睡时间 → 库里出现「18:50→18:45，时长 -5 分钟」或旧时长残留；
+    #   · 改了起止时间却不重算 → 列表显示「23:00→07:00 · 1 小时」自相矛盾；
+    #   · 把结束时间清空（改回「进行中」）→ 旧时长还留着，进行中的睡眠继续往统计里加。
+    # 口径与 blueprints/sleep.py 的 _clean_sleep_payload 完全一致：结束必须晚于开始、
+    # 单次 ≤ 24 小时、跨夜由结束日期写次日表达；起止齐全时时长一律以起止为准。
+    if record_type == "sleep":
+        times_touched = ("start_time" in changed) or ("end_time" in changed)
+        start_t = changed.get("start_time", before.get("start_time"))
+        end_t = changed.get("end_time", before.get("end_time"))
+        if times_touched and end_t:
+            computed = _sleep_minutes(start_t, end_t) if start_t else None
+            if computed is None:
+                return {"success": False,
+                        "error": f"醒来时间（{end_t}）早于入睡时间（{start_t}），请检查；若跨夜，请把醒来日期写为次日"}
+            if computed <= 0:
+                return {"success": False,
+                        "error": f"醒来时间（{end_t}）与入睡时间（{start_t}）相同，睡眠时长不能为 0 分钟，请检查；若跨夜，请把醒来日期写为次日"}
+            if computed > 24 * 60:
+                return {"success": False,
+                        "error": f"单次睡眠时长不能超过 24 小时（按起止算是 {computed // 60} 小时 {computed % 60} 分钟），请检查入睡 / 醒来时间"}
+            _set_col("duration_minutes", computed)
+        else:
+            # 结束时间为空（进行中）。清空结束时间却没显式给时长 → 旧的时长不能留着，
+            # 否则「没有结束时间、却还记着 8 小时」让进行中的睡眠继续计入统计。
+            if end_t is None and "duration_minutes" not in changed \
+                    and before.get("duration_minutes") is not None:
+                _set_col("duration_minutes", None)
+                changed["duration_minutes"] = None
+            if end_t is None and "duration_minutes" in changed and changed["duration_minutes"] is not None \
+                    and int(changed["duration_minutes"]) <= 0:
+                # 没有结束时间的记录（进行中）或只改时长：0 分钟不是有效睡眠时长
+                return {"success": False,
+                        "error": "睡眠时长必须大于 0 分钟；若宝宝还在睡，请不要填 duration_minutes（或同时清空 end_time）"}
+
     # 体温记录：是否发烧是派生列（阈值按测量部位区分，与 blueprints.health 的
     # 新增/编辑接口共用一份 FEVER_THRESHOLDS）。不重算的话，把 38.2 改成 36.9
     # 之后列表还标红「发烧」，家长会照着旧结论继续喂退热药。
@@ -3807,9 +3875,16 @@ def _run_analyze_baby_data(args: Dict[str, Any], db: sqlite3.Connection, baby_id
         feeding_types[t] = feeding_types.get(t, 0) + 1
 
     # 睡眠
+    # 与睡眠页/统计同口径：按「睡眠日」（醒来日）取窗口。
+    # 否则 23:00→次日 03:00 的整觉会因 start_time 早于窗口下界而被漏掉，
+    # 家长问「今天睡了多久」时少算一整段。
+    import sleep_utils
+    _sleep_upper = (datetime.date.today() + datetime.timedelta(days=1)).strftime("%Y-%m-%d")
     sleep_rows = db.execute(
-        "SELECT * FROM sleep_records WHERE baby_id = ? AND start_time >= ? ORDER BY start_time DESC",
-        (baby_id, since),
+        f"SELECT * FROM sleep_records WHERE baby_id = ? AND {sleep_utils.SLEEP_DAY_EXPR} >= ?"
+        f" AND {sleep_utils.SLEEP_DAY_EXPR} < ?"
+        " ORDER BY start_time DESC",
+        (baby_id, win_start, _sleep_upper),
     ).fetchall()
     sleep_list = [dict(r) for r in sleep_rows]
     sleep_count = len(sleep_list)

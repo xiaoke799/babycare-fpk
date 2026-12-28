@@ -178,8 +178,9 @@ res = client.get(f"/api/babies/1/sleep?start={TODAY}&end={TODAY}").get_json()
 data = res.get("data", [])
 check("筛选能查到带 T 的历史记录", any("脏数据带T" == (x.get("note") or "") for x in data),
       [x.get("note") for x in data])
-check("筛选结果全部是今天的", all((x["start_time"] or "")[:10] == TODAY for x in data),
-      [x["start_time"] for x in data])
+check("筛选结果全部归今天（睡眠日）",
+      all((x.get("sleep_day") or "") == TODAY for x in data),
+      [x.get("sleep_day") for x in data])
 
 print("\n=== 8. 统计接口 ===")
 res = client.get("/api/babies/1/sleep/stats").get_json()
@@ -233,33 +234,59 @@ if sleep_sql:
     check("清洗后空质量变成 NULL", rec["sleep_quality"] is None, rec["sleep_quality"])
     check("清洗后 is_nap 已判定（23 点 = 夜间）", rec["is_nap"] == 0, rec["is_nap"])
 
-print("\n=== 11. _repair_sleep_durations 修复负数时长 ===")
+print("\n=== 11. _repair_sleep_durations：负数修复、NULL 倒挂不复活 ===")
 check("server.py 定义了 _repair_sleep_durations", "def _repair_sleep_durations(" in src)
 check("_run_migrations 会调用它", src.count("_repair_sleep_durations()") >= 2,
       src.count("_repair_sleep_durations()"))
-# 直接跑一遍真实逻辑（从 server.py 里抠出函数太脆，这里复刻同样的算法验证口径）
+# Round 13：启动修复改走 sleep_utils.repair_legacy_sleep_duration 纯函数。
+# 旧实现内联在 server.py 里「e <= s 就 +1 天」，对「缺时长 + 起止倒挂」（旧版白天
+# 填反保存成 NULL）会补成 23 小时 55 分 —— 已修掉的倒挂 bug 在每次重启时被写回库。
+check("_repair_sleep_durations 调统一纯函数 repair_legacy_sleep_duration",
+      "repair_legacy_sleep_duration(" in src)
+check("server.py 不再有「e <= s 就 +1 天」的旧修复写法",
+      "e += _dt.timedelta(days=1)" not in src and "e += datetime.timedelta(days=1)" not in src)
+from sleep_utils import repair_legacy_sleep_duration as _rld
+check("负数跨夜 23:30→同日 07:00（-960）→ 450 分钟",
+      _rld("2026-12-20 23:30:00", "2026-12-20 07:00:00", -960) == 450)
+check("NULL + 正常起止 22:00→次日 06:00 → 480",
+      _rld("2026-12-20 22:00:00", "2026-12-21 06:00:00", None) == 480)
+check("NULL + 倒挂 18:50→18:45 → None（不猜跨夜，不复活 23h55m）",
+      _rld("2026-12-20 18:50:00", "2026-12-20 18:45:00", None) is None)
+check("NULL + 起止相同 18:50→18:50 → None（不伪造 0 分钟/24h）",
+      _rld("2026-12-20 18:50:00", "2026-12-20 18:50:00", None) is None)
+check("负数 + 倒挂超 24h → None（修不出负数/超上限）",
+      _rld("2026-12-20 23:00:00", "2026-12-22 00:00:00", -1500) is None)
+check("NULL + 跨两天的起止（25h）→ None（单次不超 24h）",
+      _rld("2026-12-20 08:00:00", "2026-12-21 09:00:00", None) is None)
+check("起止缺失/坏格式 → None", _rld("", "2026-12-20 08:00:00", None) is None
+      and _rld("坏时间", "2026-12-20 08:00:00", None) is None)
+# 用同一纯函数在临时库上模拟启动修复（与 server._repair_sleep_durations 同一 SQL 选取 + 同一赋值）
 c = sqlite3.connect(TMP_DB)
 c.row_factory = sqlite3.Row
+_cur = c.execute(
+    "INSERT INTO sleep_records (baby_id, start_time, end_time, duration_minutes, is_nap, note)"
+    " VALUES (1, ?, ?, NULL, 1, 'NULL倒挂')",
+    ("2026-12-19 18:50:00", "2026-12-19 18:45:00"))
+null_inv_id = _cur.lastrowid
+c.commit()
 rows = c.execute(
     "SELECT id, start_time, end_time, duration_minutes FROM sleep_records"
     " WHERE end_time IS NOT NULL AND end_time != '' AND (duration_minutes IS NULL OR duration_minutes < 0)"
 ).fetchall()
-fixed = 0
 for rr in rows:
-    s = datetime.datetime.strptime(rr["start_time"][:19], "%Y-%m-%d %H:%M:%S")
-    e = datetime.datetime.strptime(rr["end_time"][:19], "%Y-%m-%d %H:%M:%S")
-    if e <= s:
-        e += datetime.timedelta(days=1)
-    c.execute("UPDATE sleep_records SET duration_minutes = ? WHERE id = ?",
-              (int((e - s).total_seconds() // 60), rr["id"]))
-    fixed += 1
+    m = _rld(rr["start_time"], rr["end_time"], rr["duration_minutes"])
+    if m is not None:
+        c.execute("UPDATE sleep_records SET duration_minutes = ? WHERE id = ?", (m, rr["id"]))
 c.commit()
 rec = dict(c.execute("SELECT * FROM sleep_records WHERE id = ?", (dirty_id,)).fetchone() if dirty_id else
            c.execute("SELECT * FROM sleep_records LIMIT 1").fetchone())
+inv = dict(c.execute("SELECT * FROM sleep_records WHERE id = ?", (null_inv_id,)).fetchone())
 negatives = c.execute("SELECT COUNT(*) FROM sleep_records WHERE duration_minutes < 0").fetchone()[0]
 c.close()
 check("负数时长已被修掉", negatives == 0, negatives)
-check("跨夜记录被修成 450 分钟（23:30→07:00）", rec.get("duration_minutes") == 450, rec)
+check("旧版负数跨夜记录（23:30→07:00，-960）被修成 450 分钟", rec.get("duration_minutes") == 450, rec)
+check("NULL + 倒挂 18:50→18:45 启动修复后仍为 NULL（不复活 23h55m）",
+      inv.get("duration_minutes") is None, inv)
 
 print("\n=== 12. 睡眠分析的「平均质量」（曾恒为空）===")
 from blueprints.analytics import bp as analytics_bp, SLEEP_QUALITY_LABELS
@@ -521,6 +548,344 @@ check("前端 24-35 月龄用 WHO 1-2 岁的 11-14 小时（旧表写 10-13）",
       "maxMonths: 35, label: '2-3岁', total: '11-14小时'" in _table)
 check("前端超出末档不再回退到最后一行",
       "SLEEP_REFERENCE[SLEEP_REFERENCE.length - 1]" not in _js)
+
+print("\n=== 15. 同日结束早于开始必须拒绝（18:50→18:45 不得算成 23h55m） ===")
+r_bad = post("/api/babies/1/sleep", {
+    "start_time": "2026-12-20 18:50:00",
+    "end_time": "2026-12-20 18:45:00",
+})
+b_bad = r_bad.get_json()
+check("新增：18:50→18:45 返回 400 并提示结束必须晚于开始/跨夜选次日",
+      r_bad.status_code == 400 and "结束时间必须晚于开始时间" in (b_bad.get("message") or "")
+      and "次日" in (b_bad.get("message") or ""), (r_bad.status_code, b_bad))
+c = sqlite3.connect(TMP_DB)
+_bogus = c.execute("SELECT COUNT(*) FROM sleep_records WHERE start_time = ? AND end_time = ?",
+                   ("2026-12-20 18:50:00", "2026-12-20 18:45:00")).fetchone()[0]
+c.close()
+check("被拒记录没有入库（不产生 23h55m 假记录）", _bogus == 0, _bogus)
+r_bad2 = post("/api/babies/1/sleep", {
+    "start_time": "2026-12-20 22:00:00",
+    "end_time": "2026-12-20 06:00:00",
+})
+check("同日 22:00→06:00 也拒绝，不再静默 +1 天（跨夜需把结束日期选次日）",
+      r_bad2.status_code == 400, (r_bad2.status_code, r_bad2.get_json()))
+r_mid = post("/api/babies/1/sleep", {
+    "start_time": "2026-12-20 22:00:00",
+    "end_time": "2026-12-21 06:00:00",
+})
+_mid_id = (r_mid.get_json() or {}).get("id")
+check("真正的跨夜（结束日期为次日）仍成功且 = 480 分钟",
+      r_mid.status_code == 200 and row(_mid_id) and row(_mid_id)["duration_minutes"] == 480,
+      (r_mid.status_code, row(_mid_id) if _mid_id else r_mid.get_json()))
+r_good = post("/api/babies/1/sleep", {
+    "start_time": "2026-12-20 16:00:00",
+    "end_time": "2026-12-20 17:00:00",
+})
+_good_id = (r_good.get_json() or {}).get("id")
+r_bad_edit = put(f"/api/babies/1/sleep/{_good_id}", {
+    "start_time": "2026-12-20 18:50:00",
+    "end_time": "2026-12-20 18:45:00",
+})
+check("编辑成同日 18:50→18:45 返回 400，原记录时长 60 不变",
+      r_bad_edit.status_code == 400
+      and row(_good_id)["duration_minutes"] == 60
+      and row(_good_id)["start_time"] == "2026-12-20 16:00:00",
+      (r_bad_edit.status_code, row(_good_id)))
+from ai_tools import _sleep_minutes as _sm15
+check("AI _sleep_minutes：同日 18:50→18:45 返回 None（不再 +1 天）",
+      _sm15("2026-12-20 18:50:00", "2026-12-20 18:45:00") is None)
+check("AI _sleep_minutes：跨夜 22:00→次日 06:00 仍为 480",
+      _sm15("2026-12-20 22:00:00", "2026-12-21 06:00:00") == 480)
+_js15 = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                          "frontend", "js", "app.js"), encoding="utf-8").read()
+check("前端新增 validateSleepRange 并在新增/编辑保存前调用",
+      "function validateSleepRange(" in _js15
+      and _js15.count("validateSleepRange(") >= 3
+      and "结束时间必须晚于开始时间" in _js15)
+
+print("\n=== 16. Round 13：睡眠全链路回归 ===")
+from sleep_utils import sleep_window, sleep_judgment_applicable, SLEEP_JUDGE_MIN_AGE_MONTHS
+_today = datetime.date.today()
+check("sleep_judgment_applicable：0–3 月龄/未知月龄不判定，4 月龄起判定",
+      sleep_judgment_applicable(0) is False and sleep_judgment_applicable(3) is False
+      and sleep_judgment_applicable(3.9) is False and sleep_judgment_applicable(4) is True
+      and sleep_judgment_applicable(None) is False and SLEEP_JUDGE_MIN_AGE_MONTHS == 4)
+_w7 = sleep_window(7, _today)
+_w1 = sleep_window(1, _today)
+check("sleep_window(7) = [today-6, today+1)（含今天正好 7 个睡眠日，不含明天）",
+      _w7 == ((_today - datetime.timedelta(days=6)).isoformat(),
+              (_today + datetime.timedelta(days=1)).isoformat()), _w7)
+check("sleep_window(1) = [today, today+1)", _w1 == (_today.isoformat(), (_today + datetime.timedelta(days=1)).isoformat()), _w1)
+
+# --- REST：进行中记录、清空结束时间、只改起止重算 ---
+_r_open = post("/api/babies/1/sleep", {
+    "start_time": f"{_today} 12:00:00", "end_time": None, "is_nap": 1, "note": "进行中样本",
+})
+_open_id = (_r_open.get_json() or {}).get("id")
+check("新增「进行中」记录（无结束时间）成功且 end_time / duration 均为 NULL",
+      _r_open.status_code == 200 and _open_id and row(_open_id)["duration_minutes"] is None
+      and row(_open_id)["end_time"] is None,
+      (_r_open.status_code, _r_open.get_json(), row(_open_id) if _open_id else None))
+_r_close = put(f"/api/babies/1/sleep/{_open_id}", {"end_time": f"{_today} 13:30:00"})
+check("给进行中记录补结束时间 → 自动算出 90 分钟",
+      _r_close.status_code == 200 and row(_open_id)["duration_minutes"] == 90, (_r_close.status_code, row(_open_id)))
+_r_reopen = put(f"/api/babies/1/sleep/{_open_id}", {"end_time": None})
+check("编辑清空 end_time 且没传 duration → 旧时长一并清成 NULL（不残留 90 分钟）",
+      _r_reopen.status_code == 200 and row(_open_id)["end_time"] is None and row(_open_id)["duration_minutes"] is None,
+      (_r_reopen.status_code, row(_open_id)))
+_r_move = put(f"/api/babies/1/sleep/{_open_id}", {"end_time": f"{_today} 14:00:00"})
+_r_move2 = put(f"/api/babies/1/sleep/{_open_id}", {"start_time": f"{_today} 12:30:00"})
+check("只改 start_time 也按新起止重算时长（12:30→14:00 = 90）",
+      _r_move2.status_code == 200 and row(_open_id)["duration_minutes"] == 90, (_r_move2.status_code, row(_open_id)))
+
+# --- AI 创建 / 更新睡眠 ---
+from ai_tools import _run_create_sleep_record, _run_update_record
+_ai_db = sqlite3.connect(TMP_DB)
+_ai_db.row_factory = sqlite3.Row
+_d_prev = (_today - datetime.timedelta(days=2)).isoformat()
+_d_prev2 = (_today - datetime.timedelta(days=1)).isoformat()
+_c1 = _run_create_sleep_record({"start_time": f"{_d_prev} 22:00", "end_time": f"{_d_prev2} 06:00",
+                                "duration_minutes": 0}, _ai_db, 1)
+check("AI 创建跨夜睡眠：模型同时报了 duration=0 也以起止为准 = 480 分钟",
+      _c1.get("success") and _c1.get("duration_minutes") == 480, _c1)
+_c2 = _run_create_sleep_record({"start_time": f"{_d_prev} 18:50", "end_time": f"{_d_prev} 18:45"}, _ai_db, 1)
+check("AI 创建 18:50→18:45 报错「早于入睡时间…次日」",
+      not _c2.get("success") and "早于入睡时间" in (_c2.get("error") or "")
+      and "次日" in (_c2.get("error") or ""), _c2)
+_c3 = _run_create_sleep_record({"start_time": f"{_d_prev} 18:50", "end_time": f"{_d_prev} 18:50"}, _ai_db, 1)
+check("AI 创建起止相同报错（0 分钟睡眠不落库）",
+      not _c3.get("success") and "不能为 0 分钟" in (_c3.get("error") or ""), _c3)
+_c4 = _run_create_sleep_record({"start_time": f"{_d_prev} 08:00", "end_time": f"{_d_prev2} 09:00"}, _ai_db, 1)
+check("AI 创建超过 24 小时报错", not _c4.get("success") and "不能超过 24 小时" in (_c4.get("error") or ""), _c4)
+_c5 = _run_create_sleep_record({"start_time": f"{_d_prev} 10:00", "duration_minutes": 0}, _ai_db, 1)
+check("AI 创建只给入睡时间 + duration=0 → 报错（不记 0 分钟假记录）",
+      not _c5.get("success") and "大于 0" in (_c5.get("error") or ""), _c5)
+_c6 = _run_create_sleep_record({"start_time": f"{_d_prev} 10:00", "is_nap": 1}, _ai_db, 1)
+check("AI 创建只给入睡时间（不填时长）→ 记为进行中（end/duration 为 NULL）",
+      _c6.get("success") and _c6.get("duration_minutes") is None and _c6.get("end_time") is None, _c6)
+
+_upd_id = _ai_db.execute(
+    "INSERT INTO sleep_records (baby_id, start_time, end_time, duration_minutes, is_nap, note) VALUES (1,?,?,?,?,?)",
+    (f"{_d_prev} 08:00:00", f"{_d_prev} 09:00:00", 60, 0, "AI更新样本")).lastrowid
+_ai_db.commit()
+
+
+def _urow(rid):
+    return dict(_ai_db.execute("SELECT * FROM sleep_records WHERE id = ?", (rid,)).fetchone())
+
+
+_u1 = _run_update_record({"record_type": "sleep", "record_id": _upd_id,
+                          "fields": {"end_time": f"{_d_prev} 07:00"}}, _ai_db, 1)
+check("AI 更新：结束时间改到早于开始 → 拒绝且原时长 60 不变",
+      not _u1.get("success") and "早于入睡时间" in (_u1.get("error") or "") and _urow(_upd_id)["duration_minutes"] == 60,
+      (_u1, _urow(_upd_id)))
+_u2 = _run_update_record({"record_type": "sleep", "record_id": _upd_id,
+                          "fields": {"end_time": f"{_d_prev} 08:00"}}, _ai_db, 1)
+check("AI 更新：结束=开始 → 拒绝「不能为 0 分钟」",
+      not _u2.get("success") and "不能为 0 分钟" in (_u2.get("error") or ""), _u2)
+_u3 = _run_update_record({"record_type": "sleep", "record_id": _upd_id,
+                          "fields": {"start_time": f"{_d_prev} 07:00"}}, _ai_db, 1)
+check("AI 更新：只改入睡时间 07:00（结束 09:00）→ 时长重算 = 120",
+      _u3.get("success") and _urow(_upd_id)["duration_minutes"] == 120, (_u3, _urow(_upd_id)))
+_u4 = _run_update_record({"record_type": "sleep", "record_id": _upd_id,
+                          "fields": {"end_time": f"{_d_prev2} 09:00"}}, _ai_db, 1)
+check("AI 更新：结束时间跨到 25 小时后 → 拒绝超 24 小时",
+      not _u4.get("success") and "不能超过 24 小时" in (_u4.get("error") or ""), _u4)
+_u5 = _run_update_record({"record_type": "sleep", "record_id": _upd_id,
+                          "fields": {"end_time": None}}, _ai_db, 1)
+check("AI 更新：清空结束时间 → 时长一并清空为 NULL",
+      _u5.get("success") and _urow(_upd_id)["end_time"] is None and _urow(_upd_id)["duration_minutes"] is None,
+      (_u5, _urow(_upd_id)))
+_u6 = _run_update_record({"record_type": "sleep", "record_id": _upd_id,
+                          "fields": {"duration_minutes": 0}}, _ai_db, 1)
+check("AI 更新：没有结束时间却设 duration=0 → 拒绝",
+      not _u6.get("success") and "大于 0" in (_u6.get("error") or ""), _u6)
+_ai_db.close()
+
+# --- sleep-analysis：0–3 月龄不判定、未来记录不纳入 ---
+_a_c = sqlite3.connect(TMP_DB)
+_b3 = _a_c.execute("INSERT INTO babies (name, birthday) VALUES (?,?)",
+                   ("新生儿", (_today - datetime.timedelta(days=12)).isoformat())).lastrowid
+_b6 = _a_c.execute("INSERT INTO babies (name, birthday) VALUES (?,?)",
+                   ("六月龄", (_today - datetime.timedelta(days=180)).isoformat())).lastrowid
+# 新生儿：今天 4 段夜觉（夜醒 3 次）+ 每段 59 分钟（24h 仅 4 小时）→ 旧版必触发 BISQ 全部三项
+for _h in (0, 1, 2, 3):
+    _a_c.execute("INSERT INTO sleep_records (baby_id, start_time, end_time, duration_minutes, is_nap) VALUES (?,?,?,?,0)",
+                 (_b3, f"{_today} 0{_h}:00:00", f"{_today} 0{_h}:59:00", 59))
+# 六月龄：今天一段 10 小时夜觉 + 2 天后一条误填的未来记录
+_a_c.execute("INSERT INTO sleep_records (baby_id, start_time, end_time, duration_minutes, is_nap) VALUES (?,?,?,?,0)",
+             (_b6, f"{_today - datetime.timedelta(days=1)} 21:00:00", f"{_today} 07:00:00", 600))
+_fut = (_today + datetime.timedelta(days=2)).isoformat()
+_a_c.execute("INSERT INTO sleep_records (baby_id, start_time, end_time, duration_minutes, is_nap) VALUES (?,?,?,?,0)",
+             (_b6, f"{_fut} 21:00:00", f"{_fut} 23:00:00", 120))
+_a_c.commit()
+_a_c.close()
+_an3 = (ana_client.get(f"/api/babies/{_b3}/sleep-analysis?days=7").get_json() or {}).get("data") or {}
+_sc3 = _an3.get("screening") or {}
+_ref3 = _an3.get("reference") or {}
+check("0–3 月龄：screening.age_note 存在、flags 清空、should_consult=False",
+      bool(_sc3.get("age_note")) and _sc3.get("flags") == [] and _sc3.get("should_consult") is False, _sc3)
+check("0–3 月龄：达标卡仍为 not_applicable（不判定）", _ref3.get("status") == "not_applicable", _ref3)
+_an6 = (ana_client.get(f"/api/babies/{_b6}/sleep-analysis?days=7").get_json() or {}).get("data") or {}
+_sc6 = _an6.get("screening") or {}
+_daily6 = _an6.get("daily") or []
+check("≥4 月龄：age_note 为 None（正常进入 BISQ 判定）", _sc6.get("age_note") is None, _sc6)
+check("未来日期（today+2）的记录不计入睡眠分析（日均 10h 而非被拉高）",
+      all(d.get("date") <= _today.isoformat() for d in _daily6)
+      and (_an6.get("averages") or {}).get("sum_total") == 600
+      and round(((_an6.get("averages") or {}).get("avg_daily_minutes") or 0) / 60, 1) == 10.0,
+      (_daily6, _an6.get("averages")))
+
+# --- AI 洞察 / 问答：0–3 月龄不判定、窗口不含未来 ---
+from ai_engine import analyze_sleep, _answer_sleep
+_recs3 = [{"start_time": f"{(_today - datetime.timedelta(days=1)).isoformat()} 02:00:00",
+           "duration_minutes": 59, "is_nap": 0}]
+_ins3 = analyze_sleep({"birthday": (_today - datetime.timedelta(days=12)).isoformat()}, _recs3)
+check("AI 洞察 0–3 月龄：给「不做达标判定」info，不报睡眠不足/睡眠正常",
+      any(x.get("title") == "0–3 月龄睡眠不做达标判定" for x in _ins3)
+      and not any(x.get("title") in ("睡眠不足", "睡眠正常", "睡眠较多") for x in _ins3), _ins3)
+_ins_nb = analyze_sleep({"birthday": ""}, _recs3)
+check("AI 洞察：未填生日不给判定、也不硬套 0–3 月龄文案",
+      not any(x.get("title") in ("睡眠不足", "睡眠正常", "睡眠较多", "0–3 月龄睡眠不做达标判定") for x in _ins_nb),
+      _ins_nb)
+_ins_fut = analyze_sleep({"birthday": (_today - datetime.timedelta(days=180)).isoformat()}, [
+    {"start_time": f"{_today.isoformat()} 02:00:00", "duration_minutes": 720, "is_nap": 0},
+    {"start_time": f"{_fut} 02:00:00", "duration_minutes": 60, "is_nap": 0},
+])
+check("AI 洞察：未来日期记录不计入近 7 天（6 月龄今天 12h → 判正常，不是被摊成 6.5h 说不足）",
+      any(x.get("title") == "睡眠正常" and "12.0" in (x.get("content") or "") for x in _ins_fut), _ins_fut)
+_txt_nb = _answer_sleep("睡眠怎么样", None, None, {"age_months": 0})
+check("问答 0 月龄：写「不做达标判定」，不再写「建议总睡眠 14…」",
+      "不做达标判定" in _txt_nb and "建议总睡眠 14" not in _txt_nb, _txt_nb)
+_txt_nobd = _answer_sleep("睡眠怎么样", None, None, {"age_months": 0, "birthday": ""})
+check("问答：未填生日（birthday 为空）不套 0–3 月龄文案", "0–3 月龄" not in _txt_nobd, _txt_nobd)
+
+# --- 周报/月报：睡眠日均按有记录天数摊、不含未来记录 ---
+_rpt_db = os.path.join(tempfile.gettempdir(), "verify_sleep_fixes_rpt.db")
+if os.path.exists(_rpt_db):
+    os.remove(_rpt_db)
+_rc = sqlite3.connect(_rpt_db)
+_rc.row_factory = sqlite3.Row
+_rc.executescript("""
+    CREATE TABLE babies (id INTEGER PRIMARY KEY, name TEXT, birthday TEXT, gender TEXT,
+                         due_date TEXT, custom_milk_target INTEGER);
+    CREATE TABLE growth_records (id INTEGER PRIMARY KEY AUTOINCREMENT, baby_id INTEGER,
+                         record_date TEXT, weight REAL, height REAL, head_circumference REAL);
+    CREATE TABLE feeding_records (id INTEGER PRIMARY KEY AUTOINCREMENT, baby_id INTEGER,
+                         start_time TEXT, feeding_type TEXT, amount REAL);
+    CREATE TABLE sleep_records (id INTEGER PRIMARY KEY AUTOINCREMENT, baby_id INTEGER,
+                         start_time TEXT, end_time TEXT, duration_minutes INTEGER,
+                         sleep_quality TEXT, is_nap INTEGER, note TEXT);
+""")
+_rc.execute("INSERT INTO babies (id, name, birthday) VALUES (1, '报告宝宝', ?)",
+            ((_today - datetime.timedelta(days=180)).isoformat(),))
+# 只在 2 天有记录：各 12 小时；另有一条 today+2 的未来记录（不应计入）
+_rc.execute("INSERT INTO sleep_records (baby_id, start_time, end_time, duration_minutes, is_nap) VALUES (1,?,?,?,0)",
+            (f"{(_today - datetime.timedelta(days=4)).isoformat()} 21:00:00",
+             f"{(_today - datetime.timedelta(days=3)).isoformat()} 09:00:00", 720))
+_rc.execute("INSERT INTO sleep_records (baby_id, start_time, end_time, duration_minutes, is_nap) VALUES (1,?,?,?,0)",
+            (f"{(_today - datetime.timedelta(days=1)).isoformat()} 21:00:00", f"{_today.isoformat()} 09:00:00", 720))
+_rc.execute("INSERT INTO sleep_records (baby_id, start_time, end_time, duration_minutes, is_nap) VALUES (1,?,?,?,0)",
+            (f"{_fut} 21:00:00", f"{_fut} 23:00:00", 720))
+_rc.commit()
+import ai_engine as _ai_engine
+_rpt = _ai_engine._generate_period_report(_rc, 1, 7, "周")
+_rc.close()
+_rpt_sleep = _rpt.get("sleep") or {}
+check("周报：睡眠日均按「有记录天数」摊（2 天×12h → 12.0，旧口径 24/7≈3.4）",
+      _rpt_sleep.get("daily_avg_hours") == 12.0 and _rpt_sleep.get("days_with_data") == 2,
+      _rpt_sleep)
+check("周报：未来日期的睡眠记录不计入（total_records=2）", _rpt_sleep.get("total_records") == 2, _rpt_sleep)
+check("周报文案注明「按 2 天有记录统计」", "按 2 天有记录统计" in (_rpt.get("summary") or ""), _rpt.get("summary"))
+try:
+    os.remove(_rpt_db)
+except OSError:
+    pass
+
+# --- 静态：前端 / settings / growth 关键改动在位 ---
+_here = os.path.dirname(os.path.abspath(__file__))
+_js16 = open(os.path.join(_here, "..", "frontend", "js", "app.js"), encoding="utf-8").read()
+_html16 = open(os.path.join(_here, "..", "frontend", "index.html"), encoding="utf-8").read()
+check("预测卡与睡眠分析卡分开：index.html 同时有 #sleepPredictionResult 与 #sleepPredictionContent",
+      'id="sleepPredictionResult"' in _html16 and 'id="sleepPredictionContent"' in _html16)
+_ip = _js16.index("function loadSleepPrediction()")
+_ipj = _js16[_ip:_ip + 1700]
+check("loadSleepPrediction 写独立容器 + 走 api()（不再裸 fetch / 不再写分析卡容器）",
+      "getElementById('sleepPredictionResult')" in _ipj and "api(`/api/babies/" in _ipj
+      and "fetch(" not in _ipj and "getElementById('sleepPredictionContent')" not in _ipj
+      and "sleepPredictionContent').innerHTML" not in _ipj, _ipj[:160])
+_qa = _js16.index("function quickAddSleep(")
+_qaj = _js16[_qa:_qa + 1100]
+check("「🌙 夜间睡眠」快捷按钮 0 时长改记「进行中」（end_time: null），不再发 start==end",
+      "if (!duration || duration <= 0)" in _qaj and "end_time: null," in _qaj and "快捷记录·入睡" in _qaj, _qaj[:200])
+_lr = _js16.index("function loadSleepReference()")
+_lrj = _js16[_lr:_lr + 1500]
+check("月龄参考不再用天数/30.44 近似（loadSleepReference 改 calendarAgeMonths 日历月龄）",
+      "function calendarAgeMonths(" in _js16 and "calendarAgeMonths(res.data.birthday)" in _lrj
+      and "(now - birthday)" not in _lrj and "new Date(res.data.birthday)" not in _lrj, _lrj[:160])
+check("前端睡眠分析/筛查卡优先渲染 0–3 月龄 age_note",
+      _js16.count("sc.age_note") >= 3, _js16.count("sc.age_note"))
+check("睡眠分析 tips 不再对 0–3 月龄落进「✅ 未触发筛查提示」", "else if (sc.age_note)" in _js16)
+_set_src = open(os.path.join(_here, "blueprints", "settings.py"), encoding="utf-8").read()
+check("计时器停止生成睡眠记录时传宝宝月龄给 _guess_is_nap",
+      "_guess_is_nap(start, _baby_age_months(db, baby_id))" in _set_src)
+check("批量导入睡眠记录时传宝宝月龄给 _clean_sleep_payload",
+      "_clean_sleep_payload(record, age_months=_baby_age_months(db, baby_id))" in _set_src)
+_g_src = open(os.path.join(_here, "blueprints", "growth.py"), encoding="utf-8").read()
+check("成长页关联卡：0–3 月龄睡眠不判「偏少/偏多」",
+      "sleep_judgment_applicable" in _g_src and "不做达标判定" in _g_src)
+check("编辑睡眠保留秒级起止（只改备注不会把计时器记的 18:16:59 截成整分）",
+      "let editingSleepRecord = null;" in _js16 and "const sameStart = " in _js16
+      and "const sameEnd = " in _js16 and "editingSleepRecord = r;" in _js16)
+
+# --- 17. 补充回归：query_records 睡眠唤醒日口径、健康页上界、提醒忽略未来记录 ---
+print("\n17. query_records / 健康页 / 睡眠提醒 边界")
+_qdb = os.path.join(tempfile.gettempdir(), "verify_sleep_fixes_qr.db")
+if os.path.exists(_qdb):
+    os.remove(_qdb)
+_qc = sqlite3.connect(_qdb)
+_qc.row_factory = sqlite3.Row
+_qc.executescript("""
+    CREATE TABLE sleep_records (id INTEGER PRIMARY KEY AUTOINCREMENT, baby_id INTEGER,
+        start_time TEXT, end_time TEXT, duration_minutes INTEGER,
+        sleep_quality TEXT, is_nap INTEGER, note TEXT);
+""")
+# 1) 昨晚 23:00 → 今早 07:00 的整觉：按「今天」查必须命中（醒来日口径）
+_qc.execute("INSERT INTO sleep_records (baby_id, start_time, end_time, duration_minutes, is_nap) VALUES (1,?,?,?,0)",
+            (f"{(_today - datetime.timedelta(days=1)).isoformat()} 23:00:00", f"{_today.isoformat()} 07:00:00", 480))
+# 2) 今天 13:00 → 14:00 午睡
+_qc.execute("INSERT INTO sleep_records (baby_id, start_time, end_time, duration_minutes, is_nap) VALUES (1,?,?,?,1)",
+            (f"{_today.isoformat()} 13:00:00", f"{_today.isoformat()} 14:00:00", 60))
+# 3) 误填成后天醒来的记录：不该算进「今天」
+_qc.execute("INSERT INTO sleep_records (baby_id, start_time, end_time, duration_minutes, is_nap) VALUES (1,?,?,?,0)",
+            (f"{(_today + datetime.timedelta(days=2)).isoformat()} 01:00:00",
+             f"{(_today + datetime.timedelta(days=2)).isoformat()} 03:00:00", 120))
+_qc.commit()
+import ai_tools as _ai_tools17
+_q1 = _ai_tools17._run_query_records({"record_type": "sleep", "days": 1}, _qc, 1)
+_qids = [r.get("duration_minutes") for r in (_q1.get("records") or [])]
+check("query_records(sleep, days=1)：昨晚 23:00→今早 07:00 的整觉按醒来日算今天，能查到",
+      480 in _qids and 60 in _qids, _qids)
+check("query_records(sleep, days=1)：误填成未来醒来的记录不算进今天", 120 not in _qids, _qids)
+check("query_records(sleep) 仍带 duration_text 中文换算",
+      bool(_qids) and all("duration_text" in r for r in (_q1.get("records") or [])), _qids)
+_qc.close()
+try:
+    os.remove(_qdb)
+except OSError:
+    pass
+_ai17 = open(os.path.join(_here, "ai_tools.py"), encoding="utf-8").read()
+check("query_records(sleep) 走 SLEEP_DAY_EXPR 口径并加上界（不再按 start_time 筛）",
+      "AND {sleep_utils.SLEEP_DAY_EXPR} >= ? AND {sleep_utils.SLEEP_DAY_EXPR} < ?" in _ai17)
+_h_src = open(os.path.join(_here, "blueprints", "health.py"), encoding="utf-8").read()
+check("健康页近 7 天睡眠汇总加明天上界（未来记录不计入）",
+      "date(COALESCE(end_time, start_time)) < ?" in _h_src and "_sleep_tomorrow" in _h_src)
+_rs_src = open(os.path.join(_here, "notifier", "reminder_scheduler.py"), encoding="utf-8").read()
+check("睡眠提醒「最近一次入睡」排除误填成未来的记录（否则 MAX 永远取到未来值、提醒不响）",
+      "FROM sleep_records WHERE baby_id = ? AND replace(start_time, 'T', ' ') <= ?" in _rs_src)
+_sl_src = open(os.path.join(_here, "blueprints", "sleep.py"), encoding="utf-8").read()
+check("睡眠统计 days_with_record 只计「记了时长」的睡眠日（进行中 NULL 不算）",
+      "COUNT(DISTINCT CASE WHEN duration_minutes IS NOT NULL THEN {SLEEP_DAY_EXPR} END)" in _sl_src)
 
 print(f"\n{'=' * 46}")
 print(f"通过 {_passed} 项，失败 {_failed} 项")

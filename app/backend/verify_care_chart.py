@@ -161,8 +161,8 @@ def probe(draw_src, record_src=RECORD_DATE):
 # ---------- 几何判据 ----------
 BASE_Y = 210.0          # height(250) - padding.bottom(40)
 CHART_H = 250 - 34 - 40  # height - padding.top - padding.bottom
-GREEN = "#66BB6A"
-ORANGE = "#FFA726"
+GREEN = "#2F8F6B"        # 设计令牌：照护绿
+ORANGE = "#C08A2E"       # 设计令牌：早教琥珀
 EPS = 0.6
 
 
@@ -226,6 +226,9 @@ def judge(result):
 
     ax = [t for t in texts(result) if re.fullmatch(r"-?\d+", t)]
     out["Y 轴刻度是整数等距档（0/2/4/6/8），无重复"] = ax == ["0", "2", "4", "6", "8"]
+    # 30 根柱子不标日期，读者没法知道「哪天的绿柱少」—— 其他三个 tab 都有日期。
+    out["X 轴有 MM-DD 日期标签"] = sum(
+        1 for t in texts(result) if re.fullmatch(r"\d{2}-\d{2}", t)) >= 2
     return out
 
 

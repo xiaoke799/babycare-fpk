@@ -191,6 +191,23 @@ gd = (r.get_json() or {}).get('data') or {}
 gfeed = gd.get('feeding_30d') or {}
 chk(gfeed.get('total_amount') == 150, '近30天喂养统计 total_amount = 150', gfeed.get('total_amount'))
 
+# Round 11：成长关联也必须尊重自定义奶量目标，不能与首页/AI 冲突
+r = client.put(f'/api/babies/{baby_id}', json={'custom_milk_target': 500})
+chk(r.status_code == 200, '设置自定义奶量目标 500ml 成功', r.status_code)
+r = client.get(f'/api/babies/{baby_id}/record-growth-correlation')
+gfeed_c = ((r.get_json() or {}).get('data') or {}).get('feeding_30d') or {}
+chk(gfeed_c.get('assessment') == '自定义目标'
+    and '500' in (gfeed_c.get('reference') or ''),
+    '成长关联有自定义目标时标「自定义目标 500 ml/日」，不再判低于参考', gfeed_c)
+r = client.put(f'/api/babies/{baby_id}', json={'custom_milk_target': 5})
+chk(r.status_code == 400, '自定义目标 5ml 被接口校验拒绝', r.status_code)
+r = client.put(f'/api/babies/{baby_id}', json={'custom_milk_target': None})
+chk(r.status_code == 200, '清除自定义目标成功', r.status_code)
+r = client.get(f'/api/babies/{baby_id}/record-growth-correlation')
+gfeed_s = ((r.get_json() or {}).get('data') or {}).get('feeding_30d') or {}
+chk(gfeed_s.get('assessment') in ('低于参考', '记录不完整'),
+    '清除自定义目标后恢复标准月龄区间判定', gfeed_s)
+
 r = client.post(f'/api/health/feeding_summary/generate/{baby_id}')
 chk(r.status_code == 200, '月汇总生成接口 200', r.status_code)
 r = client.get(f'/api/health/feeding_summary/{baby_id}')

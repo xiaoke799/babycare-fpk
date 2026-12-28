@@ -35,6 +35,13 @@ def images(filename):
     return send_from_directory(images_dir, filename)
 
 
+@bp.route("/audio/<path:filename>")
+def audio(filename):
+    """本地育儿音乐（CC0 1.0，随包分发，不发起外部网络请求）"""
+    audio_dir = os.path.join(FRONTEND_DIR, "audio")
+    return send_from_directory(audio_dir, filename)
+
+
 @bp.route("/css/<path:filename>")
 def css(filename):
     """CSS 样式表"""
@@ -75,6 +82,7 @@ def _register_prefixed(prefix):
     bp.route(prefix + "/css/<path:filename>")(css)
     bp.route(prefix + "/js/<path:filename>")(js)
     bp.route(prefix + "/images/<path:filename>")(images)
+    bp.route(prefix + "/audio/<path:filename>")(audio)
     bp.route(prefix + "/static/<path:filename>")(static_files)
 
 

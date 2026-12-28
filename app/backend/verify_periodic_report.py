@@ -125,6 +125,20 @@ chk(prev.get("feeding_count") == 1, "上一周期喂奶 1 次（没被算进本�
     f"实际 {prev.get('feeding_count')}")
 chk(d.get("start_date") == monday.isoformat(), "周报从周一开始",
     f"{d.get('start_date')} vs {monday.isoformat()}")
+# 区间自洽：展示用的 end_date 必须是「最后一天」，不能把右开边界印出去
+# （旧版 end_date=周一+7，页头就成了「12-21 ~ 12-28（共 7 天）」——8 天跨度配 7 天）
+sund = monday + datetime.timedelta(days=6)
+chk(d.get("end_date") == sund.isoformat(), "周报区间末日是周日（不是下周一）",
+    f"{d.get('end_date')} vs {sund.isoformat()}")
+chk(d.get("end_exclusive") == (sund + datetime.timedelta(days=1)).isoformat(),
+    "右开边界单独给出且等于末日+1 天", f"实际 {d.get('end_exclusive')}")
+chk(d.get("days") == 7, "周报天数 7", f"实际 {d.get('days')}")
+_span = (datetime.date.fromisoformat(d["end_date"]) -
+         datetime.date.fromisoformat(d["start_date"])).days + 1
+chk(_span == d.get("days"), "首末日期跨度（含首末）== 天数",
+    f"{_span} vs {d.get('days')}")
+chk(d.get("prev_end_date") == (monday - datetime.timedelta(days=1)).isoformat(),
+    "上周期末日是上周日，正好贴在本周一之前", f"实际 {d.get('prev_end_date')}")
 
 print("\n=== B. 环比 ===")
 delta = d.get("delta") or {}
@@ -153,6 +167,14 @@ rm = c.get(f"{URL}?period=month&date={today.isoformat()}").get_json()
 dm = (rm or {}).get("data") or {}
 chk(dm.get("start_date") == today.replace(day=1).isoformat(), "月报从 1 号开始",
     f"实际 {dm.get('start_date')}")
+month_last = (today.replace(day=1) + datetime.timedelta(days=32)).replace(day=1) \
+    - datetime.timedelta(days=1)
+chk(dm.get("end_date") == month_last.isoformat(), "月报末日是当月最后一天（不是下月 1 号）",
+    f"{dm.get('end_date')} vs {month_last.isoformat()}")
+chk(dm.get("days") == month_last.day, "月报天数 == 当月自然天数",
+    f"{dm.get('days')} vs {month_last.day}")
+chk(dm.get("prev_end_date") == (today.replace(day=1) - datetime.timedelta(days=1)).isoformat(),
+    "上月末日是上月最后一天", f"实际 {dm.get('prev_end_date')}")
 
 first_of_this = today.replace(day=1)                                   # 本月 1 号
 last_of_prev = first_of_this - datetime.timedelta(days=1)              # 上月最后一天
@@ -200,6 +222,19 @@ chk(prev_m2.get("feeding_count") == n_prev,
     f"报告 {prev_m2.get('feeding_count')} vs 库 {n_prev}")
 chk(cur_m2.get("feeding_count", 0) + prev_m2.get("feeding_count", 0) == n_cur + n_prev,
     "两段相加 == 两个月总行数（不漏桶、不重复计）")
+
+# ==================== F. 周报卡片在窄屏的可读性（CSS 静态） ====================
+# 这四列是按桌面宽度定的，390 手机上每格只剩 ~56px：「10010 ml」「71.2 小时」
+# 会被折成三行叠在一起（真机截图里就是这种），所以窄屏必须降到两列。
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+shell_css = os.path.join(ROOT, "app", "frontend", "css", "shell.css")
+with open(shell_css, encoding="utf-8") as _f:
+    shell = _f.read()
+_narrow2 = ("@media (max-width: 520px)" in shell) and \
+    (".page .periodic-cards { grid-template-columns: repeat(2, minmax(0, 1fr)); }" in shell)
+chk(_narrow2, "窄屏（≤520px）周报卡片是两列，不是四列")
+_after = shell.split(".page .periodic-card-value")[1][:400] if ".page .periodic-card-value" in shell else ""
+chk("white-space: nowrap" in _after, "周报卡片数值与单位不换行")
 
 print()
 if fails:

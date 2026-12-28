@@ -63,7 +63,12 @@ def _get_backup_dir():
     share = _get_share_dir('backups')
     if share:
         return share
-    data_dir = current_app.config.get('DATA_DIR', '')
+    # 后台线程（自动备份）调用时没有请求上下文，current_app 会抛 RuntimeError，
+    # 这里退回环境变量 / 默认数据目录（与 constants.DATA_DIR 同源）
+    try:
+        data_dir = current_app.config.get('DATA_DIR', '')
+    except Exception:
+        data_dir = ''
     if not data_dir:
         data_dir = os.environ.get('BABYCARE_DATA_DIR', '/tmp/babycare')
     backup_dir = os.path.join(data_dir, BACKUP_DIR_NAME)
@@ -76,7 +81,10 @@ def _get_export_share_dir():
     share = _get_share_dir('exports')
     if share:
         return share
-    data_dir = current_app.config.get('DATA_DIR', '') or os.environ.get('BABYCARE_DATA_DIR', '/tmp/babycare')
+    try:
+        data_dir = current_app.config.get('DATA_DIR', '') or os.environ.get('BABYCARE_DATA_DIR', '/tmp/babycare')
+    except Exception:
+        data_dir = os.environ.get('BABYCARE_DATA_DIR', '/tmp/babycare')
     path = os.path.join(data_dir, 'exports')
     os.makedirs(path, exist_ok=True)
     return path
@@ -121,9 +129,11 @@ def iter_backup_files(backup_dir, only_auto=None):
     only_auto=None  → 两者都列（列表接口用这个）
     """
     if only_auto is True:
-        patterns = (BACKUP_GLOBS[1],)
+        # 注意：json + zip 两种后缀都要列（早先只列了 auto_backup_*.json，
+        # 导致 zip 自动备份既不参与 keep_count 轮转，也被磁盘兜底扫描漏掉）
+        patterns = ('auto_backup_*.json', 'auto_backup_*.zip')
     elif only_auto is False:
-        patterns = (BACKUP_GLOBS[0],)
+        patterns = ('backup_*.json', 'backup_*.zip')
     else:
         patterns = BACKUP_GLOBS
     files = []
@@ -607,9 +617,15 @@ def create_backup():
 @bp.route('/api/backup/list', methods=['GET'])
 @require_admin
 def list_backups():
-    """获取备份文件列表（手动 + 自动）"""
+    """获取备份文件列表（手动 + 自动），每份带「能不能恢复」的健康结论。
+
+    体检结果缓存在备份旁边的 <name>.health.json（按 mtime+size 键控）：
+    备份文件没变就不重检 —— inspect 要解压全量 + 算 sha256，大包（含相册
+    20MB+）每次列表都跑一遍会把设置页拖出感知卡顿。文件一变（新备份 / 被
+    覆盖 / 手工替换）缓存自动失效重检，不会拿旧结论骗人。
+    """
     backup_dir = _get_backup_dir()
-    
+
     backups = []
     for filepath in iter_backup_files(backup_dir):
         stat = os.stat(filepath)
@@ -618,14 +634,58 @@ def list_backups():
             'size': stat.st_size,
             'size_human': _format_size(stat.st_size),
             'created_at': datetime.datetime.fromtimestamp(stat.st_mtime).strftime('%Y-%m-%d %H:%M:%S'),
+            'health': _backup_health_cached(filepath),
         })
-    
+
     return jsonify({
         'success': True,
         'data': backups,
         'count': len(backups),
         # 不返回服务器备份目录绝对路径（信息泄露）
     })
+
+
+_HEALTH_CACHE_PREFIX = '.health-'
+
+
+def _backup_health_cached(filepath):
+    """带缓存的备份体检。返回给前端展示的摘要（不搬整个 inspect 报告）。
+
+    ⚠ sidecar 缓存文件名以 . 开头、后缀 .json —— iter_backup_files 按备份
+    命名规则过滤，不会把缓存文件当成备份列出来；即使混进也因非 .zip 走
+    旧版 JSON 分支误报，所以前缀必须不会命中备份命名规则。
+    """
+    try:
+        stat = os.stat(filepath)
+        key = f"{stat.st_mtime_ns}-{stat.st_size}"
+        cache_path = os.path.join(
+            os.path.dirname(filepath),
+            _HEALTH_CACHE_PREFIX + os.path.basename(filepath) + '.json')
+        if os.path.isfile(cache_path):
+            try:
+                with open(cache_path, 'r', encoding='utf-8') as f:
+                    cached = json.load(f)
+                if cached.get('key') == key:
+                    return cached.get('health') or {}
+            except Exception:  # noqa: BLE001 — 缓存坏了就重检，不报错
+                pass
+        report = inspect_backup_archive(filepath)
+        # 只保留展示需要的字段：完整 mismatches 列表可能在「校验」详情弹窗里给
+        health = {
+            'status': report.get('status'),
+            'ok': bool(report.get('ok')),
+            'message': (report.get('message') or '')[:120],
+            'baby_count': report.get('baby_count'),
+            'source_integrity': report.get('source_integrity'),
+        }
+        try:
+            with open(cache_path, 'w', encoding='utf-8') as f:
+                json.dump({'key': key, 'health': health}, f, ensure_ascii=False)
+        except Exception:  # noqa: BLE001 — 写缓存失败只是下次重检
+            pass
+        return health
+    except Exception as e:  # noqa: BLE001 — 单份备份体检失败不影响列表
+        return {'status': 'unknown', 'ok': False, 'message': f'体检失败: {e}'}
 
 
 # ==================== API: 下载备份文件 ====================
@@ -670,6 +730,15 @@ def delete_backup(filename):
     
     try:
         os.remove(filepath)
+        # 顺手清掉体检缓存（.health-<名>.json）：留着是孤儿文件，
+        # 下次同名文件出现还会读到旧结论
+        try:
+            health_cache = os.path.join(
+                backup_dir, _HEALTH_CACHE_PREFIX + filename + '.json')
+            if os.path.isfile(health_cache):
+                os.remove(health_cache)
+        except OSError:
+            pass   # 清不掉不影响删除本身
         return jsonify({'success': True, 'message': '备份已删除'})
     except OSError as e:
         return jsonify({'success': False, 'message': f'删除失败: {str(e)}'}), 500

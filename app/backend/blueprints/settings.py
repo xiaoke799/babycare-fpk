@@ -12,6 +12,7 @@ import os
 from flask import Blueprint, request, jsonify, current_app
 
 from utils import get_db, row_to_dict, rows_to_list, json_body, normalize_author
+from notifier.event_outbox import emit_record_event
 from logger import get_logger, get_recent_logs, get_log_stats, clear_logs
 from user_context import require_admin
 # 写入端一律过收口函数：前端 datetime-local 给的是不带秒/带 T 的写法，
@@ -98,14 +99,18 @@ def stop_timer(timer_id):
         note = f'计时器#{timer_id}'
 
         def _span_minutes(s_txt, e_txt):
-            """起止（本地字符串）→ 分钟数；解析失败返回 None。跨零点按 +1 天。"""
+            """起止（本地字符串）→ 分钟数；解析失败或结束早于开始返回 None。
+
+            跨零点时 end 的自然日已经是次日，直接相减即可；同一天里结束早于开始
+            只可能是系统时钟回拨/数据异常，不再 +1 天伪造 23 小时睡眠。
+            """
             try:
                 s0 = datetime.datetime.strptime(s_txt[:19], '%Y-%m-%d %H:%M:%S')
                 e0 = datetime.datetime.strptime(e_txt[:19], '%Y-%m-%d %H:%M:%S')
             except (ValueError, TypeError):
                 return None
             if e0 < s0:
-                e0 += datetime.timedelta(days=1)
+                return None
             return int((e0 - s0).total_seconds() // 60)
 
         try:
@@ -120,12 +125,15 @@ def stop_timer(timer_id):
                     # is_nap 按入睡钟点猜（与手填路径 _guess_is_nap 同一口径）：
                     # 旧代码不写这一列（NULL），前端节律图把它算夜间、统计又不计，
                     # 两边对不上，得等下次重启回填才一致。
-                    from blueprints.sleep import _guess_is_nap
+                    from blueprints.sleep import _guess_is_nap, _baby_age_months
                     cur = db.execute(
                         '''INSERT INTO sleep_records
                            (baby_id, start_time, end_time, duration_minutes, is_nap, note)
                            VALUES (?, ?, ?, ?, ?, ?)''',
-                        (baby_id, start, end, duration, _guess_is_nap(start), note),
+                        # 传月龄：_guess_is_nap 的午睡窗口按 <6 月 (6,19)、≥6 月 (8,18) 分档，
+                        # 不传月龄会落到默认档，0–5 月宝宝傍晚 18:30 入睡被猜成「夜觉」。
+                        (baby_id, start, end, duration,
+                         _guess_is_nap(start, _baby_age_months(db, baby_id)), note),
                     )
                     created = {'table': 'sleep_records', 'id': cur.lastrowid}
             elif ttype == 'pumping':
@@ -166,6 +174,8 @@ def stop_timer(timer_id):
 
     db.commit()
     if created:
+        # 计时器自动生成的记录与手填同权，也要发出站事件（C18）
+        emit_record_event(created['table'], created['id'])
         msg = '计时器已停止，记录已生成'
     elif skipped:
         msg = '计时器已停止，' + skipped
@@ -188,6 +198,18 @@ def get_settings():
     settings = {}
     for row in rows:
         settings[row['key']] = row['value']
+    # 「家庭成员访问」档位可能只落在 app_settings 里（早期只有一个读 app_settings 的
+    # 钩子，或用户用接口单独设过）。只回 settings 表会让下拉永远显示「可读写」，
+    # 明明拦着却像没生效 —— settings 表没有该键时回落读一次 app_settings。
+    if 'family_member_mode' not in settings:
+        try:
+            row = db.execute(
+                "SELECT value FROM app_settings WHERE key = ?", ('family_member_mode',)
+            ).fetchone()
+            if row is not None and row['value'] in ('full', 'readonly'):
+                settings['family_member_mode'] = row['value']
+        except Exception:  # noqa: BLE001 — 读不到就不给这一项，前端按默认 full 显示
+            pass
     return jsonify({'success': True, 'data': settings})
 
 
@@ -581,7 +603,7 @@ def add_batch_records(baby_id):
     _clean_*_payload / _validate_*_payload，从根上杜绝"各写一套、迟早漂移"。
     """
     from blueprints.feeding import _clean_feeding_payload
-    from blueprints.sleep import _clean_sleep_payload
+    from blueprints.sleep import _clean_sleep_payload, _baby_age_months
     from blueprints.diaper import _validate_diaper_payload
     from blueprints.growth import _clean_growth_payload
 
@@ -602,6 +624,7 @@ def add_batch_records(baby_id):
     db = get_db()
     added = 0
     errors = []
+    new_events = []   # (表名, id)：批量导入的每条也要发出站事件（C18），commit 后统一发
 
     for idx, record in enumerate(records):
         record_type = record.get('type')
@@ -610,7 +633,7 @@ def add_batch_records(baby_id):
                 clean, err = _clean_feeding_payload(record)
                 if err:
                     raise ValueError(err)
-                db.execute(
+                cur = db.execute(
                     '''INSERT INTO feeding_records
                        (baby_id, start_time, end_time, feeding_type, amount, side, note,
                         left_duration, right_duration, author)
@@ -620,11 +643,13 @@ def add_batch_records(baby_id):
                      clean.get('note', ''), clean.get('left_duration'),
                      clean.get('right_duration'), normalize_author(record))
                 )
+                new_events.append(('feeding_records', cur.lastrowid))
             elif record_type == 'sleep':
-                clean, err = _clean_sleep_payload(record)
+                # 传月龄：批量导入的记录里没带 is_nap 时按宝宝月龄的午睡窗口推断
+                clean, err = _clean_sleep_payload(record, age_months=_baby_age_months(db, baby_id))
                 if err:
                     raise ValueError(err)
-                db.execute(
+                cur = db.execute(
                     '''INSERT INTO sleep_records
                        (baby_id, start_time, end_time, duration_minutes, sleep_quality, is_nap, note, author)
                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)''',
@@ -632,24 +657,26 @@ def add_batch_records(baby_id):
                      clean.get('duration_minutes'), clean.get('sleep_quality'),
                      clean.get('is_nap'), clean.get('note', ''), normalize_author(record))
                 )
+                new_events.append(('sleep_records', cur.lastrowid))
             elif record_type == 'diaper':
                 if not record.get('change_time') or not record.get('diaper_type'):
                     raise ValueError('请填写更换时间和尿布类型')
                 values, err_resp = _validate_diaper_payload(record)
                 if err_resp:
                     raise ValueError(err_resp[0].get_json().get('message', '参数无效'))
-                db.execute(
+                cur = db.execute(
                     '''INSERT INTO diaper_records
                        (baby_id, change_time, diaper_type, color, skin_condition,
                         stool_texture, stool_amount, brand, note, author)
                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)''',
                     (baby_id,) + tuple(values) + (normalize_author(record),)
                 )
+                new_events.append(('diaper_records', cur.lastrowid))
             elif record_type == 'growth':
                 clean, err = _clean_growth_payload(record)
                 if err:
                     raise ValueError(err)
-                db.execute(
+                cur = db.execute(
                     '''INSERT INTO growth_records
                        (baby_id, record_date, height, weight, head_circumference, bmi, note, author)
                        VALUES (?, ?, ?, ?, ?, ?, ?, ?)''',
@@ -657,6 +684,7 @@ def add_batch_records(baby_id):
                      clean.get('weight'), clean.get('head_circumference'),
                      clean.get('bmi'), clean.get('note', ''), normalize_author(record))
                 )
+                new_events.append(('growth_records', cur.lastrowid))
             else:
                 # 未知类型：以前这里不 raise，added 照样 +1 ⇒ 用户提交一条
                 # 不认识的类型也会被算成"成功添加 1 条"，实际什么都没写库。
@@ -666,6 +694,8 @@ def add_batch_records(baby_id):
             errors.append({'row': idx, 'message': str(e)})
 
     db.commit()
+    for _table, _rid in new_events:
+        emit_record_event(_table, _rid)
 
     # 一条都没进去却回 success=True 是最坏的一种"假成功"：
     # 前端只看 res.success，于是弹「成功添加 0 条记录」然后关弹窗，

@@ -22,7 +22,12 @@ import growth_utils
 import utils as _utils
 from validators import MILK_FEEDING_TYPES
 import vaccine_utils
-from sleep_utils import SLEEP_DAY_EXPR
+from sleep_utils import (
+    SLEEP_DAY_EXPR,
+    sleep_window,
+    sleep_judge_band,
+    sleep_judgment_applicable,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -249,19 +254,19 @@ FEEDING_GUIDELINES = {
     # 与 WHO 都是「满 6 月龄起添加辅食」，4 月龄前加辅食增加呛咳、
     # 过敏与能量不足风险。该月龄只讲奶量与按需喂养。
     3: (150, 5, "仍以奶为主，满 6 月龄再添加辅食"),
-    4: (180, 5, "观察辅食添加信号"),
-    5: (180, 5, "准备添加辅食；每日总量约 900ml"),
-    6: (200, 4, "建议开始添加辅食；奶量约 800ml/日"),
-    7: (200, 4, "辅食从米粉开始"),
-    # 8–9 月龄原写 200×3=600ml/日，低于《婴幼儿营养喂养评估服务指南（试行）》
-    # 8 月龄 700–800ml 的下限；《7–24 月龄婴幼儿喂养指南》对 7–9 月也只要求 ≥600。
-    # 两标交集取 700–800，故 240×3=720，向下到 10 月龄的 600 仍是平滑递减。
-    8: (240, 3, "逐步增加辅食种类；每日总量约 720ml"),
-    9: (240, 3, "可添加蛋黄、肉泥；每日总量约 720ml"),
-    10: (200, 3, "增加辅食稠度"),
-    11: (200, 3, "尝试颗粒状食物"),
-    # 12 月龄（满 1 周岁）：指南已进入「13–24 月龄」段（奶约 500ml/日），
-    # 判定与展示统一走 TODDLER_MILK_ML；本档只作 ≤11 月龄取档的兜底，不再用于 12 月龄。
+    4: (180, 5, "仍以奶为主，观察饥饿信号；满 6 月龄再添加辅食"),
+    5: (180, 5, "仍以奶为主；满 6 月龄再添加辅食（奶量参考 800–900ml/日）"),
+    6: (200, 4, "建议开始添加辅食；奶量参考 800–1000ml/日"),
+    7: (200, 4, "辅食从米粉开始；奶量参考 750–900ml/日"),
+    # 本表「每次量 × 次数」仅供次数/单次旧接口兼容；每日奶量参考区间与判定
+    # 统一由 INFANT_MILK_BANDS / milk_band_for_age 提供（2024 评估指南关键月龄 +
+    # 相邻月龄衔接），两处数值不再互相推导。
+    8: (240, 3, "逐步增加辅食种类；奶量参考 700–800ml/日"),
+    9: (240, 3, "可添加蛋黄、肉泥；奶量参考 700–800ml/日"),
+    10: (200, 3, "增加辅食稠度；奶量参考 650–750ml/日"),
+    11: (200, 3, "尝试颗粒状食物；奶量参考 650–750ml/日"),
+    # 12 月龄（满 1 周岁）：改走 MILK_BANDS 的 12–17 月龄档（600–700ml/日），
+    # 判定与展示统一走 milk_band_for_age；本档不再用于逐月奶量计算（每日参考见 INFANT_MILK_BANDS）。
     12: (200, 3, "过渡到家庭饮食"),
 }
 
@@ -638,12 +643,16 @@ def analyze_intake(baby, feeding_records, diaper_records=None,
     return insights
 
 
-# 13–24 月龄奶量：《中国居民膳食指南（2022）》7–24 月龄喂养指南「每天奶量约 500ml」，
-# 卫健委《托育机构婴幼儿喂养与营养指南（试行）》同；母乳/配方奶可以继续，不是必须换鲜奶。
-# 全仓唯一真值源：ai_engine._answer_feeding、blueprints.analytics 的奶量卡都引这一个数。
-TODDLER_MILK_ML = 500
+# 12–24 月龄奶量：国家卫健委《婴幼儿营养喂养评估服务指南（试行）》
+# （国卫办妇幼函〔2024〕452号，2025-02-08 公开）：
+#   12 月龄每日奶量 600–700ml；18 月龄、24 月龄每日奶量 400–600ml。
+# 首页奶量卡、AI 回答、关联统计统一走这里的 milk_band，避免同屏出现两个数值。
+# target 字段保留为区间中值，兼容旧接口与旧测试。
+TODDLER_MILK_ML = 650
+TODDLER_MILK_LOW_ML = 600
+TODDLER_MILK_HIGH_ML = 700
 
-# 25 月龄以上不再是「13–24 月龄」那一段，奶量也不是同一个 500ml。
+# 25 月龄以上不再是 12–24 月龄口径，奶量也不是同一个数。
 # 依据：《中国学龄前儿童平衡膳食宝塔》（据《中国居民膳食指南（2022）》，2~3 岁 / 4~5 岁
 # 两列的奶类都是 350~500ml/天）；6 岁起换《中国学龄儿童平衡膳食宝塔（2022）》6~10 岁
 # 「每天应至少摄入相当于鲜奶 300g 的奶及奶制品」。
@@ -656,22 +665,71 @@ SCHOOL_AGE_MILK_ML = 300         # 6~10 岁「至少」300g
 
 # (最小月龄, 最大月龄 None=无上限, 目标ml, 判定下限, 判定上限 None=不判偏多, 档位名, 参考文案, 出处)
 MILK_BANDS = (
-    (12, 24, TODDLER_MILK_ML, 350, 800, '13–24 月龄', '约 500ml',
-     '《中国居民膳食指南（2022）》7–24 月龄：每天奶量约 500ml'),
-    (25, 71, PRESCHOOL_MILK_ML, PRESCHOOL_MILK_FLOOR_ML, 800, '2~5 岁（学龄前）', '350~500ml',
+    (12, 17, TODDLER_MILK_ML, TODDLER_MILK_LOW_ML, TODDLER_MILK_HIGH_ML,
+     '12–17 月龄', '600–700ml',
+     '国家卫健委《婴幼儿营养喂养评估服务指南（试行）》：12 月龄每日奶量 600–700ml'),
+    (18, 24, 500, 400, 600,
+     '18–24 月龄', '400–600ml',
+     '国家卫健委《婴幼儿营养喂养评估服务指南（试行）》：18、24 月龄每日奶量 400–600ml'),
+    # 上限必须与 ref_text「350~500ml」一致：此前这里写成 800，导致首页按 500 判
+    # 「高于参考」、AI 与成长关联却按 800 判正常（同一 4 岁 600ml 出现两套结论）。
+    (25, 71, PRESCHOOL_MILK_ML, PRESCHOOL_MILK_FLOOR_ML, PRESCHOOL_MILK_ML, '2~5 岁（学龄前）', '350~500ml',
      '《中国学龄前儿童平衡膳食宝塔》：奶 350~500ml/天'),
     (72, None, SCHOOL_AGE_MILK_ML, SCHOOL_AGE_MILK_ML, None, '6 岁以上（学龄期）', '至少 300ml',
      '《中国学龄儿童平衡膳食宝塔（2022）》6~10 岁：奶及奶制品至少 300g/天'),
 )
 
+# 1–11 月龄每日奶量参考区间（国家卫健委《婴幼儿营养喂养评估服务指南（试行）》
+# 国卫办妇幼函〔2024〕452 号关键月龄 + 相邻月龄平滑衔接）。
+#   · 满月 600–700ml、3 月龄 800–900、6 月龄 800–1000、8 月龄 700–800、
+#     12 月龄 600–700（满 12 月龄起归 MILK_BANDS）；
+#   · 2 月龄按满月/3 月龄衔接、7 月龄按 6/8 月龄衔接、10–11 月龄按 8/12 月龄衔接；
+#   · 4–5 月龄按 3 月龄关键值衔接（未再给新固定值）；9 月龄按 8 月龄衔接。
+# 这张表是首页奶量卡、AI 喂养分析、对话回答、成长页关联统计的**唯一真值源**：
+# target 只作区间中值与旧接口兼容；低/高判定看 low/high；label/source 只用于文案。
+# ⚠ 旧实现有两套口径：首页用 _infant_milk_range，AI/成长页用「每次量×次数」
+#   （6m=800、7m=800、8m=720、9m=720、10–11m=600），10–11 月龄目标甚至低于
+#   首页参考下限 650；现已全部收敛到本表。各档月龄区间互不重叠、连续覆盖 1–11。
+# (最小月龄, 最大月龄, target, 下限, 上限, 标签, 参考文案, 出处)
+INFANT_MILK_BANDS = (
+    (1, 1, 650, 600, 700, '满月', '600–700ml', '国家卫健委喂养评估指南'),
+    (2, 2, 750, 700, 800, '2 月龄', '700–800ml', '按满月/3 月龄指南衔接'),
+    (3, 5, 850, 800, 900, '3–5 月龄', '800–900ml', '按 3 月龄指南值衔接'),
+    (6, 6, 900, 800, 1000, '6 月龄', '800–1000ml', '国家卫健委喂养评估指南'),
+    (7, 7, 825, 750, 900, '7 月龄', '750–900ml', '按 6/8 月龄指南衔接'),
+    (8, 8, 750, 700, 800, '8 月龄', '700–800ml', '国家卫健委喂养评估指南'),
+    (9, 9, 750, 700, 800, '9 月龄', '700–800ml', '按 8 月龄指南衔接'),
+    (10, 11, 700, 650, 750, '10–11 月龄', '650–750ml', '按 8/12 月龄指南衔接'),
+)
+
+
+def milk_ref_phrase(band):
+    """把奶量档的参考文案拼成中文短语：数值区间用「每天奶量参考 X」，学龄期用「每天奶量至少 X」。"""
+    ref = (band or {}).get('ref_text') or ''
+    return f"每天奶量{ref}" if ref.startswith('至少') else f"每天奶量参考 {ref}"
+
+
+def infant_milk_band(age_months):
+    """1–11 月龄返回奶量参考档（字段同 milk_band）；0 月龄/未知/≥12 返回 None。"""
+    if age_months is None:
+        return None
+    try:
+        age = int(age_months)
+    except (TypeError, ValueError):
+        return None
+    for lo, hi, target, low, high, label, ref_text, source in INFANT_MILK_BANDS:
+        if lo <= age <= hi:
+            return {'target': target, 'low': low, 'high': high,
+                    'label': label, 'ref_text': ref_text, 'source': source}
+    return None
+
 
 def milk_band(age_months):
-    """按年龄取奶量档，返回 {'target','low','high','label','ref_text','source'}。
+    """按年龄取奶量档（≥12 月龄），返回 {'target','low','high','label','ref_text','source'}。
 
-    未满 12 月龄返回 None（那边走 FEEDING_GUIDELINES 逐月档）。
-    12~24 月龄下限 350ml = 500×0.7 的容差，同时正好等于学龄前宝塔的下限；
-    上限 800ml = 500×1.6，沿用原表容差，不新造阈值。
-    学龄期是「至少 300g」的下限口径、没有上限，故 high=None（不判偏多）。
+    未满 12 月龄返回 None（改走 infant_milk_band / milk_band_for_age）。
+    12–17 月龄 600–700ml；18–24 月龄 400–600ml（国家卫健委 2024 评估指南）。
+    2–5 岁 350~500ml；6 岁起「至少 300g」下限口径、无上限（high=None，不判偏多）。
     """
     if age_months is None:
         return None
@@ -684,6 +742,33 @@ def milk_band(age_months):
             return {'target': target, 'low': low, 'high': high,
                     'label': label, 'ref_text': ref_text, 'source': source}
     return None
+
+
+def milk_band_for_age(age_months):
+    """全年龄段奶量参考唯一入口：1–11 月龄走 INFANT_MILK_BANDS，≥12 月龄走 MILK_BANDS。
+
+    0 月龄 / 月龄未知返回 None（0 月龄按出生天数另算，不硬套月龄固定档）。
+    首页、AI 分析、对话、成长关联统计必须统一调用本函数，不得各自再写推导。
+    """
+    return milk_band(age_months) or infant_milk_band(age_months)
+
+
+def custom_milk_target_ml(baby):
+    """宝宝级自定义每日奶量目标（医生/营养师方案），有效范围 30–3000ml；无效返回 None。
+
+    设置后首页显示自定义目标，AI 分析与成长关联也不得再拿标准月龄区间判高低——
+    否则早产追重/医嘱加奶的宝宝会被 AI 报「奶量低于参考」，与首页和医生方案矛盾。
+    """
+    if not baby:
+        return None
+    value = baby.get('custom_milk_target')
+    if value in (None, '', 0, '0'):
+        return None
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        return None
+    return value if 30 <= value <= 3000 else None
 
 
 SLEEP_GUIDELINES = {
@@ -785,6 +870,9 @@ def milestone_for(age_months):
 # 分量只在这里写一遍，下面各月龄文案引用它 —— 第四十六轮之前 11 月龄文案手写
 # 「蛋类 25~50g、肉禽鱼 50~75g」，那是**13-24 月龄**那一列，把 1 岁以后的量发给了
 # 还没满 1 岁的孩子（同族病：某个年龄段套了另一段的口径）。
+# ⚠ milk 字段仅记录宝塔原文（7–12m 500~700ml），目前不直接下发；6–11 月龄页面与
+# AI 的每日奶量参考统一走 INFANT_MILK_BANDS（2024 评估指南关键月龄），避免同屏
+# 出现两个不同数值。若后续要展示本字段，须同时标注《7~24 月龄膳食宝塔》出处。
 SOLID_FOOD_TARGETS = {
     "7-12m": {"grain": "20~75g", "veg": "25~100g", "fruit": "25~100g",
               "egg": "15~50g", "meat": "25~75g", "milk": "500~700ml",
@@ -818,16 +906,18 @@ SOLID_FOOD_GUIDE = {
         "tips": f"每天 1 个蛋黄或全蛋 + 肉禽鱼 50g 左右（宝塔 {_SF_712['meat']}），"
                 f"油 {_SF_712['oil']}；练抓握时坐稳、全程有人看护"},
     10: {"foods": ["软饭", "碎肉", "小块蔬菜"],
-        "tips": "稠度向软饭过渡，每天 2 餐辅食；奶量仍保持 600ml 左右"},
+        "tips": f"稠度向软饭过渡，每天 2 餐辅食；奶量参考 {infant_milk_band(10)['ref_text']}/天"
+                "（按 8/12 月龄指南衔接）"},
     11: {"foods": ["软饭 / 面", "鸡蛋", "鱼禽肉", "碎菜水果"],
         "tips": f"蛋类 {_SF_712['egg']}、畜禽肉鱼 {_SF_712['meat']}、油 {_SF_712['oil']}；"
                 f"开始练用勺，弄脏是正常的"},
     12: {"foods": ["淡口味家庭膳食", "全脂鲜奶 / 无糖酸奶（少量）"],
-        "tips": f"13~24 月龄每天：奶 {_SF_1324['milk']}（约 500ml，母乳或配方奶可以继续）、"
+        "tips": "满 1 岁后每天：奶量参考 12~17 月龄 600~700ml、18~24 月龄 400~600ml"
+                "（母乳或配方奶可以继续）、"
                 f"谷类 {_SF_1324['grain']}、蔬菜、水果各 {_SF_1324['veg']}、"
                 f"蛋类 {_SF_1324['egg']}、畜禽肉鱼 {_SF_1324['meat']}；"
                 f"油 {_SF_1324['oil']}、盐 {_SF_1324['salt']}；"
-                f"1 岁后逐步尝试淡口味家庭膳食，仍少盐少糖"},
+                "1 岁后逐步尝试淡口味家庭膳食，仍少盐少糖"},
     # 25 月龄以上（学龄前）两档，第三十八轮补：原表只到 12 档、取表用 min(age, 12)，
     # 于是 3 岁、5 岁的孩子拿到的都是「13~24 月龄每天奶量约 500ml」那一条 ——
     # 与第三十六轮睡眠卡借 12 月龄档是同一种病：把上一段的数字发给下一段的孩子。
@@ -874,7 +964,7 @@ def solid_food_bucket(age_months):
 # 旧实现把 `'辅食添加建议' if bucket <= 12 else '学龄前膳食建议'` 在洞察卡
 # （get_solid_food_advice）与问答（_answer_solid_food）各写了一遍，两处都在 12 档
 # 输出「辅食添加建议」并叮嘱「逐一添加新食物、观察 3 天无过敏」——可 12 档收的是
-# 13~23 月龄，文案自己写的就是「13~24 月龄每天…」：把 6~8 月龄的加法发给了
+# 满 12 月龄起、覆盖 12~24 月龄的膳食阶段，文案自己写的就是「12~24 月龄」：把 6~8 月龄的加法发给了
 # 1 岁多、已经吃三餐的孩子（同族病：某个年龄段套了另一段的口径）。
 # 依据：《中国居民膳食指南（2022）·7-24 月龄婴幼儿喂养指南》（中国营养学会）
 #   —— 6~12 月龄是「辅食添加」阶段（一次只引入一种新食物，适应 2~3 天再加下一种）；
@@ -896,7 +986,7 @@ def solid_food_stage(bucket):
     bucket 由 solid_food_bucket 给出（6~12 逐月、13~23→12、24~47→24、48~71→36）。
     标题必须与档位覆盖的月龄一致，不再用「<=12 一律叫辅食添加」这种跨段标签：
       6~11  → 辅食添加建议
-      12    → 1 岁后膳食建议（13~24 月龄口径）
+      12    → 1 岁后膳食建议（12~24 月龄）
       24    → 学龄前膳食建议（2~3 岁）
       36    → 学龄前膳食建议（4~5 岁）
     越界 / 非数字（含 <6、≥72 的 None）返回 None，与 solid_food_bucket 同口径。
@@ -910,7 +1000,7 @@ def solid_food_stage(bucket):
     if b <= 11:
         return {'title': '辅食添加建议', 'tail': SOLID_FOOD_TAIL_ADD}
     if b == 12:
-        return {'title': '1 岁后膳食建议（13~24 月龄口径）', 'tail': SOLID_FOOD_TAIL_12}
+        return {'title': '1 岁后膳食建议（12~24 月龄）', 'tail': SOLID_FOOD_TAIL_12}
     if b == 24:
         return {'title': '学龄前膳食建议（2~3 岁）', 'tail': SOLID_FOOD_TAIL_MEAL}
     return {'title': '学龄前膳食建议（4~5 岁）', 'tail': SOLID_FOOD_TAIL_MEAL}
@@ -1117,11 +1207,8 @@ def analyze_feeding(baby, feeding_records, diaper_records=None,
                         if (r.get('feeding_type') or '') in MILK_FEEDING_TYPES]
 
         # 月龄档：≤11 月龄用逐月档（每次量 × 次数）；满 12 月龄（1 周岁）起进入
-        # 指南的「13–24 月龄」段，只给「每天奶量约 500ml」，不给单次量与次数，
-        # 所以下面两段判定分开走。
-        # ⚠ 门槛必须是 12 而不是 13：月龄按日历月取整，12 就是「满 1 周岁」，
-        # 指南的「7–12 月龄」到满 12 个月为止。用 13 会让刚过生日的宝宝按
-        # 600ml/日 判（12 月龄档 200×3），而首页奶量卡同时写 500ml —— 同屏两个目标。
+        # 国家指南的 12–17 / 18–24 月龄参考区间，只给每日总量，不给单次量与次数。
+        # ⚠ 门槛必须是 12 而不是 13：月龄按日历月取整，12 就是「满 1 周岁」。
         is_toddler = age_months is not None and age_months >= 12
         guide = FEEDING_GUIDELINES.get(min(age_months or 0, 12), FEEDING_GUIDELINES[12])
         suggested_freq = guide[1]
@@ -1182,12 +1269,42 @@ def analyze_feeding(baby, feeding_records, diaper_records=None,
                         if (r.get('amount') or 0) > 0
                         and (r.get('feeding_type') or '') in MILK_FEEDING_TYPES]
         milk_amounts = [r.get('amount') or 0 for r in milk_records]
-        band = milk_band(age_months) if is_toddler else None
-        if band and milk_amounts:
-            # 满 12 月龄（1 周岁）起判「每日奶量总量」，不判单次量
-            # （指南对 13–24 月龄只给 500ml/日，不给每次量与次数）
-            # 档位与阈值一律走 milk_band(age)：25 月龄以上是学龄前宝塔的 350~500ml，
-            # 6 岁起是学龄儿童宝塔的「至少 300g」—— 不再是同一个 500ml。
+        # 近 7 天「奶类但未记量」的次数（典型是母乳亲喂只记了时间和类型）：
+        # 这些不是 0ml。若忽略它，混合喂养/亲喂家庭会被直接判「奶量低于参考」。
+        unmeasured_milk_count = sum(
+            1 for r in feed_records if (r.get('amount') or 0) <= 0)
+        band = milk_band_for_age(age_months) if age_months is not None else None
+        custom_target = custom_milk_target_ml(baby)
+        if custom_target and milk_amounts:
+            _ct_total, _ct_days = _sum_by_active_day(
+                milk_records, lambda r: r.get('amount') or 0, _feed_day)
+            _ct_daily = _ct_total / _ct_days if _ct_days else 0.0
+            _ct_note = (f"（按 {_ct_days} 天有喝奶记录统计）"
+                        if 0 < _ct_days < 7 else "")
+            _ct_unm = (f"；另有 {unmeasured_milk_count} 次奶类/亲喂未记量，未计入，"
+                       "实际摄入可能更高；纯母乳按需哺喂，不按毫升数评估"
+                       if unmeasured_milk_count else "")
+            insights.append({
+                'type': 'info',
+                'title': '已设置自定义奶量目标',
+                'content': (f"近7天有 ml 记录的喂养平均每天约 {_ct_daily:.0f}ml{_ct_note}；"
+                            f"宝宝已设置自定义每日奶量目标 {custom_target:g}ml（通常来自医生或"
+                            f"临床营养师方案），本分析不按标准月龄参考区间判高低，"
+                            f"请按医生方案执行{_ct_unm}。仅作记录参考，不构成医疗建议。")
+            })
+        elif custom_target and unmeasured_milk_count > 0:
+            insights.append({
+                'type': 'info',
+                'title': '已设置自定义奶量目标',
+                'content': (f"近7天有 {unmeasured_milk_count} 次奶类/亲喂未记量，无法换算 ml 总量；"
+                            f"宝宝已设置自定义每日奶量目标 {custom_target:g}ml（通常来自医生或"
+                            "临床营养师方案），请按医生方案执行，并尽量补记瓶喂的 ml 便于观察。")
+            })
+        elif band and milk_amounts:
+            # 1 月龄起统一判「每日奶量总量」，不再判单次量；档位与阈值一律走
+            # milk_band_for_age(age)：
+            #   1–11 月龄 → INFANT_MILK_BANDS（2024 评估指南关键月龄 + 相邻月龄衔接）
+            #   12–17 / 18–24 月龄 → 2024 评估指南；2–5 岁 350~500ml；6 岁起「至少 300g」。
             #
             # ⚠ 分母必须是「有喝奶记录的天数」，不能用 feed_days。
             # feed_days 数的是**所有**喂养记录的日子：只记了三餐、没记奶的那几天
@@ -1200,19 +1317,55 @@ def analyze_feeding(baby, feeding_records, diaper_records=None,
             milk_note = (f"（按 {milk_days} 天有喝奶记录统计）"
                          if 0 < milk_days < 7 else "")
             if daily_milk < band['low']:
-                tail = "（母乳、配方奶都可以）。" if int(age_months) <= 24 else "（奶及奶制品都算）。"
-                insights.append({
-                    'type': 'warning',
-                    'title': '每日奶量偏少',
-                    'content': (f"近7天平均每天喝奶约 {daily_milk:.0f}ml{milk_note}，"
-                                f"{band['label']}建议每天{band['ref_text']}" + tail)
-                })
+                if unmeasured_milk_count > 0:
+                    insights.append({
+                        'type': 'info',
+                        'title': '奶量记录不完整',
+                        'content': (f"近7天有 ml 记录的喂养平均每天约 {daily_milk:.0f}ml{milk_note}，"
+                                    f"低于{band['label']}参考区间：{milk_ref_phrase(band)}；"
+                                    f"但另有 {unmeasured_milk_count} 次奶类/亲喂未记量，"
+                                    "实际摄入可能高于该数值。纯母乳按需哺喂，不按毫升数评估；"
+                                    "仅作记录参考，不构成医疗建议，如担心可咨询儿科医生。")
+                    })
+                else:
+                    tail = "（母乳、配方奶都可以）" if int(age_months) <= 24 else "（奶及奶制品都算）"
+                    insights.append({
+                        'type': 'info',
+                        'title': '奶量低于参考',
+                        'content': (f"近7天平均每天喝奶约 {daily_milk:.0f}ml{milk_note}，"
+                                    f"低于{band['label']}参考区间：{milk_ref_phrase(band)}{tail}。"
+                                    "仅作记录参考，不构成医疗建议；如体重增长、尿量或精神状态异常，"
+                                    "请咨询儿科医生。")
+                    })
             elif band['high'] is not None and daily_milk > band['high']:
+                if unmeasured_milk_count > 0:
+                    insights.append({
+                        'type': 'info',
+                        'title': '奶量记录不完整',
+                        'content': (f"近7天有 ml 记录的喂养平均每天约 {daily_milk:.0f}ml{milk_note}，"
+                                    f"已高于{band['label']}参考上限：{milk_ref_phrase(band)}；"
+                                    f"另有 {unmeasured_milk_count} 次奶类/亲喂未记量，实际摄入可能更高。"
+                                    "可结合宝宝饱足信号按需调整；仅作记录参考，不构成医疗建议。")
+                    })
+                else:
+                    insights.append({
+                        'type': 'info',
+                        'title': '奶量高于参考',
+                        'content': (f"近7天平均每天喝奶约 {daily_milk:.0f}ml{milk_note}，"
+                                    f"高于{band['label']}参考区间：{milk_ref_phrase(band)}。"
+                                    "注意搭配正餐；仅作记录参考，不构成医疗建议。")
+                    })
+            elif unmeasured_milk_count > 0 and band['high'] is not None:
+                # 已记 ml 落在参考区间内，但还有未记量亲喂：实际摄入可能更高，
+                # 不能仅凭已记 ml 断言「完全在区间内」。
                 insights.append({
                     'type': 'info',
-                    'title': '每日奶量偏多',
-                    'content': (f"近7天平均每天喝奶约 {daily_milk:.0f}ml{milk_note}，"
-                                f"高于 {band['label']}的{band['ref_text']}。奶量过多会影响正餐，注意搭配。")
+                    'title': '奶量记录不完整',
+                    'content': (f"近7天有 ml 记录的喂养平均每天约 {daily_milk:.0f}ml{milk_note}，"
+                                f"已记部分在{band['label']}参考区间内：{milk_ref_phrase(band)}；"
+                                f"另有 {unmeasured_milk_count} 次奶类/亲喂未记量，实际摄入可能更高，"
+                                "不能仅凭已记 ml 判断是否完全在区间内。"
+                                "纯母乳按需哺喂，不按毫升数评估；仅作记录参考，不构成医疗建议。")
                 })
         elif milk_amounts and age_months is not None and 0 <= age_months < 1:
             # 0 月龄不判「单次量偏少」：这个月里正常单次量从第 1 天 8ml 长到满月 100ml，
@@ -1223,30 +1376,42 @@ def analyze_feeding(baby, feeding_records, diaper_records=None,
             _milk_total, _milk_days = _sum_by_active_day(
                 milk_records, lambda r: r.get('amount') or 0, _feed_day)
             _daily = _milk_total / _milk_days if _milk_days else 0.0
+            _unm_nb = (f"；另有 {unmeasured_milk_count} 次奶类/亲喂未记量，实际摄入可能更高"
+                       if unmeasured_milk_count else "")
             if _nb_total:
                 insights.append({
                     'type': 'info',
                     'title': '新生儿奶量参考',
                     'content': (f'近7天日均喝奶约 {_daily:.0f}ml；出生第 {day_of_life(_nb_days)} 天参考约 '
-                                f'{_nb_total:.0f}ml/日（按出生天数递进）。这个阶段以按需喂养为主，'
+                                f'{_nb_total:.0f}ml/日（按出生天数递进）{_unm_nb}。这个阶段以按需喂养为主，'
                                 '看尿量（每天 6 片以上湿尿布）和精神状态比看毫升数更可靠。')
                 })
             else:
                 insights.append({
                     'type': 'info',
                     'title': '新生儿奶量参考',
-                    'content': (f'近7天日均喝奶约 {_daily:.0f}ml。这个阶段以按需喂养为主，'
+                    'content': (f'近7天日均喝奶约 {_daily:.0f}ml{_unm_nb}。这个阶段以按需喂养为主，'
                                 '看尿量和精神状态比看毫升数更可靠。')
                 })
-        elif milk_amounts:
-            avg_amount = sum(milk_amounts) / len(milk_amounts)
-            suggested_amount = guide[0]
-            if avg_amount < suggested_amount * 0.7:
-                insights.append({
-                    'type': 'warning',
-                    'title': '单次奶量偏少',
-                    'content': f'平均每次 {avg_amount:.0f}ml，建议 {suggested_amount}ml。注意观察宝宝是否吃饱。'
-                })
+        elif age_months is not None and 0 <= age_months < 1 and unmeasured_milk_count > 0:
+            insights.append({
+                'type': 'info',
+                'title': '未记量亲喂，暂不按毫升评估',
+                'content': (f'近7天有 {unmeasured_milk_count} 次奶类/亲喂未记量，无法换算成 ml 总量。'
+                            '出生首月以按需喂养为主，看尿量（每天 6 片以上湿尿布）和精神状态'
+                            '比看毫升数更可靠；若为混合喂养，可补记瓶喂的 ml。')
+            })
+        elif band and unmeasured_milk_count > 0:
+            # 只有未记量的奶类/亲喂（典型是纯母乳亲喂）：不按毫升数硬判，
+            # 明确说明无法换算 ml、按需哺喂即可。
+            insights.append({
+                'type': 'info',
+                'title': '未记量亲喂，暂不按毫升评估',
+                'content': (f'近7天有 {unmeasured_milk_count} 次奶类/亲喂未记量，'
+                            '无法换算成 ml 总量。纯母乳喂养按需哺喂，不按毫升数评估；'
+                            '若为混合喂养，可补记瓶喂的 ml，便于对照参考区间。'
+                            '请结合尿量、精神状态和体重增长观察。')
+            })
 
     return insights
 
@@ -1289,15 +1454,15 @@ def analyze_sleep(baby, sleep_records):
         return insights
 
     # 近7天统计（按睡眠日 wake-day：整觉归醒来日，与 sleep_utils 同口径）
-    week_ago = (datetime.datetime.now() - datetime.timedelta(days=7)).strftime('%Y-%m-%d')
+    # 窗口 = 含今天在内往前 7 个睡眠日、不含明天（旧写法 now-7 天实际是 8 个自然日，
+    # 还把误填成未来醒来的记录也算了进来）。
+    week_ago, tomorrow = sleep_window(7)
 
     _wake_day = _sleep_wake_day
 
-    recent = [r for r in sleep_records if _wake_day(r) >= week_ago]
+    recent = [r for r in sleep_records if week_ago <= _wake_day(r) < tomorrow]
 
     if recent:
-        from sleep_utils import sleep_judge_band
-
         total_minutes, days_with_data = _sum_by_active_day(
             recent, lambda r: r.get('duration_minutes', 0) or 0, _wake_day)
         daily_avg = total_minutes / days_with_data / 60 if days_with_data else 0.0
@@ -1312,14 +1477,34 @@ def analyze_sleep(baby, sleep_records):
         # 数据已经写着「3-5 岁 10-13 小时」、成长页关联卡也已经按 AASM 判定。
         # 不是「不判」，是漏报；AASM 既然有这一档，就该按它判。
         band = sleep_judge_band(age_months)
+        sample = f"（按 {days_with_data} 天有记录的天数统计）"
+        if not (baby or {}).get('birthday'):
+            # 生日缺失时 get_age_months 返回 0，不能把「没填生日」的宝宝当 0 月龄新生儿去套文案；
+            # 只报统计值，不做判定。
+            insights.append({
+                'type': 'info',
+                'title': '睡眠记录已统计',
+                'content': f'近7天平均每天睡眠 {daily_avg:.1f} 小时{sample}。'
+                           '填写宝宝生日后可按月龄给出睡眠参考；每个宝宝睡眠需求不同，只要精神状态好就无需担心。'
+            })
+            return insights
+        if not sleep_judgment_applicable(age_months):
+            # 0–3 月龄：AASM 2016 不对 4 月龄以下给推荐时长；睡眠页达标卡、成长页关联卡
+            # 都已按「不判定」走，AI 洞察不能再报「睡眠不足 / 睡眠正常」。
+            insights.append({
+                'type': 'info',
+                'title': '0–3 月龄睡眠不做达标判定',
+                'content': f'近7天平均每天睡眠 {daily_avg:.1f} 小时{sample}。0–3 月龄睡眠个体差异极大，'
+                           '不做达标判定；请以吃奶量、尿量、精神状态和体重增长为观察重点。'
+            })
+            return insights
         if not band:
-            # 月龄算不出（生日为空）或超出所有指南覆盖（>215 月龄）→ 没有可判区间，
+            # 月龄超出所有指南覆盖（>215 月龄）→ 没有可判区间，
             # 宁可不判，也不拿周岁后的旧手写值当标准。
             return insights
         low_h, high_h = float(band[0]), float(band[1])
         ref_text = f"{low_h:g}-{high_h:g} 小时"
 
-        sample = f"（按 {days_with_data} 天有记录的天数统计）"
         if daily_avg < low_h:
             insights.append({
                 'type': 'warning',
@@ -1613,6 +1798,8 @@ def _get_baby_context(db, baby_id):
             'birthday': baby.get('birthday', ''),
             'gender': baby.get('gender') or 'other',
         }
+        if baby.get('custom_milk_target') not in (None, '', 0):
+            context['custom_milk_target'] = baby.get('custom_milk_target')
         if baby.get('due_date'):
             context['due_date'] = baby['due_date']
         if growth:
@@ -1687,10 +1874,12 @@ def _answer_height(question, db, baby_id, baby_context=None):
 def _answer_feeding(question, db, baby_id, baby_context=None):
     """回答喂养相关问题（结合月龄建议 + 近7天真实记录）"""
     age_months = (baby_context or {}).get('age_months')
-    # 满 12 月龄（1 周岁）起走按月龄分档的奶量口径（milk_band），与 analyze_feeding、
-    # analytics 奶量卡同一个函数；≤11 月龄才用逐月档。
-    guide = FEEDING_GUIDELINES.get(int(age_months)) if age_months is not None and age_months <= 11 else None
-    band = milk_band(age_months) if (age_months is not None and age_months > 11) else None
+    # 1 月龄起统一用奶量参考档：1–11 月龄走 INFANT_MILK_BANDS（2024 评估指南
+    # 关键月龄 + 相邻月龄衔接），≥12 月龄走 MILK_BANDS；与首页奶量卡、
+    # analyze_feeding、成长关联统计同一入口，回答只给每日总量参考，不再给
+    # 「每次必须 Xml × 每天 N 次」这种与首页参考区间打架的处方口径。
+    band = milk_band_for_age(age_months) if age_months is not None else None
+    custom_target = custom_milk_target_ml(baby_context)
 
     # 0 月龄（出生 0~30 天）按月龄取档必然错：这个月里每日总量从 60ml 长到 800ml，
     # 任何固定值都会在某一段偏多、另一段偏少（详见 NEWBORN_DAILY_ML 注释）。
@@ -1702,7 +1891,13 @@ def _answer_feeding(question, db, baby_id, baby_context=None):
         newborn_total = newborn_daily_ml(newborn_days)
 
     lines = []
-    if newborn_total is not None:
+    if custom_target:
+        _age_txt = f"（{age_months}月龄）" if age_months is not None else ""
+        lines.append(f"[喂养] 喂养建议{_age_txt}：")
+        lines.append(f"宝宝已设置自定义每日奶量目标 {custom_target:g}ml/日"
+                     "（通常来自医生或临床营养师方案）；以下不按标准月龄参考区间判高低，"
+                     "请按医生方案执行")
+    elif newborn_total is not None:
         lines.append(f"[喂养] 喂养建议（出生第 {day_of_life(newborn_days)} 天）：")
         lines.append(f"每天总奶量参考约 {newborn_total:.0f}ml（出生当天约 60ml、第 3~4 天约 420ml、"
                      f"约 1 周 600ml、满 2 周 700ml、满月约 800ml，按需递增）")
@@ -1712,17 +1907,19 @@ def _answer_feeding(question, db, baby_id, baby_context=None):
         lines.append("[喂养] 喂养建议（出生首月）：")
         lines.append("每天总奶量从第 1 天约 60ml 逐步长到满月约 800ml（出生天数递进），"
                      "按需喂养、每天 8~12 次，不按固定毫升硬灌")
-    elif guide:
+    elif band and int(age_months) <= 11:
         lines.append(f"[喂养] 喂养建议（{age_months}月龄）：")
-        lines.append(f"建议每次奶量约 {guide[0]}ml，每天 {guide[1]} 次（{guide[2]}）")
+        lines.append(f"{band['label']}：{milk_ref_phrase(band)}（{band['source']}）")
+        lines.append("每个宝宝的单次奶量和喂养次数差异较大，建议按需喂养，"
+                     "结合尿量、精神状态和生长情况观察；纯母乳喂养按需哺喂，不按毫升数评估")
     elif band:
         lines.append(f"[喂养] 喂养建议（{age_months}月龄）：")
         if int(age_months) <= 24:
-            lines.append(f"{band['label']}：以一日三餐家庭饮食为主，每天奶量{band['ref_text']}"
-                         "（母乳、配方奶都可以继续）")
+            lines.append(f"{band['label']}：以一日三餐家庭饮食为主，"
+                         f"{milk_ref_phrase(band)}（母乳、配方奶都可以继续）")
         else:
             lines.append(f"{band['label']}：以一日三餐为主、每天 1~2 次加餐，"
-                         f"每天奶量{band['ref_text']}（奶及奶制品都算）")
+                         f"{milk_ref_phrase(band)}（奶及奶制品都算）")
     else:
         lines.append("[喂养] 喂养建议：")
 
@@ -1746,23 +1943,52 @@ def _answer_feeding(question, db, baby_id, baby_context=None):
                                 if (r.get('amount') or 0) > 0
                                 and (r.get('feeding_type') or '') in MILK_FEEDING_TYPES]
                 milk_amounts = [r.get('amount') or 0 for r in milk_records]
-                if milk_amounts and age_months is not None and int(age_months) >= 12:
-                    # 满 1 岁看的是「每天喝多少」，不是「每次喝多少」；分母数有喝奶记录的天数
+                unmeasured_milk_count = sum(
+                    1 for r in records
+                    if (r.get('feeding_type') or '') in MILK_FEEDING_TYPES
+                    and (r.get('amount') or 0) <= 0)
+                if milk_amounts and custom_target:
                     milk_total, milk_days = _sum_by_active_day(
                         milk_records, lambda r: r.get('amount') or 0, _feed_day)
                     per_day = milk_total / milk_days if milk_days else 0
                     milk_note = (f"（按 {milk_days} 天有喝奶记录统计）"
                                  if 0 < milk_days < 7 else "")
-                    _mb = milk_band(age_months)
                     lines.append(f"近7天日均喝奶约 {per_day:.0f}ml{milk_note}"
-                                 f"（{_mb['label']}建议每天奶量{_mb['ref_text']}）")
+                                 f"（自定义目标 {custom_target:g}ml/日，按医生方案执行）")
+                elif milk_amounts and age_months is not None and int(age_months) >= 1:
+                    # 1 月龄起看「每天喝多少」，不给单次量硬指标；分母数有喝奶记录的天数
+                    milk_total, milk_days = _sum_by_active_day(
+                        milk_records, lambda r: r.get('amount') or 0, _feed_day)
+                    per_day = milk_total / milk_days if milk_days else 0
+                    milk_note = (f"（按 {milk_days} 天有喝奶记录统计）"
+                                 if 0 < milk_days < 7 else "")
+                    _mb = milk_band_for_age(age_months)
+                    if _mb:
+                        lines.append(f"近7天日均喝奶约 {per_day:.0f}ml{milk_note}"
+                                     f"（{_mb['label']}{milk_ref_phrase(_mb)}）")
+                    else:
+                        lines.append(f"近7天日均喝奶约 {per_day:.0f}ml{milk_note}")
+                elif milk_amounts and newborn_total is not None:
+                    milk_total, milk_days = _sum_by_active_day(
+                        milk_records, lambda r: r.get('amount') or 0, _feed_day)
+                    per_day = milk_total / milk_days if milk_days else 0
+                    milk_note = (f"（按 {milk_days} 天有喝奶记录统计）"
+                                 if 0 < milk_days < 7 else "")
+                    lines.append(f"近7天日均喝奶约 {per_day:.0f}ml{milk_note}"
+                                 f"（出生第 {day_of_life(newborn_days)} 天参考约 {newborn_total:.0f}ml/日）")
                 elif milk_amounts:
                     avg_amount = sum(milk_amounts) / len(milk_amounts)
-                    ref = (f"（每天约 {newborn_total:.0f}ml）" if newborn_total is not None
-                           else (f"（建议 {guide[0]}ml）" if guide else ""))
-                    lines.append(f"平均每次喝奶 {avg_amount:.0f}ml{ref}")
+                    lines.append(f"近7天平均每次喝奶 {avg_amount:.0f}ml（月龄未知，仅作记录展示）")
+                elif unmeasured_milk_count > 0:
+                    _ct_extra = (f"；宝宝自定义每日奶量目标 {custom_target:g}ml，"
+                                 "请按医生方案执行并补记瓶喂 ml" if custom_target else "")
+                    lines.append(f"近7天有 {unmeasured_milk_count} 次奶类/亲喂未记量，"
+                                 f"无法计算 ml 总量{_ct_extra}；纯母乳按需哺喂，不按毫升数评估")
                 else:
                     lines.append("近7天只有辅食记录，没有奶量记录")
+                if milk_amounts and unmeasured_milk_count > 0:
+                    lines.append(f"另有 {unmeasured_milk_count} 次奶类/亲喂未记量，未计入日均，"
+                                 "实际摄入可能更高")
                 lines.append(f"最近一次喂养：{str(records[0].get('start_time', ''))[:16]}")
             else:
                 lines.append("近7天暂无喂养记录，建议及时记录，便于分析喂养规律")
@@ -1773,16 +1999,22 @@ def _answer_feeding(question, db, baby_id, baby_context=None):
         # 收尾建议按年龄分层（feeding_tail）：对 ≥1 岁的孩子说「喂后拍嗝防吐奶」是错的口径。
         feeding_tail(age_months),
         "",
-        "[!] 如有喂养困难，建议咨询哺乳顾问或儿科医生。",
+        "[!] 以上为记录参考，不构成医疗建议；如有喂养困难、生长异常或持续拒奶，"
+        "请咨询儿科医生或临床营养师。",
     ]
     return "\n".join(lines)
 
 
 def _answer_sleep(question, db, baby_id, baby_context=None):
     """回答睡眠相关问题（结合月龄建议 + 近7天真实记录）"""
-    from sleep_utils import sleep_judge_band
+    from sleep_utils import sleep_judge_band, sleep_judgment_applicable, sleep_window
 
     age_months = (baby_context or {}).get('age_months')
+    # _get_baby_context 在生日缺失时也会给出 age_months=0（get_age_months 的约定），
+    # 但「没填生日」不等于「新生儿」：带 birthday 键且为空时按「月龄未知」处理，
+    # 不给 0–3 月龄文案也不套 14-17 小时区间。测试里只传 age_months 不传 birthday 的不受影响。
+    if baby_context is not None and 'birthday' in baby_context and not baby_context.get('birthday'):
+        age_months = None
     guide = SLEEP_GUIDELINES.get(int(age_months)) if age_months is not None and age_months <= 12 else None
     # 参考区间与出处一律由 sleep_utils.sleep_judge_band 给（0-59 月龄 WHO 2019、
     # 60-215 月龄 AASM 2016），与 AI 报告 analyze_sleep、睡眠页达标卡、成长页关联卡
@@ -1805,6 +2037,15 @@ def _answer_sleep(question, db, baby_id, baby_context=None):
     lines = []
     if age_months is None:
         lines.append("[睡眠] 睡眠建议：")
+    elif not sleep_judgment_applicable(age_months):
+        # 0–3 月龄：AASM 2016 不对 4 月龄以下给推荐时长，睡眠页达标卡、成长页关联卡、
+        # AI 洞察都按「不判定」走；问答也不能一边说不判定、一边写「建议总睡眠 14-17
+        # 小时/天」让家长拿它去对表焦虑。只给参考区间 + 观察重点。
+        lines.append(f"[睡眠] 睡眠建议（{age_months}月龄）：")
+        _ref_txt = f"（参考 {_band_text()}/天，{_prov_text()}）" if band else ""
+        lines.append(f"0–3 月龄睡眠个体差异极大，不做达标判定{_ref_txt}；"
+                     "请以吃奶量、尿量、精神状态和体重增长为观察重点")
+        lines.append("作息上按需喂养即可：新生儿清醒时间通常不超过 1–1.5 小时，出现揉眼、打哈欠、烦躁等困倦信号就安排哄睡")
     elif guide:
         lines.append(f"[睡眠] 睡眠建议（{age_months}月龄）：")
         if band:
@@ -1830,10 +2071,12 @@ def _answer_sleep(question, db, baby_id, baby_context=None):
 
     if db and baby_id:
         try:
-            week_ago = (datetime.datetime.now() - datetime.timedelta(days=7)).strftime('%Y-%m-%d')
+            # 近 7 个睡眠日（含今天、不含明天）：旧写法 now-7天 实际覆盖 8 个自然日，
+            # 且没有上界 —— 误填成未来醒来的记录也会被算进「近 7 天」。
+            week_ago, tomorrow = sleep_window(7)
             rows = db.execute(
-                f'SELECT * FROM sleep_records WHERE baby_id = ? AND {SLEEP_DAY_EXPR} >= ? ORDER BY start_time DESC',
-                (baby_id, week_ago)
+                f'SELECT * FROM sleep_records WHERE baby_id = ? AND {SLEEP_DAY_EXPR} >= ? AND {SLEEP_DAY_EXPR} < ? ORDER BY start_time DESC',
+                (baby_id, week_ago, tomorrow)
             ).fetchall()
             records = [dict(r) for r in rows]
             if records:
@@ -1842,8 +2085,10 @@ def _answer_sleep(question, db, baby_id, baby_context=None):
                 daily_hours = total_minutes / sleep_days / 60 if sleep_days else 0.0
                 days_note = f"，按 {sleep_days} 天有记录统计" if 0 < sleep_days < 7 else ""
                 summary = f"近7天共 {len(records)} 次睡眠记录，日均 {daily_hours:.1f} 小时{days_note}"
-                if band:
+                if band and sleep_judgment_applicable(age_months):
                     summary += f"（建议 {_band_text()}，{_prov_text()}）"
+                elif band:
+                    summary += f"（0–3 月龄不做达标判定，仅供参考 {_band_text()}/天）"
                 elif guide:
                     summary += f"（建议 {guide[0]} 小时）"
                 lines.append(summary)
@@ -2441,8 +2686,10 @@ def _answer_query_feeding(db, baby_id, baby_context=None):
         today_records = [r for r in records if str(r.get('start_time', ''))[:10] == today]
         # 🔴 文案写的是「总奶量 ml」，只能算按毫升记录的类型；
         #    solid 的 amount 是克，算进来会让 AI 拿着虚高的奶量下结论。
-        amounts = [r.get('amount') or 0 for r in records
-                   if (r.get('feeding_type') or '') in MILK_FEEDING_TYPES]
+        milk_rows = [r for r in records if (r.get('feeding_type') or '') in MILK_FEEDING_TYPES]
+        measured_milk = [r for r in milk_rows if (r.get('amount') or 0) > 0]
+        unmeasured_milk = len(milk_rows) - len(measured_milk)
+        amounts = [r.get('amount') or 0 for r in measured_milk]
         total = sum(amounts)
         avg = total / len(amounts) if amounts else 0
         # 日均的分母用「有记录的天数」：只记 2 天的宝宝按 /7 会被报成"吃得很少"
@@ -2452,7 +2699,13 @@ def _answer_query_feeding(db, baby_id, baby_context=None):
         lines = [f"[数据] {name}的喂养情况：", f"今天已喂养 {len(today_records)} 次",
                  f"近7天共 {len(records)} 次，日均 {_q_feed_total / _q_feed_days:.1f} 次{_q_note}" if _q_feed_days else f"近7天共 {len(records)} 次"]
         if total > 0:
-            lines.append(f"近7天总奶量约 {total:.0f}ml，平均每次 {avg:.0f}ml")
+            _unm_note = (f"；另有 {unmeasured_milk} 次奶类/亲喂未记量，未计入，实际摄入可能更高"
+                         if unmeasured_milk else "")
+            lines.append(f"近7天有 {len(amounts)} 次记了毫升数，合计约 {total:.0f}ml，"
+                         f"平均每次（已记量）约 {avg:.0f}ml{_unm_note}")
+        elif unmeasured_milk:
+            lines.append(f"近7天有 {unmeasured_milk} 次奶类/亲喂未记量，无法换算 ml 总量"
+                         "（纯母乳按需哺喂，不按毫升数评估）")
         lines.append("")
         lines.append("最近记录：")
         for r in records[:5]:
@@ -2471,11 +2724,14 @@ def _answer_query_sleep(db, baby_id, baby_context=None):
     if not db or not baby_id:
         return "请先在应用中添加宝宝并选择宝宝，我就能帮你查询睡眠记录了。"
     try:
+        from sleep_utils import sleep_window
+
         name = (baby_context or {}).get('name', '宝宝')
-        week_ago = (datetime.datetime.now() - datetime.timedelta(days=7)).strftime('%Y-%m-%d')
+        # 近 7 个睡眠日（含今天、不含明天），与 _answer_sleep / analyze_sleep 同窗口
+        week_ago, tomorrow = sleep_window(7)
         rows = db.execute(
-            f'SELECT * FROM sleep_records WHERE baby_id = ? AND {SLEEP_DAY_EXPR} >= ? ORDER BY start_time DESC LIMIT 50',
-            (baby_id, week_ago)
+            f'SELECT * FROM sleep_records WHERE baby_id = ? AND {SLEEP_DAY_EXPR} >= ? AND {SLEEP_DAY_EXPR} < ? ORDER BY start_time DESC LIMIT 50',
+            (baby_id, week_ago, tomorrow)
         ).fetchall()
         records = [dict(r) for r in rows]
         if not records:
@@ -4543,17 +4799,28 @@ def _generate_period_report(db, baby_id, days, period_name):
 
     # === 睡眠数据 ===
     # 日归属 wake-day：整觉归醒来日；SQL 同 sleep_utils.SLEEP_DAY_EXPR
+    # 加明天上界：误填成未来醒来的记录不能算进本期报告。
+    _tomorrow_str = (today + datetime.timedelta(days=1)).strftime('%Y-%m-%d')
     sleep_period = db.execute(
         f"""SELECT * FROM sleep_records WHERE baby_id = ?
-           AND {SLEEP_DAY_EXPR} >= ? ORDER BY start_time""",
-        (baby_id, start_str)
+           AND {SLEEP_DAY_EXPR} >= ? AND {SLEEP_DAY_EXPR} < ? ORDER BY start_time""",
+        (baby_id, start_str, _tomorrow_str)
     ).fetchall()
     sleep_list = [dict(r) for r in sleep_period]
 
     sleep_stats = None
     if sleep_list:
         total_minutes = sum(r.get('duration_minutes', 0) or 0 for r in sleep_list)
-        daily_avg_hours = round(total_minutes / days / 60, 1)
+        # 日均分母 = 有睡眠记录的天数，不是窗口天数（与睡眠页达标卡 / BISQ / 对话
+        # 「近7天日均」同一口径）。只记了 2 天、每天实睡 13 小时的周报，除以 7
+        # 会写成「日均睡眠 3.7 小时」，把记录覆盖率说成睡眠不足。
+        _sleep_day_totals = {}
+        for r in sleep_list:
+            _d = _sleep_wake_day(r)
+            if _d:
+                _sleep_day_totals[_d] = _sleep_day_totals.get(_d, 0) + (r.get('duration_minutes') or 0)
+        sleep_days_with_data = sum(1 for v in _sleep_day_totals.values() if v > 0)
+        daily_avg_hours = round(total_minutes / sleep_days_with_data / 60, 1) if sleep_days_with_data else 0.0
         avg_quality = None
         qualities = [r.get('sleep_quality') for r in sleep_list if r.get('sleep_quality')]
         if qualities:
@@ -4564,6 +4831,8 @@ def _generate_period_report(db, baby_id, days, period_name):
         sleep_stats = {
             'total_records': len(sleep_list),
             'daily_avg_hours': daily_avg_hours,
+            'days_with_data': sleep_days_with_data,
+            'window_days': days,
             'avg_quality': avg_quality,
         }
 
@@ -4629,7 +4898,9 @@ def _generate_report_summary(baby, age_months, growth, feeding, sleep, period_na
 
     # 睡眠总结
     if sleep:
-        parts.append(f"日均睡眠 {sleep['daily_avg_hours']} 小时，平均质量 {sleep['avg_quality'] or '未知'}。")
+        _dd = sleep.get('days_with_data')
+        _cov = f"（按 {_dd} 天有记录统计）" if _dd and sleep.get('window_days') and _dd < sleep['window_days'] else ""
+        parts.append(f"日均睡眠 {sleep['daily_avg_hours']} 小时{_cov}，平均质量 {sleep['avg_quality'] or '未知'}。")
     else:
         parts.append(f"本{period_name}暂无睡眠记录。")
 

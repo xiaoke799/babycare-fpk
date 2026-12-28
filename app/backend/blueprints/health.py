@@ -14,7 +14,8 @@ import sqlite3
 from flask import Blueprint, request, jsonify
 
 from utils import get_db, row_to_dict, rows_to_list, json_body, normalize_author
-from validators import (validate_datetime, validate_date, validate_text_length,
+from notifier.event_outbox import emit_record_event
+from validators import (validate_datetime, validate_record_time, validate_date, validate_text_length,
                         validate_enum, validate_duration, as_text, as_flag,
                         NOTE_MAX_LENGTH, NAME_MAX_LENGTH)
 import vaccine_utils
@@ -68,10 +69,13 @@ def get_clinic_summary(baby_id):
         (baby_id, week_ago)
     ).fetchone()[0]
 
+    # 睡眠汇总用醒来日口径，并加明天上界：误填成未来醒来的记录不算进「近 7 天」
+    _sleep_tomorrow = (today + datetime.timedelta(days=1)).strftime('%Y-%m-%d')
     sleep_total = db.execute(
         'SELECT COALESCE(SUM(duration_minutes), 0) FROM sleep_records'
-        ' WHERE baby_id = ? AND date(COALESCE(end_time, start_time)) >= ?',
-        (baby_id, week_ago)
+        ' WHERE baby_id = ? AND date(COALESCE(end_time, start_time)) >= ?'
+        ' AND date(COALESCE(end_time, start_time)) < ?',
+        (baby_id, week_ago, _sleep_tomorrow)
     ).fetchone()[0]
 
     diaper_count = db.execute(
@@ -238,7 +242,7 @@ def add_temperature(baby_id):
     # 于是 ORDER BY measure_time 时同一天记录被排到半天之后（'T'(0x54) > ' '(0x20)），
     # 按日期区间查也会漏掉整行 —— 上面给 AI 的摘要里不得不用 replace(...,'T',' ') 绕开。
     # 这里从写入端收口，以后不必再绕。
-    ok, measure_time, terr = validate_datetime(data.get('measure_time'), '测量时间', default_now=True)
+    ok, measure_time, terr = validate_record_time(data.get('measure_time'), '测量时间', default_now=True)
     if not ok:
         return jsonify({'success': False, 'message': terr}), 400
 
@@ -254,12 +258,13 @@ def add_temperature(baby_id):
     except (ValueError, TypeError, sqlite3.Error):
         age_days = None
 
-    db.execute(
+    cur = db.execute(
         '''INSERT INTO temperature_records (baby_id, temperature, measure_time, measure_method, is_fever, note, author)
            VALUES (?, ?, ?, ?, ?, ?, ?)''',
         (baby_id, temp, measure_time, method, is_fever, note or '', normalize_author(data))
     )
     db.commit()
+    emit_record_event("temperature_records", cur.lastrowid)
 
     msg = '体温记录已保存'
     level = classify_fever(temp)
@@ -330,7 +335,7 @@ def update_temperature(baby_id, temp_id):
     threshold = FEVER_THRESHOLDS.get(method, FEVER_THRESHOLDS['ear'])
     is_fever = 1 if temp >= threshold else 0
 
-    ok, measure_time, terr = validate_datetime(data.get('measure_time'), '测量时间', default_now=True)
+    ok, measure_time, terr = validate_record_time(data.get('measure_time'), '测量时间', default_now=True)
     if not ok:
         return jsonify({'success': False, 'message': terr}), 400
 
@@ -395,7 +400,7 @@ def add_medication(baby_id):
     if not ok:
         return jsonify({'success': False, 'message': err}), 400
 
-    ok, measure_time, terr = validate_datetime(data.get('measure_time'), '用药时间', default_now=True)
+    ok, measure_time, terr = validate_record_time(data.get('measure_time'), '用药时间', default_now=True)
     if not ok:
         return jsonify({'success': False, 'message': terr}), 400
 
@@ -409,13 +414,14 @@ def add_medication(baby_id):
             return jsonify({'success': False, 'message': '用药时间与间隔超出可计算范围'}), 400
 
     db = get_db()
-    db.execute(
+    cur = db.execute(
         '''INSERT INTO medication_records (baby_id, medication_name, dosage, dosage_unit, measure_time, next_dose_interval, next_dose_time, note)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?)''',
         (baby_id, med_name, dosage or '', dosage_unit or 'mg',
          measure_time, interval, next_dose_time, med_note or '')
     )
     db.commit()
+    emit_record_event("medication_records", cur.lastrowid)
     return jsonify({'success': True, 'message': '用药记录已保存', 'next_dose_time': next_dose_time})
 
 
@@ -461,10 +467,10 @@ def _parse_tummytime_payload(data):
     # 以前 start/end 是先把原值存下来、算时长时才 strptime('%Y-%m-%d %H:%M:%S') 解析：
     # 前端给 '2026-09-16T14:30' 时解析失败 ⇒ 整条记不了（报「日期格式错误」）；
     # 而用户不填时长就会走到这条分支，等于「填了开始和结束时间反而保存不了」。
-    ok, start, serr = validate_datetime(start, '开始时间')
+    ok, start, serr = validate_record_time(start, '开始时间')
     if not ok:
         return None, serr
-    ok, end, eerr = validate_datetime(end, '结束时间')
+    ok, end, eerr = validate_record_time(end, '结束时间')
     if not ok:
         return None, eerr
 
@@ -522,13 +528,14 @@ def add_tummytime_record(baby_id):
         return jsonify({'success': False, 'message': err}), 400
 
     db = get_db()
-    db.execute(
+    cur = db.execute(
         '''INSERT INTO tummy_time_records (baby_id, start_time, end_time, duration_minutes, milestone, note)
            VALUES (?, ?, ?, ?, ?, ?)''',
         (baby_id, payload['start_time'], payload['end_time'],
          payload['duration_minutes'], payload['milestone'], payload['note'])
     )
     db.commit()
+    emit_record_event("tummy_time_records", cur.lastrowid)
     return jsonify({'success': True, 'message': '趴睡训练已记录'})
 
 

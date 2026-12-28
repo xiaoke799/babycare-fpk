@@ -19,7 +19,7 @@ WHO_DB_PATH = os.environ.get("BABYCARE_WHO_DB_PATH", os.path.join(BASE_DIR, "who
 
 # ==================== 应用信息 ====================
 
-def _read_manifest_version():
+def _read_manifest_version(base_dir=None, apps_dir="/var/apps"):
     """从包根 manifest 读 version —— **唯一真值来源**。
 
     ⚠ 别再写死一个版本字符串：以前这里硬编码 "0.0.1"、manifest 写 "0.0.2"，
@@ -28,11 +28,16 @@ def _read_manifest_version():
     现在改成运行时读 manifest：官方件与源码树都读得到，不再有第二份事实。
     读不到（权限/路径异常）才退回空串，并且**不假装是某个真实版本号**。
 
-    两种布局都要覆盖（从 backend/ 往上找，最多 3 层）：
-      · 源码树：<root>/manifest          （backend 在 <root>/app/backend）
-      · 已安装：<app>/manifest            （backend 与 app.tgz 解出来的目录同级）
+    三种布局都要覆盖：
+      · 源码树：<root>/manifest          （backend 在 <root>/app/backend，从 backend 往上找 3 层）
+      · 便携解包：<app>/manifest          （backend 与 app.tgz 解出来的目录同级）
+      · fnOS 应用中心安装：代码在 /vol1/@appcenter/<pkg>/backend，
+        而 manifest 在 /var/apps/<pkg>/manifest（与 target 符号链接同级）。
+        ⚠ 2026-12-19 真机复测：只沿代码所在路径往上找，真机上永远找不到 manifest，
+        关于页一直显示「版本 —」。这里按包名 + target 符号链接反查补齐。
     """
-    start = os.path.dirname(BASE_DIR)
+    base = os.path.abspath(base_dir or BASE_DIR)
+    start = os.path.dirname(base)
     candidates = []
     cur = start
     for _ in range(3):
@@ -42,13 +47,29 @@ def _read_manifest_version():
         if parent == cur:
             break
         cur = parent
+    app_root = os.path.realpath(start)
+    pkg_name = os.path.basename(app_root)
+    if pkg_name:
+        candidates.append(os.path.join(apps_dir, pkg_name, "manifest"))
+    try:
+        for entry in sorted(os.listdir(apps_dir)):
+            base_app = os.path.join(apps_dir, entry)
+            if os.path.realpath(os.path.join(base_app, "target")) == app_root:
+                candidates.append(os.path.join(base_app, "manifest"))
+    except OSError:
+        pass
     for candidate in candidates:
         try:
             with open(candidate, "r", encoding="utf-8", errors="replace") as fh:
                 for line in fh:
                     line = line.strip()
-                    if line.startswith("version="):
-                        v = line.split("=", 1)[1].strip()
+                    # fnpack / 应用中心写出的 manifest 是 `version = 0.0.10`（等号两侧有空格），
+                    # 不能再只认 `version=` 前缀，否则真机上照样读不到。
+                    if "=" not in line:
+                        continue
+                    k, _, v = line.partition("=")
+                    if k.strip() == "version":
+                        v = v.strip()
                         if v:
                             return v
         except OSError:

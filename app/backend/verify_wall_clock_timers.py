@@ -132,6 +132,9 @@ else:
         extract_function(js, 'pauseTummyTimer'),
         extract_function(js, 'stopTummyTimer'),
         extract_function(js, 'updateTummyTimerDisplay'),
+        # 显示函数现在收尾会调按钮态同步（开始/暂停/保存/清零四键亮灭），
+        # 少抽这一个函数，Node 里跑起来就是 ReferenceError
+        extract_function(js, 'updateTummyControls'),
     ])
     sounds_code = '\n'.join([
         extract_function(js, 'syncSoundsTimer'),
@@ -158,8 +161,14 @@ const els = {};
 const docHandlers = {};
 function makeEl(id) {
   const el = {
-    id: id, style: {}, textContent: '', innerHTML: '', value: '', disabled: false,
+    id: id, style: {}, textContent: '', value: '', disabled: false,
     parentElement: null,
+    _html: '',
+    get innerHTML() { return this._html; },
+    set innerHTML(v) {
+      this._html = String(v == null ? '' : v);
+      this.textContent = this._html.replace(/<[^>]*>/g, '');
+    },
     classList: { add() {}, remove() {}, contains() { return false; } },
     addEventListener() {}, scrollIntoView() {}, querySelector() { return null; },
     querySelectorAll() { return []; },
@@ -193,7 +202,7 @@ globalThis.setTimeout = (fn) => { fn(); return 1; };
 globalThis.escapeHtml = (s) => String(s);
 globalThis.toLocalStr = (d) => '2026-12-17 18:00:00';
 globalThis.nowLocalStr = () => '2026-12-17 18:10:00';
-globalThis.App = { currentBaby: null, tummyRecords: [] };
+globalThis.App = { currentBaby: 1, tummyRecords: [] };
 globalThis.showToast = Object.assign(function () {}, { success() {}, error() {} });
 let apiCalls = [];
 globalThis.api = function (url, opts) {
@@ -297,7 +306,8 @@ chk('烹饪：灭屏 70s 补到 70 秒', cookingModeState.seconds === 70, 'got '
 chk('烹饪：显示 01:10', el('cookingTimerDisplay').textContent === '01:10', el('cookingTimerDisplay').textContent);
 const box = makeEl('recipeModalBody');
 renderCookingModeView(box, ['第一步', '第二步']);
-chk('烹饪：切步骤重绘后显示当前计时 01:10', box.innerHTML.indexOf('01:10') >= 0, box.innerHTML.slice(0, 200));
+chk('烹饪：切步骤重绘后显示当前计时 01:10',
+    box.textContent.indexOf('01:10') >= 0, box.textContent.slice(0, 200));
 chk('烹饪：切步骤重绘后按钮仍是暂停计时', box.innerHTML.indexOf('暂停计时') >= 0, 'no button text');
 toggleCookingTimer();
 advance(20000);
@@ -316,6 +326,16 @@ wake();
 chk('睡眠：灭屏 62 分 05 秒后显示 01:02:05', el('sleepTimerDisplay').textContent === '01:02:05', el('sleepTimerDisplay').textContent);
 stopSleepTimer();
 chk('睡眠：停止后保存接口被调用', apiCalls.some(c => /\/api\/babies\/.*\/sleep$/.test(c.url)), JSON.stringify(apiCalls.map(c => c.url)));
+
+// 计时中切宝宝：睡眠记录必须落到开始那一刻的宝宝（1），不能落到切换后的（2）
+apiCalls = [];
+startSleepTimer();
+App.currentBaby = 2;
+stopSleepTimer();
+chk('睡眠：计时中切宝宝，记录仍记在开始时的宝宝名下',
+    apiCalls.some(c => /\/api\/babies\/1\/sleep$/.test(c.url)),
+    JSON.stringify(apiCalls.map(c => c.url)));
+App.currentBaby = 1;
 
 // ---- 8. 安抚音效定时关闭 ----
 soundsStopped = false;

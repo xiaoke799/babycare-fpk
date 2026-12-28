@@ -101,6 +101,53 @@ _EVENTS: dict[str, dict] = {
         "required": ("temperature",),
         "defaults": {"measure_method": "armpit", "note": "来自 webhook"},
     },
+    # 量身高体重（智能体重秤 / 手动自动化）：至少要有一个测量值（下面单独拦）
+    "growth": {
+        "table": "growth_records",
+        "time_col": "record_date",
+        "fields": {
+            "record_date": "record_date",
+            "height": "height",
+            "weight": "weight",
+            "head_circumference": "head_circumference",
+            "note": "note",
+        },
+        "required": (),
+        "defaults": {"note": "来自 webhook"},
+    },
+    # 用药：喂了什么药、多少，床头按钮 / 语音自动化最常见的健康类事件。
+    # ⚠ medication_records 表没有 author 列（历史表结构，HTTP 手填路径同样不写），
+    #   用 has_author=False 关掉通用路径的 author 注入，否则 INSERT 直接 500。
+    "medication": {
+        "table": "medication_records",
+        "time_col": "measure_time",
+        "has_author": False,
+        "fields": {
+            "medication_name": "medication_name",
+            "dosage": "dosage",
+            "dosage_unit": "dosage_unit",
+            "measure_time": "measure_time",
+            "note": "note",
+        },
+        "required": ("medication_name",),
+        "defaults": {"dosage_unit": "mg", "note": "来自 webhook"},
+    },
+    # 照护 / 早教：洗澡、喝水、补剂、早教打卡（16 项早教也在这个白名单里）
+    "care": {
+        "table": "care_events",
+        "time_col": "start_time",
+        "fields": {
+            "event_type": "event_type",
+            "start_time": "start_time",
+            "duration_minutes": "duration_minutes",
+            "amount": "amount",
+            "unit": "unit",
+            "substance": "substance",
+            "note": "note",
+        },
+        "required": ("event_type",),
+        "defaults": {"note": "来自 webhook"},
+    },
 }
 
 # 数值字段：范围钳制，避免写入离谱的值（体温 999 度不是记录，是脏数据）
@@ -108,6 +155,9 @@ _NUMERIC_LIMITS = {
     "amount": (0, 5000),
     "duration_minutes": (0, 24 * 60),
     "temperature": (30, 45),
+    "height": (20, 200),
+    "weight": (0.5, 50),
+    "head_circumference": (20, 60),
 }
 
 
@@ -233,8 +283,13 @@ def webhook_log():
         data = dict(data)
         data["measure_method"] = method
 
-    cols = {"baby_id": baby_id, "author": normalize_author({"author": data.get("author")})}
-    vals: list = [baby_id, cols["author"]]
+    cols = {"baby_id": baby_id}
+    vals: list = [baby_id]
+    # 个别历史表（medication_records）没有 author 列；通用路径默认带记录者，
+    # spec 可用 has_author=False 关掉
+    if spec.get("has_author", True):
+        cols["author"] = normalize_author({"author": data.get("author")})
+        vals.append(cols["author"])
     unknown = []
     for ext, col in spec["fields"].items():
         raw = data.get(ext, spec["defaults"].get(ext))
@@ -287,6 +342,34 @@ def webhook_log():
         cols["is_fever"] = _is_fever
         vals.append(_is_fever)
 
+    # 成长记录：至少要有一个测量值（量了什么记什么，全空没有意义）；
+    # 没带日期按今天记。类型校验放在通用必填检查之后，错误文案说清缺什么。
+    if spec["table"] == "growth_records":
+        if not any(data.get(k) not in (None, "") for k in ("height", "weight", "head_circumference")):
+            _log_attempt(event, baby_id, False, "缺少测量值", ip)
+            return jsonify({"success": False,
+                            "message": "height / weight / head_circumference 至少填一个"}), 400
+        if "record_date" not in cols:
+            cols["record_date"] = datetime.datetime.now().strftime("%Y-%m-%d")
+            vals.append(cols["record_date"])
+        # 身高体重都有时顺手算 BMI（与 HTTP 手填路径同口径：两位小数舍弃、保留 1 位）
+        if cols.get("height") and cols.get("weight"):
+            try:
+                cols["bmi"] = round(float(cols["weight"]) / (float(cols["height"]) / 100.0) ** 2, 1)
+                vals.append(cols["bmi"])
+            except (TypeError, ValueError, ZeroDivisionError):
+                pass
+
+    # 照护事件：类型必须在白名单里（洗澡 / 按摩 / 喝水 / 补剂 / 早教 16 项…）。
+    # 认不出的类型直接拒绝而不是放行 —— 放行了出站事件与报表筛选里全是野类型。
+    if spec["table"] == "care_events":
+        from validators import VALID_CARE_EVENT_TYPES
+        et = str(cols.get("event_type") or "").strip()
+        if et not in VALID_CARE_EVENT_TYPES:
+            _log_attempt(event, baby_id, False, f"未知照护类型 {et[:30]}", ip)
+            return jsonify({"success": False,
+                            "message": "event_type 必须是 " + " / ".join(sorted(VALID_CARE_EVENT_TYPES))}), 400
+
     col_names = ", ".join(cols)
     placeholders = ", ".join("?" * len(cols))
     try:
@@ -295,9 +378,13 @@ def webhook_log():
             tuple(vals))
         db.commit()
     except Exception as e:  # noqa: BLE001
-        logger.error("[Webhook] 写入 %s 失败：%s", spec["table"], e)
+        logger.error("[Webhook] 写入 %s 失败：%s", spec['table'], e)
         _log_attempt(event, baby_id, False, "写库失败", ip)
         return jsonify({"success": False, "message": "写入失败"}), 500
+
+    # 入站写成的记录同样是「一笔新记录」，出站事件照发（外部按按钮 → HA 也能收到回执）
+    from notifier.event_outbox import emit_record_event
+    emit_record_event(spec["table"], cur.lastrowid)
 
     _log_attempt(event, baby_id, True, f"记录 {cur.lastrowid}", ip)
     return jsonify({"success": True, "data": {"id": cur.lastrowid, "event": event}}), 201

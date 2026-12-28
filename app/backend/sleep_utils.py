@@ -13,8 +13,9 @@
 统计点分散在 sleep.py / analytics.py / ai_engine.py，口径必须只在这里定义。
 
 SQL 表达式：
-    SLEEP_DAY_EXPR = date(COALESCE(end_time, start_time))
-  - 有 end_time → 醒来日（wake-day）
+    SLEEP_END_EXPR = COALESCE(NULLIF(end_time, ''), start_time)
+    SLEEP_DAY_EXPR = date(SLEEP_END_EXPR)
+  - 有 end_time → 醒来日（wake-day）；end_time 为空串（老导入数据）也按缺省处理
   - 无 end_time（记录不完整）→ 退回入睡日，不凭空猜醒来日
 
 ⚠ 判据与实现分离：本文件只提供表达式与工具函数；
@@ -23,8 +24,14 @@ SQL 表达式：
 
 from __future__ import annotations
 
+import datetime
+
+# 「这条睡眠在什么时候结束」表达式：时间线 / 最近记录也用它做睡眠锚点，
+# 保证同一条跨夜整觉在列表、统计、时间线、首页回看里落在同一天。
+SLEEP_END_EXPR = "COALESCE(NULLIF(end_time, ''), start_time)"
+
 # 睡眠日 SQL 表达式：醒来日优先，缺 end_time 退回入睡日
-SLEEP_DAY_EXPR = "date(COALESCE(end_time, start_time))"
+SLEEP_DAY_EXPR = f"date({SLEEP_END_EXPR})"
 
 
 def sleep_day_where(day: str) -> tuple[str, tuple]:
@@ -44,6 +51,61 @@ def sleep_day_range_where(start_day: str, end_day: str, end_exclusive: bool = Tr
     if end_exclusive:
         return f"{SLEEP_DAY_EXPR} >= ? AND {SLEEP_DAY_EXPR} < ?", (start_day, end_day)
     return f"{SLEEP_DAY_EXPR} >= ? AND {SLEEP_DAY_EXPR} <= ?", (start_day, end_day)
+
+
+def sleep_window(days: int, today=None) -> tuple[str, str]:
+    """近 N 个睡眠日的日期窗口 `[start_day, end_day_exclusive)`。
+
+    「近 7 天」= 含今天在内往前数 7 个自然日（today-6 .. today），且**不含未来日期**。
+    旧写法 `today - days` 会多含一天（8 个自然日），不同消费方算出的「近 7 天」
+    起止还各不相同（AI 报告按 now-7 天、睡眠分析按 today-6 天），同一份记录
+    在不同页面结论可能对不上。日期范围筛选统一走这里。
+    """
+    if isinstance(today, str):
+        today = datetime.date.fromisoformat(today[:10])
+    elif isinstance(today, datetime.datetime):
+        today = today.date()
+    elif today is None:
+        today = datetime.date.today()
+    start = today - datetime.timedelta(days=max(int(days), 1) - 1)
+    end_exclusive = today + datetime.timedelta(days=1)
+    return start.isoformat(), end_exclusive.isoformat()
+
+
+def repair_legacy_sleep_duration(start_time, end_time, current_duration):
+    """启动时修复历史睡眠记录时长的纯函数：该写入的新分钟数，None 表示不动。
+
+    只处理两种「旧版本遗留」：
+      1. `duration_minutes < 0`：老版本直接 end-start 相减，同一天里写了
+         23:30→07:00 这种跨夜整觉就会得到负数。旧版就是按跨夜理解的，
+         这里仍 +1 天还原（结果须 ≤ 1440 分钟）。
+      2. `duration_minutes IS NULL` 且起止齐全、结束晚于开始：按起止补上（≤ 1440）。
+
+    ⚠ 绝不再把「起止倒挂（end <= start）」一律 +1 天：
+      - 缺时长 + 倒挂（如 18:50→18:45）是旧版白天填反的坏记录，以前启动时
+        会被这里补成 23 小时 55 分，等于把已经修掉的 bug 在重启时又写回库里。
+        现在不猜跨夜，保持原样，交给用户在编辑页改对时间（跨夜把结束日期选次日）。
+      - 相同时刻（0 分钟）或缺时长都不伪造时长。
+    """
+    if not start_time or not end_time:
+        return None
+    try:
+        s = datetime.datetime.strptime(str(start_time)[:19].replace("T", " "), "%Y-%m-%d %H:%M:%S")
+        e = datetime.datetime.strptime(str(end_time)[:19].replace("T", " "), "%Y-%m-%d %H:%M:%S")
+    except (ValueError, TypeError):
+        return None
+    delta = int((e - s).total_seconds() // 60)
+    if delta > 0:
+        return delta if delta <= 24 * 60 else None
+    # 以下 e <= s
+    try:
+        current = int(current_duration) if current_duration is not None else None
+    except (TypeError, ValueError):
+        current = None
+    if current is not None and current < 0 and delta < 0:
+        minutes = delta + 24 * 60
+        return minutes if 0 < minutes <= 24 * 60 else None
+    return None
 
 
 def sleep_day_from_row(row) -> str | None:
@@ -137,6 +199,24 @@ def sleep_judge_band(age_months):
             return (rng[0], rng[1], label)
     return None
 
+
+# 可以拿睡眠时长做「达标 / 偏少 / 偏多」判定的最小月龄。
+# AASM 2016 共识明确不对 4 月龄以下给推荐时长（正常变异范围太宽）；
+# 睡眠页达标卡（analytics._build_sleep_reference）据此对 0–3 月龄置 not_applicable。
+# 其它消费方（AI 报告、成长页关联卡、BISQ 筛查）必须用同一个开关：
+# 以前只有睡眠页不判定，AI 报告 / 成长关联仍按 WHO 14–17h 判「睡眠不足 / 偏少」，
+# 同一份 12 天宝宝的记录，一个页面说「不判定」、另一个页面说「偏少」。
+SLEEP_JUDGE_MIN_AGE_MONTHS = 4
+
+
+def sleep_judgment_applicable(age_months) -> bool:
+    """该月龄是否适合做睡眠时长达标判定。0–3 月龄或月龄未知 → False（只展示、不判定）。"""
+    if age_months is None:
+        return False
+    try:
+        return float(age_months) >= SLEEP_JUDGE_MIN_AGE_MONTHS
+    except (TypeError, ValueError):
+        return False
 
 
 # Galland 2012 Table 2 的总睡眠**原始分档**：原文只在这些月龄给了数值。

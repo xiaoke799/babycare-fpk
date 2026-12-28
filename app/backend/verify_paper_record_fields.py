@@ -439,7 +439,7 @@ chk(r.status_code == 200 and (drep.get('stool_texture_distribution') or {}).get(
     '尿布报表汇总大便性状（软条 1 次）', drep.get('stool_texture_distribution'))
 chk((drep.get('stool_amount_distribution') or {}).get('多') == 1,
     '尿布报表汇总大便量（多 1 次）', drep.get('stool_amount_distribution'))
-chk('stool_texture' in js and '大便性状' in js and 'textureText' in js,
+chk('stool_texture_distribution' in js and '大便性状' in js and 'reportDistText' in js,
     '前端尿布报表展示大便性状分布')
 
 # 周报（家长最常看的「这周怎么样」）：早教/补剂必须进卡片，否则刚记的等于白记

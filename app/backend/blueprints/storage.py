@@ -14,6 +14,7 @@
 
 import datetime
 import glob
+import logging
 import os
 import platform
 import shutil
@@ -21,7 +22,7 @@ import sqlite3
 import sys
 import threading
 import time
-from flask import Blueprint, request, jsonify, current_app
+from flask import Blueprint, request, jsonify, current_app, has_app_context
 
 from constants import DATA_DIR, DB_PATH, APP_VERSION, APP_NAME
 from utils import get_db, json_body
@@ -38,11 +39,15 @@ _PROCESS_START = time.time()
 # ---------------------------------------------------------------------------
 _auto_backup_thread = None
 _auto_backup_lock = threading.Lock()
+# 启动时捕获的 Flask app 对象：后台线程/手动触发线程没有请求上下文，
+# 而 collect/write 备份要走 get_db()（Flask g）与 current_app，必须 push app_context
+_auto_backup_app = None
 _auto_backup_state = {
     "enabled": False,
     "interval_hours": 24,
     "keep_count": 10,
     "last_run": None,
+    "last_attempt": None,
     "last_status": None,   # 'success' | 'error'
     "last_message": "",
     "next_run": None,
@@ -55,10 +60,28 @@ _AUTO_BACKUP_SETTING_KEYS = {
     "interval_hours": "autobackup_interval_hours",
     "keep_count": "autobackup_keep_count",
 }
+# 运行状态同样落库：重启后界面仍能看到上次结果与下次时间，调度也不会因为内存清零而重复/停摆
+_AUTO_BACKUP_STATE_SETTING_KEYS = {
+    "last_run": "autobackup_last_run",
+    "last_attempt": "autobackup_last_attempt",
+    "last_status": "autobackup_last_status",
+    "last_message": "autobackup_last_message",
+    "next_run": "autobackup_next_run",
+}
+_AUTO_BACKUP_DT_FMT = "%Y-%m-%d %H:%M:%S"
+# 失败后的重试退避：别每 60 秒重试一次把日志刷爆（磁盘满时还会持续制造压力）
+_AUTO_BACKUP_RETRY_SECONDS = 600
+
+
+def _parse_auto_backup_dt(raw):
+    try:
+        return datetime.datetime.strptime(str(raw), _AUTO_BACKUP_DT_FMT)
+    except Exception:
+        return None
 
 
 def _load_auto_backup_config():
-    """从 app_settings 读回自动备份配置。
+    """从 app_settings 读回自动备份配置与最近运行状态。
 
     后台线程里不能用 Flask 的 g.db（无请求上下文），所以这里自建连接。
 
@@ -67,15 +90,18 @@ def _load_auto_backup_config():
          自动备份静默停止，而用户以为它还开着；
       ② gunicorn 多 worker 各持一份内存状态，备份循环却只跑在抢到文件锁的那个
          worker 上：用户在前端点开的开关，真正干活的进程可能根本不知道。
-         所以循环每轮都重新读一次（每分钟 3 次轻量 SELECT，代价可忽略）。
+         所以循环每轮都重新读一次（每分钟 1 次轻量 SELECT，代价可忽略）。
     """
+    keys = tuple(_AUTO_BACKUP_SETTING_KEYS.values()) + tuple(_AUTO_BACKUP_STATE_SETTING_KEYS.values())
     try:
         conn = sqlite3.connect(DB_PATH)
-        rows = dict(conn.execute(
-            "SELECT key, value FROM app_settings WHERE key IN (?, ?, ?)",
-            tuple(_AUTO_BACKUP_SETTING_KEYS.values()),
-        ).fetchall())
-        conn.close()
+        try:
+            rows = dict(conn.execute(
+                "SELECT key, value FROM app_settings WHERE key IN (%s)" % ",".join("?" for _ in keys),
+                keys,
+            ).fetchall())
+        finally:
+            conn.close()
     except Exception as e:
         try:
             current_app.logger.warning("读取自动备份配置失败: %s", e)
@@ -93,6 +119,43 @@ def _load_auto_backup_config():
             continue
         _auto_backup_state[field] = value
 
+    for field, key in _AUTO_BACKUP_STATE_SETTING_KEYS.items():
+        raw = rows.get(key)
+        if raw is None:
+            continue
+        val = str(raw)
+        if field == "last_message":
+            _auto_backup_state[field] = val
+            continue
+        if val == "":
+            _auto_backup_state[field] = None
+            _auto_backup_state.pop(field + "_dt", None)
+            continue
+        if field in ("last_run", "last_attempt"):
+            dt = _parse_auto_backup_dt(val)
+            if dt is None:
+                continue
+            _auto_backup_state[field] = val
+            _auto_backup_state[field + "_dt"] = dt
+        else:
+            _auto_backup_state[field] = val
+
+    # 兼容旧版本：运行状态还没落库时，用磁盘上最新的自动备份文件时间兜底，
+    # 免得一重启就把 last_run 忘光、刚起进程又立刻重做一份
+    if not _auto_backup_state.get("last_run"):
+        try:
+            from blueprints.backup import _get_backup_dir, iter_backup_files
+            files = iter_backup_files(_get_backup_dir(), only_auto=True)
+            if files:
+                mt = datetime.datetime.fromtimestamp(os.path.getmtime(files[0]))
+                _auto_backup_state["last_run"] = mt.strftime(_AUTO_BACKUP_DT_FMT)
+                _auto_backup_state["last_run_dt"] = mt
+                if not _auto_backup_state.get("last_status"):
+                    _auto_backup_state["last_status"] = "success"
+                    _auto_backup_state["last_message"] = f"自动备份：{os.path.basename(files[0])}"
+        except Exception:
+            pass
+
 
 def _save_auto_backup_config():
     """把自动备份配置写进 app_settings（在请求上下文内调用）"""
@@ -102,6 +165,66 @@ def _save_auto_backup_config():
         if isinstance(value, bool):
             value = "1" if value else "0"
         _set_app_setting(key, value)
+
+
+def _persist_auto_backup_state():
+    """把最近运行状态写进 app_settings（需在应用上下文内调用）"""
+    from utils import _set_app_setting
+    cfg = _auto_backup_state
+    for field, key in _AUTO_BACKUP_STATE_SETTING_KEYS.items():
+        val = cfg.get(field)
+        _set_app_setting(key, "" if val is None else str(val))
+
+
+def _auto_backup_interval(cfg=None):
+    cfg = _auto_backup_state if cfg is None else cfg
+    try:
+        return max(1, int(cfg.get("interval_hours") or 24))
+    except (TypeError, ValueError):
+        return 24
+
+
+def _compute_auto_backup_next_run(cfg=None):
+    """推算下次自动备份时间（未启用返回 None；从未成功过返回「下次检查时」）"""
+    cfg = _auto_backup_state if cfg is None else cfg
+    if not cfg.get("enabled"):
+        return None
+    interval = _auto_backup_interval(cfg)
+    due = None
+    last = cfg.get("last_run_dt")
+    if last is not None:
+        due = last + datetime.timedelta(hours=interval)
+    attempt = cfg.get("last_attempt_dt")
+    if cfg.get("last_status") == "error" and attempt is not None:
+        retry_at = attempt + datetime.timedelta(seconds=_AUTO_BACKUP_RETRY_SECONDS)
+        # 到期那次尝试失败 → 下次 = 退避重试时间；手动触发失败且定时还没到 → 定时不变
+        if due is None or attempt >= due:
+            due = retry_at
+    if due is None:
+        return "下次检查时"
+    return due.strftime(_AUTO_BACKUP_DT_FMT)
+
+
+def _auto_backup_due(now, cfg=None):
+    """当前是否应当执行一次自动备份（纯函数，便于单测）。
+
+    到期条件：
+      - 已启用且没有任务在跑；
+      - 从未成功过，或距上次成功已满 interval_hours；
+      - 上一次失败后需等退避时间（_AUTO_BACKUP_RETRY_SECONDS）再重试，避免每分钟刷屏。
+    """
+    cfg = _auto_backup_state if cfg is None else cfg
+    if not cfg.get("enabled") or cfg.get("running"):
+        return False
+    interval = _auto_backup_interval(cfg)
+    last = cfg.get("last_run_dt")
+    if last is not None and (now - last).total_seconds() < interval * 3600:
+        return False
+    attempt = cfg.get("last_attempt_dt")
+    if (cfg.get("last_status") == "error" and attempt is not None
+            and 0 <= (now - attempt).total_seconds() < _AUTO_BACKUP_RETRY_SECONDS):
+        return False
+    return True
 
 
 def _format_size(size):
@@ -167,70 +290,148 @@ def _auto_backup_loop():
     lock_fh = _acquire_backup_lock()
     if lock_fh is None:
         return  # 其它 worker 已在跑备份调度
+    delay = 15  # 启动后稍等应用初始化完先查一次（升级/重启后不用等满 60 秒），之后每分钟检查
     while True:
-        time.sleep(60)
-        # 每轮都重新读一次库里的配置：多 worker 下，用户在前端改的开关可能落在
-        # 别的进程内存里，只有真正执行备份的这个进程也读得到才算数
-        _load_auto_backup_config()
-        cfg = _auto_backup_state
-        if not cfg["enabled"] or cfg["running"]:
-            continue
-        now = datetime.datetime.now()
-        last = cfg.get("last_run_dt")
-        interval = max(1, int(cfg["interval_hours"]))
-        if last is None or (now - last).total_seconds() >= interval * 3600:
-            _run_auto_backup(now)
+        time.sleep(delay)
+        delay = 60
+        try:
+            # 每轮都重新读一次库里的配置：多 worker 下，用户在前端改的开关可能落在
+            # 别的进程内存里，只有真正执行备份的这个进程也读得到才算数
+            _load_auto_backup_config()
+            now = datetime.datetime.now()
+            if _auto_backup_due(now):
+                _run_auto_backup(now)
+        except Exception as e:
+            # 调度循环绝不能因单次异常退出（否则自动备份永久静默失效）
+            try:
+                logging.getLogger("babycare.storage").warning("自动备份调度循环异常: %s", e)
+            except Exception:
+                pass
 
 
-def _run_auto_backup(now):
-    """执行一次自动备份（线程内）"""
-    cfg = _auto_backup_state
+def _try_begin_auto_backup():
+    """原子占位：running False→True 才允许开跑，避免连点/调度线程撞车"""
     with _auto_backup_lock:
-        cfg["running"] = True
+        if _auto_backup_state.get("running"):
+            return False
+        _auto_backup_state["running"] = True
+        return True
+
+
+def _run_auto_backup(now, app=None, reserved=False):
+    """执行一次自动备份（可在无请求上下文的后台线程/手动触发线程里调用）。
+
+    修复（2026-12-25）：此前线程里直接调 _collect_all_data()/write_backup_archive()，
+    它们内部用 Flask 的 get_db()（依赖 g）与 current_app，后台线程没有应用上下文，
+    每次都以「Working outside of application context」失败 —— 自动备份与「立即备份」
+    全部静默失效。现在统一在这里 push app_context 再执行。
+    """
+    if not reserved and not _try_begin_auto_backup():
+        return False
+    cfg = _auto_backup_state
     try:
-        dirs = _ensure_dirs()
-        backup_dir = dirs["backups"]
-        data_dir = DATA_DIR
+        app_obj = app or _auto_backup_app
+        if app_obj is None:
+            try:
+                if has_app_context():
+                    app_obj = current_app._get_current_object()
+            except Exception:
+                app_obj = None
+        if app_obj is not None and not has_app_context():
+            with app_obj.app_context():
+                return _do_auto_backup(now)
+        return _do_auto_backup(now)
+    finally:
+        with _auto_backup_lock:
+            cfg["running"] = False
+
+
+def _do_auto_backup(now):
+    """真正干活的部分（需要已在应用上下文内）。返回是否成功。"""
+    cfg = _auto_backup_state
+    tmp_path = None
+    try:
+        from blueprints.backup import (
+            _collect_all_data, write_backup_archive, _get_backup_dir, _cleanup_old_backups,
+        )
+        # 写入与列表/下载/恢复/总览同一目录（fnOS 共享目录 backups，文件管理器可见）；
+        # 早期写 DATA_DIR/backups 私有目录，就算成功列表里也看不到 → 用户以为没备份
+        backup_dir = _get_backup_dir()
         os.makedirs(backup_dir, exist_ok=True)
 
         timestamp = now.strftime("%Y%m%d_%H%M%S")
         filename = f"auto_backup_{timestamp}.zip"
         filepath = os.path.join(backup_dir, filename)
+        seq = 1
+        while os.path.exists(filepath):  # 同一秒内连续触发时不互相覆盖
+            filename = f"auto_backup_{timestamp}_{seq}.zip"
+            filepath = os.path.join(backup_dir, filename)
+            seq += 1
 
         # 收集数据（复用备份蓝图的逻辑，避免 import 循环则内联轻量版）
-        from blueprints.backup import _collect_all_data, write_backup_archive
         all_data = _collect_all_data(baby_id=None)
-        all_data["note"] = f"自动备份（间隔 {_auto_backup_state['interval_hours']} 小时）"
+        all_data["note"] = f"自动备份（间隔 {_auto_backup_interval(cfg)} 小时）"
         all_data["backup_type"] = "auto"
 
-        write_backup_archive(filepath, all_data, baby_id=None)
+        # 先写同目录临时文件再原子改名：中途失败（磁盘满/进程被杀）不会留下半截 zip
+        # 被当成正常备份展示，也不会在清理旧备份时挤掉好备份
+        tmp_path = os.path.join(backup_dir, f".{filename}.tmp")
+        write_backup_archive(tmp_path, all_data, baby_id=None)
+        os.replace(tmp_path, filepath)
+        tmp_path = None
 
         # 清理旧备份：只清自动备份这一类，手动备份不受影响
-        keep = max(1, int(_auto_backup_state.get("keep_count", 10)))
-        from blueprints.backup import _cleanup_old_backups
+        keep = max(1, int(cfg.get("keep_count", 10)))
         _cleanup_old_backups(backup_dir, keep, only_auto=True)
 
-        cfg["last_run"] = now.strftime("%Y-%m-%d %H:%M:%S")
+        ts = now.strftime(_AUTO_BACKUP_DT_FMT)
+        cfg["last_run"] = ts
         cfg["last_run_dt"] = now
+        cfg["last_attempt"] = ts
+        cfg["last_attempt_dt"] = now
         cfg["last_status"] = "success"
         cfg["last_message"] = f"自动备份成功：{filename}"
-        cfg["next_run"] = (
-            now + datetime.timedelta(hours=int(_auto_backup_state["interval_hours"]))
-        ).strftime("%Y-%m-%d %H:%M:%S")
+        cfg["next_run"] = _compute_auto_backup_next_run(cfg)
+        try:
+            _persist_auto_backup_state()
+        except Exception as e:
+            logging.getLogger("babycare.storage").warning("自动备份状态写入失败: %s", e)
+        return True
     except Exception as e:
+        ts = now.strftime(_AUTO_BACKUP_DT_FMT)
+        cfg["last_attempt"] = ts
+        cfg["last_attempt_dt"] = now
         cfg["last_status"] = "error"
         cfg["last_message"] = f"自动备份失败: {e}"
+        cfg["next_run"] = _compute_auto_backup_next_run(cfg)
         try:
-            current_app.logger.error("自动备份失败: %s", e, exc_info=True)
+            _persist_auto_backup_state()
         except Exception:
             pass
+        try:
+            logging.getLogger("babycare.storage").error("自动备份失败: %s", e, exc_info=True)
+        except Exception:
+            pass
+        return False
     finally:
-        cfg["running"] = False
+        if tmp_path and os.path.isfile(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
 
 
-def _start_auto_backup_thread():
+def _start_auto_backup_thread(app=None):
     """确保后台线程在应用启动时运行（由 server.py 调用）"""
-    global _auto_backup_thread
+    global _auto_backup_thread, _auto_backup_app
+    if app is None:
+        try:
+            if has_app_context():
+                app = current_app._get_current_object()
+        except Exception:
+            app = None
+    if app is not None:
+        _auto_backup_app = app
     _load_auto_backup_config()   # 先恢复持久化的配置，再起线程
     with _auto_backup_lock:
         if _auto_backup_thread is None or not _auto_backup_thread.is_alive():
@@ -699,15 +900,26 @@ def cleanup_logs():
 def get_auto_backup_config():
     """获取自动备份配置"""
     cfg = _auto_backup_state
+    next_run = cfg.get("next_run")
+    if not cfg["enabled"]:
+        next_run = None
+    else:
+        # 以「上次成功 + 间隔」实时推算（失败后退避同理），改间隔后立刻准确，不受旧 next_run 残留影响
+        computed = _compute_auto_backup_next_run(cfg)
+        if computed and computed != "下次检查时":
+            next_run = computed
+        elif not next_run:
+            next_run = "下次检查时"
     return jsonify({
         "success": True,
         "enabled": cfg["enabled"],
         "interval_hours": cfg["interval_hours"],
         "keep_count": cfg["keep_count"],
         "last_run": cfg["last_run"],
+        "last_attempt": cfg.get("last_attempt"),
         "last_status": cfg["last_status"],
         "last_message": cfg["last_message"],
-        "next_run": cfg["next_run"],
+        "next_run": next_run,
         "running": cfg["running"],
     })
 
@@ -748,14 +960,7 @@ def set_auto_backup_config():
         if new_keep is not None:
             cfg["keep_count"] = max(1, min(new_keep, 30))
         # 重新计算下次运行
-        if cfg["enabled"] and cfg.get("last_run_dt"):
-            cfg["next_run"] = (
-                cfg["last_run_dt"] + datetime.timedelta(hours=cfg["interval_hours"])
-            ).strftime("%Y-%m-%d %H:%M:%S")
-        elif cfg["enabled"]:
-            cfg["next_run"] = "下次检查时"
-        else:
-            cfg["next_run"] = None
+        cfg["next_run"] = _compute_auto_backup_next_run(cfg)
 
     # 持久化：只存内存的话重启即回默认值，多 worker 之间也互不可见
     saved = True
@@ -776,10 +981,19 @@ def set_auto_backup_config():
 @require_admin
 def trigger_auto_backup():
     """立即触发一次自动备份"""
-    cfg = _auto_backup_state
-    if cfg.get("running"):
+    if not _try_begin_auto_backup():
         return jsonify({"success": False, "message": "已有一个备份任务在运行中"}), 409
-    # 在后台线程执行，避免阻塞请求
-    t = threading.Thread(target=_run_auto_backup, args=(datetime.datetime.now(),), daemon=True)
+    app_obj = None
+    try:
+        app_obj = current_app._get_current_object()
+    except Exception:
+        app_obj = _auto_backup_app
+    # 在后台线程执行，避免阻塞请求；把 app 对象传进去，线程里才能 push 应用上下文
+    t = threading.Thread(
+        target=_run_auto_backup,
+        args=(datetime.datetime.now(), app_obj, True),
+        daemon=True,
+        name="auto-backup-manual",
+    )
     t.start()
     return jsonify({"success": True, "message": "自动备份任务已启动"})

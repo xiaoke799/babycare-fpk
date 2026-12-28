@@ -15,12 +15,18 @@
 import datetime
 from flask import Blueprint, request, jsonify
 
-from utils import get_db, json_body, normalize_author
+from utils import get_db, json_body, normalize_author, add_local_iso
+from notifier.event_outbox import emit_record_event
 from validators import (
     validate_amount, validate_duration, validate_enum,
-    validate_text_length, validate_datetime, validate_seconds, parse_datetime,
+    validate_text_length, validate_datetime, validate_record_time, validate_seconds, parse_datetime,
     validate_date,
     VALID_FEEDING_TYPES, VALID_FEEDING_SIDES, NOTE_MAX_LENGTH,
+    MILK_FEEDING_TYPES,
+)
+from report_utils import (
+    ReportWindowError, resolve_report_window, iter_days, previous_window,
+    ratio_change,
 )
 
 bp = Blueprint("feeding", __name__)
@@ -65,14 +71,14 @@ def _clean_feeding_payload(data, existing=None):
             return None if v in (None, "") else v
         return src.get(key, default)
 
-    ok, start_time, err = validate_datetime(pick("start_time"), "开始时间")
+    ok, start_time, err = validate_record_time(pick("start_time"), "开始时间")
     if not ok:
         return None, err
     if not start_time:
         return None, "请填写开始时间"
     out["start_time"] = start_time
 
-    ok, end_time, err = validate_datetime(pick("end_time"), "结束时间")
+    ok, end_time, err = validate_record_time(pick("end_time"), "结束时间")
     if not ok:
         return None, err
     if end_time and end_time < start_time:
@@ -146,6 +152,7 @@ def add_feeding_record(baby_id):
          normalize_author(data)),
     )
     db.commit()
+    emit_record_event("feeding_records", cur.lastrowid)
     return jsonify({"success": True, "message": "记录已添加", "id": cur.lastrowid, "data": clean})
 
 
@@ -192,7 +199,9 @@ def list_feeding_records(baby_id):
     params.append(limit)
 
     rows = db.execute(query, params).fetchall()
-    return jsonify({"success": True, "data": [dict(r) for r in rows]})
+    # `*_iso`：带时区 ISO8601（Home Assistant 的 TIMESTAMP 传感器消费），
+    # 原始 naive 列原样保留，前端不受影响
+    return jsonify({"success": True, "data": add_local_iso([dict(r) for r in rows], "start_time", "end_time")})
 
 
 @bp.route("/api/babies/<int:baby_id>/feedings", methods=["GET"])
@@ -353,6 +362,165 @@ def get_feeding_stats(baby_id):
     }})
 
 
+@bp.route("/api/babies/<int:baby_id>/feeding/report", methods=["GET"])
+def get_feeding_report(baby_id):
+    """喂养报表（服务端聚合，不依赖明细列表）。
+
+    ⚠ 为什么不能在前端用 /feedings 自己算：
+      列表接口默认 limit=100（上限 500），30 天按每天 8~12 次就是 240~360 条，
+      报表会被悄悄截成「最近 100 条」——次数、奶量、日均、图表全部偏小，
+      而界面看不出任何异常（这正是家长的「我这周喂得少？」误判来源）。
+      聚合放服务端：一次 GROUP BY 拿全区间，条数不影响正确性。
+
+    口径（与首页 / 周期报告 / 月汇总一致）：
+      · 奶量 milk_ml 只取 MILK_FEEDING_TYPES（奶量白名单单一真值源）；
+        solid 是**克**，单独进 solid_g，任何 ml 数字里都不得混入；
+      · 次数 / 活跃天数统计全部喂养记录（含辅食）；
+      · 日均分母 = 有记录的天数（days_counted），不是窗口天数 ——
+        「记了 5 天、空 25 天」按 30 除会把日均压成 1/6，看着像宝宝吃得少；
+      · 环比取紧邻的**等长**上期，上期为 0 时返回 None（前端显示「上期无记录」）。
+    """
+    db = get_db()
+    try:
+        start_d, end_d = resolve_report_window(
+            request.args.get("start"), request.args.get("end"))
+    except ReportWindowError as err:
+        return jsonify({"success": False, "message": str(err)}), 400
+
+    span = (end_d - start_d).days + 1
+    prev_start_d, prev_end_d = previous_window(start_d, end_d)
+
+    # 奶量白名单从 validators 派生，不在这里另抄一份（见 verify_milk_amount_units）
+    milk_sql = "(" + ",".join("'%s'" % t for t in sorted(MILK_FEEDING_TYPES)) + ")"
+
+    def _window(s_d, e_d):
+        """一个闭区间的喂养汇总。"""
+        lo = s_d.isoformat()
+        hi = (e_d + datetime.timedelta(days=1)).isoformat()
+
+        rows = db.execute(
+            f"""SELECT feeding_type,
+                       COUNT(*) AS count,
+                       COALESCE(SUM(amount), 0) AS amount,
+                       COALESCE(SUM(COALESCE(left_duration, 0) + COALESCE(right_duration, 0)), 0) AS seconds,
+                       COALESCE(SUM(CASE WHEN amount > 0 THEN 1 ELSE 0 END), 0) AS amount_count
+                FROM feeding_records
+                WHERE baby_id = ? AND start_time >= ? AND start_time < ?
+                GROUP BY feeding_type""",
+            (baby_id, lo, hi),
+        ).fetchall()
+
+        by_type = {}
+        for r in rows:
+            by_type[r["feeding_type"]] = {
+                "count": int(r["count"] or 0),
+                "amount": round(float(r["amount"] or 0), 1),
+                "seconds": int(r["seconds"] or 0),
+                "amount_count": int(r["amount_count"] or 0),
+            }
+
+        milk = {t: v for t, v in by_type.items() if t in MILK_FEEDING_TYPES}
+        milk_ml = round(sum(v["amount"] for v in milk.values()), 1)
+        milk_feed_count = sum(v["amount_count"] for v in milk.values())
+        solid_g = round(by_type.get("solid", {}).get("amount", 0), 1)
+        breast_seconds = (
+            by_type.get("breast", {}).get("seconds", 0)
+            + by_type.get("mixed", {}).get("seconds", 0)
+        )
+        total_count = sum(v["count"] for v in by_type.values())
+
+        daily_rows = db.execute(
+            f"""SELECT substr(start_time, 1, 10) AS d,
+                       COUNT(*) AS c,
+                       COALESCE(SUM(CASE WHEN feeding_type IN {milk_sql} THEN amount END), 0) AS ml,
+                       COALESCE(SUM(CASE WHEN feeding_type = 'solid' THEN amount END), 0) AS g,
+                       COALESCE(SUM(CASE WHEN feeding_type IN ('breast', 'mixed') THEN
+                            COALESCE(left_duration, 0) + COALESCE(right_duration, 0) END), 0) AS sec
+                FROM feeding_records
+                WHERE baby_id = ? AND start_time >= ? AND start_time < ?
+                GROUP BY d""",
+            (baby_id, lo, hi),
+        ).fetchall()
+        daily_map = {r["d"]: r for r in daily_rows}
+
+        # 逐日序列定长：没有记录的那天补 0（前端靠「全 0」判无数据）
+        daily = []
+        active_days = 0
+        for day in iter_days(s_d, e_d):
+            key = day.isoformat()
+            r = daily_map.get(key)
+            if r and int(r["c"] or 0) > 0:
+                active_days += 1
+                daily.append({
+                    "date": key,
+                    "count": int(r["c"] or 0),
+                    "milk_ml": round(float(r["ml"] or 0), 1),
+                    "solid_g": round(float(r["g"] or 0), 1),
+                    "breast_seconds": int(r["sec"] or 0),
+                })
+            else:
+                daily.append({"date": key, "count": 0,
+                              "milk_ml": 0.0, "solid_g": 0.0, "breast_seconds": 0})
+
+        # 平均喂奶间隔：与 /feeding/stats 同一条规则，只算 12h 内的相邻间隔
+        #（隔夜空档不是「喂养节奏」，算进去会把间隔翻几倍）
+        stamps = []
+        for r in db.execute(
+            "SELECT start_time FROM feeding_records WHERE baby_id = ?"
+            " AND start_time >= ? AND start_time < ? ORDER BY start_time",
+            (baby_id, lo, hi),
+        ).fetchall():
+            dt = _parse_dt(r["start_time"])
+            if dt:
+                stamps.append(dt)
+        gaps = []
+        for prev, nxt in zip(stamps, stamps[1:]):
+            gap = (nxt - prev).total_seconds() / 60
+            if 0 < gap <= _MAX_GAP_MINUTES:
+                gaps.append(gap)
+        avg_interval = int(round(sum(gaps) / len(gaps))) if gaps else None
+
+        return {
+            "start": s_d.isoformat(),
+            "end": e_d.isoformat(),
+            "days": (e_d - s_d).days + 1,
+            "count": total_count,
+            "days_counted": active_days,
+            "by_type": by_type,
+            "milk_ml": milk_ml,
+            "solid_g": solid_g,
+            "breast_seconds": int(breast_seconds),
+            "milk_feed_count": milk_feed_count,
+            "avg_bottle_ml": round(milk_ml / milk_feed_count, 1) if milk_feed_count else None,
+            "avg_count_per_day": round(total_count / active_days, 1) if active_days else 0,
+            "avg_ml_per_day": round(milk_ml / active_days, 1) if active_days else 0,
+            "avg_interval_minutes": avg_interval,
+            "last_time": stamps[-1].strftime("%Y-%m-%d %H:%M:%S") if stamps else None,
+            "daily": daily,
+        }
+
+    current = _window(start_d, end_d)
+    previous = _window(prev_start_d, prev_end_d)
+
+    current["previous"] = {
+        "start": previous["start"],
+        "end": previous["end"],
+        "count": previous["count"],
+        "days_counted": previous["days_counted"],
+        "milk_ml": previous["milk_ml"],
+        "solid_g": previous["solid_g"],
+        "avg_ml_per_day": previous["avg_ml_per_day"],
+        "avg_count_per_day": previous["avg_count_per_day"],
+    }
+    # 环比：ml 与次数各一条；上期无记录 → None（前端写「上期无记录」，不能写 0%）
+    current["change"] = {
+        "milk_ml_pct": ratio_change(current["milk_ml"], previous["milk_ml"]),
+        "count_pct": ratio_change(current["count"], previous["count"]),
+    }
+    current["window_days"] = span
+    return jsonify({"success": True, "data": current})
+
+
 @bp.route("/api/babies/<int:baby_id>/pumping", methods=["POST"])
 def add_pumping_record(baby_id):
     """添加吸奶记录"""
@@ -360,7 +528,7 @@ def add_pumping_record(baby_id):
     if not data.get("pump_time"):
         return jsonify({"success": False, "message": "请填写吸奶时间"}), 400
 
-    ok, pump_time, err = validate_datetime(data.get("pump_time"), "吸奶时间")
+    ok, pump_time, err = validate_record_time(data.get("pump_time"), "吸奶时间")
     if not ok:
         return jsonify({"success": False, "message": err}), 400
 
@@ -411,7 +579,7 @@ def add_pumping_record(baby_id):
         return jsonify({"success": False, "message": err}), 400
 
     db = get_db()
-    db.execute(
+    cur = db.execute(
         """INSERT INTO pumping_records (baby_id, pump_time, duration_minutes, left_amount, right_amount, total_amount, pump_type, side, left_duration, right_duration, note)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
         (baby_id, pump_time, duration,
@@ -419,6 +587,7 @@ def add_pumping_record(baby_id):
          left_dur, right_dur, note),
     )
     db.commit()
+    emit_record_event("pumping_records", cur.lastrowid)
     return jsonify({"success": True, "message": "记录已添加"})
 
 
@@ -471,7 +640,7 @@ def update_pumping_record(baby_id, record_id):
         return jsonify({"success": False, "message": "记录不存在"}), 404
     old = dict(row)
 
-    ok, pump_time, err = validate_datetime(data.get("pump_time", old.get("pump_time")), "吸奶时间")
+    ok, pump_time, err = validate_record_time(data.get("pump_time", old.get("pump_time")), "吸奶时间")
     if not ok:
         return jsonify({"success": False, "message": err}), 400
 

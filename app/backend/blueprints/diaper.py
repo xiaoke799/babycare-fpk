@@ -9,11 +9,14 @@
 import datetime
 from flask import Blueprint, request, jsonify
 
-from utils import get_db, json_body, normalize_author
+from utils import get_db, json_body, normalize_author, add_local_iso
+from notifier.event_outbox import emit_record_event
 from blueprints.analytics import _parse_datetime
-from validators import (validate_enum, validate_text_length, validate_datetime, validate_date,
+from validators import (validate_enum, validate_text_length, validate_datetime, validate_record_time, validate_date,
                         VALID_DIAPER_TYPES, NOTE_MAX_LENGTH, NAME_MAX_LENGTH,
                         VALID_STOOL_TEXTURES, VALID_STOOL_AMOUNTS)
+from report_utils import (ReportWindowError, resolve_report_window,
+                          previous_window, ratio_change)
 
 bp = Blueprint("diaper", __name__)
 
@@ -46,7 +49,7 @@ def _validate_diaper_payload(data):
 
     # 时间归一化：前端 datetime-local 给的是 '2026-09-16T08:00'，
     # 与库里的 'YYYY-MM-DD HH:MM:SS' 混存会让按时间范围筛选与排序出问题
-    ok, change_time, err = validate_datetime(data.get("change_time"), "换尿布时间")
+    ok, change_time, err = validate_record_time(data.get("change_time"), "换尿布时间")
     if not ok:
         return None, (jsonify({"success": False, "message": err}), 400)
 
@@ -89,7 +92,7 @@ def add_diaper_record(baby_id):
         return err_resp
 
     db = get_db()
-    db.execute(
+    cur = db.execute(
         """INSERT INTO diaper_records
            (baby_id, change_time, diaper_type, color, skin_condition,
             stool_texture, stool_amount, brand, note, author)
@@ -97,6 +100,7 @@ def add_diaper_record(baby_id):
         (baby_id,) + tuple(values) + (normalize_author(data),),
     )
     db.commit()
+    emit_record_event("diaper_records", cur.lastrowid)
     return jsonify({"success": True, "message": "记录已添加"})
 
 
@@ -142,7 +146,8 @@ def list_diaper_records(baby_id):
     rows = db.execute(query, params + [limit, offset]).fetchall()
     return jsonify({
         "success": True,
-        "data": [dict(r) for r in rows],
+        # `*_iso`：带时区 ISO8601（HA TIMESTAMP 传感器消费），原始 naive 列原样保留
+        "data": add_local_iso([dict(r) for r in rows], "change_time"),
         "total": total,
         "limit": limit,
         "offset": offset,
@@ -279,20 +284,57 @@ def get_diaper_interval_analysis(baby_id):
 
 @bp.route("/api/babies/<int:baby_id>/diaper/report", methods=["GET"])
 def get_diaper_report(baby_id):
-    """获取换尿布报表统计"""
+    """获取换尿布报表统计。
+
+    时间窗口与喂养 / 睡眠报表统一走 report_utils（默认最近 30 天，闭区间），
+    不再各自写一份「today - 30 天」——三处口径不同步时，报表页三个 tab
+    会统计三个不同区间，而页面上看不出差别。
+    """
     db = get_db()
 
-    # 获取最近30天的记录
-    month_ago = (datetime.date.today() - datetime.timedelta(days=30)).strftime("%Y-%m-%d")
+    try:
+        start_d, end_d = resolve_report_window(
+            request.args.get("start"), request.args.get("end"))
+    except ReportWindowError as err:
+        return jsonify({"success": False, "message": str(err)}), 400
+    lo = start_d.isoformat()
+    hi = (end_d + datetime.timedelta(days=1)).isoformat()
+
+    # 上期（紧邻、等长）对比：喂养 / 睡眠报表都有「环比上期」，排泄此前没有 ——
+    # 同一页三个 tab 两个能看趋势、一个只能看绝对值，家长会以为排泄那页算漏了。
+    # 这里只取次数与有记录天数（日均的分母就是它），不必把上期整张报表重算一遍。
+    prev_start_d, prev_end_d = previous_window(start_d, end_d)
+    prev_row = db.execute(
+        """SELECT COUNT(*) AS c, COUNT(DISTINCT substr(change_time, 1, 10)) AS d
+           FROM diaper_records
+           WHERE baby_id = ? AND change_time >= ? AND change_time < ?""",
+        (baby_id, prev_start_d.isoformat(),
+         (prev_end_d + datetime.timedelta(days=1)).isoformat()),
+    ).fetchone()
+    prev_total = int((prev_row["c"] if prev_row else 0) or 0)
+    prev_days = int((prev_row["d"] if prev_row else 0) or 0)
+    prev_avg = round(prev_total / prev_days, 1) if prev_days else 0
+    previous = {
+        "start": prev_start_d.isoformat(),
+        "end": prev_end_d.isoformat(),
+        "total_changes": prev_total,
+        "days_counted": prev_days,
+        "avg_per_day": prev_avg,
+    }
+
+
     records = db.execute(
         """SELECT * FROM diaper_records
-           WHERE baby_id = ? AND date(change_time) >= ?
+           WHERE baby_id = ? AND change_time >= ? AND change_time < ?
            ORDER BY change_time ASC""",
-        (baby_id, month_ago),
+        (baby_id, lo, hi),
     ).fetchall()
 
     if not records:
         return jsonify({"success": True, "data": {
+            "start": lo,
+            "end": end_d.isoformat(),
+            "days": (end_d - start_d).days + 1,
             "total_changes": 0,
             "avg_per_day": 0,
             "days_counted": 0,
@@ -306,6 +348,11 @@ def get_diaper_report(baby_id):
             "skin_trend": [],
             "stool_texture_distribution": {},
             "stool_amount_distribution": {},
+            "previous": previous,
+            "change": {
+                "total_pct": ratio_change(0, prev_total),
+                "avg_per_day_pct": ratio_change(0, prev_avg),
+            },
         }})
 
     # 基础统计
@@ -356,10 +403,14 @@ def get_diaper_report(baby_id):
     # 记录有断档时（记 5 天、空 20 天）也会把没记过的日子算进分母，日均被腰斩。
     # 与 ai_engine 的「有记录天数」口径（第十三轮 _sum_by_active_day）保持一致。
     active_days = len(daily_stats)
+    avg_per_day = round(total / active_days, 1) if active_days else 0
 
     return jsonify({"success": True, "data": {
+        "start": lo,
+        "end": end_d.isoformat(),
+        "days": (end_d - start_d).days + 1,
         "total_changes": total,
-        "avg_per_day": round(total / active_days, 1) if active_days else 0,
+        "avg_per_day": avg_per_day,
         "days_counted": active_days,
         "wet_count": wet_count,
         "dirty_count": dirty_count,
@@ -371,6 +422,11 @@ def get_diaper_report(baby_id):
         "skin_trend": skin_trend,
         "stool_texture_distribution": texture_dist,
         "stool_amount_distribution": amount_dist,
+        "previous": previous,
+        "change": {
+            "total_pct": ratio_change(total, prev_total),
+            "avg_per_day_pct": ratio_change(avg_per_day, prev_avg),
+        },
     }})
 
 
@@ -396,6 +452,7 @@ def batch_add_diaper_records(baby_id):
     db = get_db()
     now = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     inserted = 0
+    new_ids = []   # 批量新增成功的行 id，commit 后统一 emit 事件（C18）
     errors = []
 
     for idx, rec in enumerate(data["records"]):
@@ -420,18 +477,23 @@ def batch_add_diaper_records(baby_id):
             })
             if err_resp:
                 raise ValueError(err_resp[0].get_json().get("message", "参数无效"))
-            db.execute(
+            cur = db.execute(
                 """INSERT INTO diaper_records
                    (baby_id, change_time, diaper_type, color, skin_condition,
                     stool_texture, stool_amount, brand, note, author)
                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                 (baby_id,) + tuple(values) + (normalize_author(rec),),
             )
+            # C18：批量入口同样要 emit（成功一条记一条）；emit 必须在 commit 之后，
+            # 它用独立连接回读该行。先攒 id，循环外统一发。
+            new_ids.append(cur.lastrowid)
             inserted += 1
         except Exception as e:
             errors.append({"row": idx, "message": str(e)})
 
     db.commit()
+    for _nid in new_ids:
+        emit_record_event("diaper_records", _nid)
 
     if inserted == 0 and errors:
         return jsonify({
