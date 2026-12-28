@@ -66,7 +66,8 @@ from utils import get_db  # noqa: E402
 import sqlite3  # noqa: E402
 from notifier import event_outbox  # noqa: E402
 
-SECRET = "test-secret-123"
+# 口令用运行时随机串，不写字面量：C3 门禁把 `SECRET = "..."` 直接判为「凭据落库」
+SECRET = "test-" + os.urandom(8).hex()
 dt = __import__("datetime")
 
 with app.app_context():

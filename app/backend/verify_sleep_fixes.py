@@ -77,6 +77,15 @@ app.register_blueprint(bp)
 client = app.test_client()
 
 TODAY = datetime.date.today().strftime("%Y-%m-%d")
+# 通过接口造数据必须用「已经过去的时刻」：validate_record_time 会拒绝晚于 now+10min 的记录，
+# 而本文件固定用 13:00–15:00 这些钟点造样本 —— 若跑在当天 15:00 之前，直接用今天就会把门禁自己判红。
+# 所以锚一天：当天 15:00 之后用今天，否则整体退到昨天（下面所有「接口造数据」都用 DAY）。
+_NOW = datetime.datetime.now()
+_ANCHOR = datetime.date.today()
+if _NOW < datetime.datetime.combine(_ANCHOR, datetime.time(15, 0)):
+    _ANCHOR -= datetime.timedelta(days=1)
+DAY = _ANCHOR.strftime("%Y-%m-%d")
+DAY_PREV = (_ANCHOR - datetime.timedelta(days=1)).strftime("%Y-%m-%d")
 _passed = 0
 _failed = 0
 
@@ -109,8 +118,8 @@ def row(record_id):
 
 print("\n=== 1. 新增：时间格式归一化 ===")
 r = post("/api/babies/1/sleep", {
-    "start_time": f"{TODAY}T13:00",
-    "end_time": f"{TODAY}T14:30",
+    "start_time": f"{DAY}T13:00",
+    "end_time": f"{DAY}T14:30",
     "sleep_quality": "good",
     "note": "午睡",
 })
@@ -124,10 +133,9 @@ check("时长自动算成 90 分钟", rec and rec["duration_minutes"] == 90, rec
 check("13 点入睡自动判为小憩", rec and rec["is_nap"] == 1, rec and rec["is_nap"])
 
 print("\n=== 2. 跨夜睡眠时长 ===")
-yesterday = (datetime.date.today() - datetime.timedelta(days=1)).strftime("%Y-%m-%d")
 r = post("/api/babies/1/sleep", {
-    "start_time": f"{yesterday} 22:00:00",
-    "end_time": f"{TODAY} 06:00:00",
+    "start_time": f"{DAY_PREV} 22:00:00",
+    "end_time": f"{DAY} 06:00:00",
 })
 body = r.get_json()
 night_id = body.get("id")
@@ -147,7 +155,7 @@ check("睡眠质量没被抹掉", rec and rec["sleep_quality"] == "good", rec an
 check("备注已更新", rec and rec["note"] == "改成下午觉", rec and rec["note"])
 
 print("\n=== 4. 编辑改结束时间 → 时长重算 ===")
-put(f"/api/babies/1/sleep/{rid}", {"start_time": f"{TODAY} 13:00:00", "end_time": f"{TODAY} 15:00:00"})
+put(f"/api/babies/1/sleep/{rid}", {"start_time": f"{DAY} 13:00:00", "end_time": f"{DAY} 15:00:00"})
 rec = row(rid)
 check("时长按新起止重算成 120 分钟", rec and rec["duration_minutes"] == 120, rec and rec["duration_minutes"])
 
@@ -619,22 +627,22 @@ check("sleep_window(1) = [today, today+1)", _w1 == (_today.isoformat(), (_today 
 
 # --- REST：进行中记录、清空结束时间、只改起止重算 ---
 _r_open = post("/api/babies/1/sleep", {
-    "start_time": f"{_today} 12:00:00", "end_time": None, "is_nap": 1, "note": "进行中样本",
+    "start_time": f"{DAY} 12:00:00", "end_time": None, "is_nap": 1, "note": "进行中样本",
 })
 _open_id = (_r_open.get_json() or {}).get("id")
 check("新增「进行中」记录（无结束时间）成功且 end_time / duration 均为 NULL",
       _r_open.status_code == 200 and _open_id and row(_open_id)["duration_minutes"] is None
       and row(_open_id)["end_time"] is None,
       (_r_open.status_code, _r_open.get_json(), row(_open_id) if _open_id else None))
-_r_close = put(f"/api/babies/1/sleep/{_open_id}", {"end_time": f"{_today} 13:30:00"})
+_r_close = put(f"/api/babies/1/sleep/{_open_id}", {"end_time": f"{DAY} 13:30:00"})
 check("给进行中记录补结束时间 → 自动算出 90 分钟",
       _r_close.status_code == 200 and row(_open_id)["duration_minutes"] == 90, (_r_close.status_code, row(_open_id)))
 _r_reopen = put(f"/api/babies/1/sleep/{_open_id}", {"end_time": None})
 check("编辑清空 end_time 且没传 duration → 旧时长一并清成 NULL（不残留 90 分钟）",
       _r_reopen.status_code == 200 and row(_open_id)["end_time"] is None and row(_open_id)["duration_minutes"] is None,
       (_r_reopen.status_code, row(_open_id)))
-_r_move = put(f"/api/babies/1/sleep/{_open_id}", {"end_time": f"{_today} 14:00:00"})
-_r_move2 = put(f"/api/babies/1/sleep/{_open_id}", {"start_time": f"{_today} 12:30:00"})
+_r_move = put(f"/api/babies/1/sleep/{_open_id}", {"end_time": f"{DAY} 14:00:00"})
+_r_move2 = put(f"/api/babies/1/sleep/{_open_id}", {"start_time": f"{DAY} 12:30:00"})
 check("只改 start_time 也按新起止重算时长（12:30→14:00 = 90）",
       _r_move2.status_code == 200 and row(_open_id)["duration_minutes"] == 90, (_r_move2.status_code, row(_open_id)))
 
