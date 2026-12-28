@@ -447,6 +447,31 @@ body {
     font-variant-numeric: tabular-nums;
 }
 
+/* 计时数字固定字宽：某些设备/回退字体没有 tnum 或数字本身不等宽，
+   仅靠 tabular-nums 仍会每秒左右抖；JS 给每个数字包一层固定宽度的 .tm-d，
+   任何字体下 0–9 占位一致，时间跳动不再带着数字或相邻布局抖动。 */
+.tm-d {
+    display: inline-block;
+    width: 0.62em;
+    text-align: center;
+    font-variant-numeric: tabular-nums;
+    font-feature-settings: "tnum" 1;
+}
+.timer-bar-duration,
+.sleep-timer-display,
+.tummytime-timer,
+.single-timer-display,
+.sim-timer-display,
+.side-timer-display,
+#sideTimerTotal,
+#cookingTimerDisplay,
+.player-timer {
+    font-variant-numeric: tabular-nums;
+    font-feature-settings: "tnum" 1;
+    /* .tm-d 是 inline-block，允许在数字格之间断行的话窄屏会把 00:00 拆成两行 */
+    white-space: nowrap;
+}
+
 /* ==================== 全局排版质感微调结束 ==================== */
 
 /* ==================== 主内容区 ==================== */
@@ -1833,6 +1858,12 @@ body {
     max-height: 85vh;
 }
 
+/* 只填一个数字的小弹窗（趴睡每日目标这类）：别撑满 420–560px，
+   输入框和按钮离太远，平板上手指要来回挪 */
+.modal-small {
+    max-width: 360px;
+}
+
 /* 桌面：弹窗加宽，表单舒适录入 */
 @media (min-width: 768px) {
     .modal {
@@ -1910,6 +1941,36 @@ body {
 .modal-body {
     padding: 20px;
     overflow-y: auto;
+}
+
+/* 弹窗底部按钮区：这个类名在 index.html 与 app.js 的模板里一共用了 28 处，
+   但 CSS 里从来没有过任何规则 —— 于是「取消 / 保存」贴着弹窗左边缘和底边摆，
+   看起来像被裁掉了一角（真机截图里就是这样）。补上内边距 + 分隔线 + 右对齐。 */
+.modal-footer {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 10px;
+    padding: 14px 20px;
+    border-top: 1px solid var(--border-color);
+    background: var(--card-bg);
+    flex: 0 0 auto;
+}
+
+.modal-footer .btn {
+    min-width: 88px;
+}
+
+@media (max-width: 480px) {
+    /* 手机上一行两个键各占一半，拇指够得着；单个按钮（「知道了」这类）铺满即可 */
+    .modal-footer {
+        padding: 12px 16px;
+        gap: 8px;
+    }
+    .modal-footer .btn {
+        flex: 1 1 0;
+        min-width: 0;
+    }
 }
 
 /* ==================== 表单 ==================== */
@@ -4210,6 +4271,32 @@ body {
     border-radius: var(--radius);
 }
 
+/* 周报/月报分享长图：canvas 绘好后转 dataURL 塞进 img（img 才能长按保存） */
+#reportShareImg {
+    width: 100%;
+    height: auto;
+    display: block;
+    border-radius: var(--radius);
+}
+
+/* 「分享图」是动作按钮，不是第三个视图页签：主色实底 + on-primary 文字，
+   与「本周/本月」的描边胶囊区分开。文字不用 --primary-color —— 它当文字色对比度不足，
+   verify_ui_contrast 也会判红；禁用态（报告没加载好）只降不透明度。 */
+.periodic-share {
+    margin-left: auto;
+    padding: 6px 14px;
+    border-radius: 999px;
+    border: 1px solid var(--primary-color);
+    background: var(--primary-color);
+    color: var(--on-primary-ink);
+    font-size: 13px;
+    cursor: pointer;
+    white-space: nowrap;
+}
+.periodic-share:hover { filter: brightness(1.06); }
+.periodic-share:disabled { opacity: 0.45; cursor: not-allowed; }
+.periodic-share:disabled:hover { filter: none; }
+
 .share-card-actions {
     display: flex;
     gap: 10px;
@@ -4937,6 +5024,33 @@ body {
     text-overflow: ellipsis;
 }
 
+/* 备份健康徽标：列表上直接告诉家长「这份还能不能恢复」。
+   可用=绿、旧版（无清单可比）=中性黄、损坏=红；配色走文字令牌。 */
+.backup-health {
+    display: inline-block;
+    font-size: 11px;
+    font-weight: 600;
+    padding: 1px 8px;
+    border-radius: 999px;
+    margin-left: 6px;
+    vertical-align: middle;
+}
+.backup-health.ok {
+    color: var(--success-text);
+    border: 1px solid var(--success-text);
+}
+.backup-health.old {
+    color: var(--warning-text);
+    border: 1px solid var(--warning-text);
+}
+.backup-health.bad {
+    color: var(--danger-text);
+    border: 1px solid var(--danger-text);
+}
+.backup-item-bad {
+    opacity: .75;
+}
+
 .backup-item-meta {
     font-size: 10px;
     color: var(--text-light);
@@ -5100,7 +5214,7 @@ body {
     padding: 4px 8px;
     border: 1px solid var(--border-color);
     border-radius: 5px;
-    background: var(--bg-primary);
+    background: var(--card-bg);
     color: var(--text-primary);
 }
 
@@ -5115,6 +5229,10 @@ body {
 
 .auto-backup-status.status-on {
     color: var(--success-text);
+}
+
+.auto-backup-status.status-error {
+    color: var(--danger-text);
 }
 
 /* ==================== 体温记录 ==================== */
@@ -6638,6 +6756,19 @@ body {
     gap: 8px;
 }
 
+/* 手机窄屏：五领域分数挤在一行时输入框只剩 40px，标签还会折成两行。
+   改成两列，最后一格通栏，既看得清也不把弹窗撑出屏幕。 */
+@media (max-width: 560px) {
+    .asq-form-scores {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+        gap: 10px 12px;
+    }
+
+    .asq-form-scores .form-group:last-child {
+        grid-column: 1 / -1;
+    }
+}
+
 /* ==================== 出牙追踪 ==================== */
 .teething-header {
     display: flex;
@@ -6846,6 +6977,131 @@ body {
     grid-template-columns: repeat(3, 1fr);
     gap: 10px;
     margin-bottom: 16px;
+}
+
+/* 食材观察状态（辅食观察闭环）：三态 chips，状态色与全站语义一致
+   （观察中=警示橙、过敏=红、安全=绿）；深浅主题都走文字令牌
+   （--warning-text 是对比度校准过的文字色，不是 --warning-color 填充色）。 */
+.food-watch {
+    margin-bottom: 16px;
+    padding: 12px 14px;
+    background: var(--card-bg);
+    border: 1px solid var(--border-color);
+    border-radius: var(--radius-sm);
+}
+.food-watch-title {
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--text-primary);
+    margin-bottom: 8px;
+}
+.food-watch-title small {
+    font-weight: 400;
+    font-size: 11px;
+    color: var(--text-light);
+}
+.food-watch-list {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+}
+.food-watch-chip {
+    font-size: 12px;
+    padding: 4px 10px;
+    border-radius: 999px;
+    border: 1px solid var(--border-color);
+    color: var(--text-secondary);
+}
+.food-watch-testing {
+    border-color: var(--warning-text);
+    color: var(--warning-text);
+}
+.food-watch-allergy {
+    border-color: var(--danger-text);
+    color: var(--danger-text);
+    font-weight: 600;
+}
+.food-watch-safe {
+    border-color: var(--success-text);
+    color: var(--success-text);
+}
+
+/* 食谱卡上的过敏警示行（推荐接口派生 allergy_hits） */
+.recipe-allergy-warn {
+    margin-top: 6px;
+    font-size: 12px;
+    color: var(--danger-text);
+    font-weight: 600;
+}
+
+/* ==================== 首页记录月历 ====================
+   当月每天一格，色深=当天记录密度；只做展示与跳转，不做任何「达标」判定
+   （喂几顿才算正常是医生的事，应用只提示不判读）。 */
+.home-month-wrap {
+    background: var(--card-bg);
+    border: 1px solid var(--border-color);
+    border-radius: var(--radius);
+    padding: 14px 16px;
+    margin-top: 14px;
+}
+.home-month-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-bottom: 8px;
+}
+.home-month-nav {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+}
+.home-month-label {
+    font-size: 13px;
+    color: var(--text-secondary);
+    min-width: 130px;
+    text-align: center;
+}
+.home-month-grid {
+    display: grid;
+    grid-template-columns: repeat(7, 1fr);
+    gap: 4px;
+}
+.home-month-dow {
+    text-align: center;
+    font-size: 11px;
+    color: var(--text-light);
+    padding: 2px 0;
+}
+.home-month-cell {
+    aspect-ratio: 1 / 1;
+    min-height: 30px;
+    border: 1px solid transparent;
+    border-radius: var(--radius-sm);
+    background: none;
+    color: var(--text-secondary);
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+    cursor: pointer;
+    padding: 0;
+}
+.home-month-cell:hover {
+    border-color: var(--primary-color);
+}
+.home-month-cell.is-blank {
+    visibility: hidden;
+}
+/* 密度三档：同一令牌系（primary），色深递增；文字色保持可读 */
+.home-month-cell.lv-1 { background: var(--primary-color); opacity: .25; }
+.home-month-cell.lv-2 { background: var(--primary-color); opacity: .5; }
+.home-month-cell.lv-3 {
+    background: var(--primary-color);
+    opacity: .8;
+    color: var(--on-primary-ink);
+}
+.home-month-cell.is-today {
+    border-color: var(--primary-text);
+    font-weight: 700;
 }
 
 .sf-stat-card {
@@ -7529,6 +7785,58 @@ body {
     background: rgba(255, 134, 160, 0.12);
 }
 
+.music-section-title {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin: 4px 0 12px;
+}
+
+.music-section-title span {
+    font-size: 15px;
+    font-weight: 600;
+    color: var(--text-primary);
+}
+
+.music-section-title small {
+    font-size: 11px;
+    color: var(--text-light);
+}
+
+.music-filters {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-bottom: 14px;
+}
+
+.music-filter-btn {
+    padding: 6px 12px;
+    border: 1px solid var(--border-color);
+    border-radius: 16px;
+    background: var(--card-bg);
+    color: var(--text-secondary);
+    font-size: 12px;
+    cursor: pointer;
+    transition: all 0.2s ease;
+}
+
+.music-filter-btn.active {
+    background: var(--primary-color);
+    border-color: var(--primary-color);
+    color: var(--primary-text);
+}
+
+.music-grid {
+    grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+}
+
+.music-card[hidden] {
+    display: none !important;
+}
+
 .sounds-player {
     background: linear-gradient(135deg, #1a1a2e, #16213e);
     border-radius: var(--radius);
@@ -7620,6 +7928,9 @@ body {
 @media (max-width: 480px) {
     .sounds-grid {
         grid-template-columns: repeat(2, 1fr);
+    }
+    .music-grid {
+        grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
     }
 }
 
@@ -8323,7 +8634,7 @@ body {
 }
 .cooking-progress-bar {
     height: 6px;
-    background: var(--border);
+    background: var(--border-color);
     border-radius: 3px;
     overflow: hidden;
     margin-bottom: 16px;
@@ -8335,8 +8646,8 @@ body {
     transition: width 0.3s ease;
 }
 .cooking-step-card {
-    background: var(--bg-card);
-    border: 1px solid var(--border);
+    background: var(--card-bg);
+    border: 1px solid var(--border-color);
     border-radius: var(--radius);
     padding: 16px;
     margin-bottom: 16px;
@@ -8347,8 +8658,8 @@ body {
 .cooking-step-number {
     width: 36px;
     height: 36px;
-    background: var(--primary);
-    color: #fff;
+    background: var(--primary-color);
+    color: var(--on-primary-ink);
     border-radius: 50%;
     display: flex;
     align-items: center;
@@ -10719,6 +11030,9 @@ body {
 .asq-mini-delete {
     border: none; background: none; cursor: pointer; color: var(--text-light);
     font-size: 15px; line-height: 1; padding: 2px 5px; border-radius: 4px; flex-shrink: 0;
+    /* 同 C10：删除是「不可逆」操作，点击区域不能只有二十来像素 —— 单手抱娃时必误触 */
+    min-width: 36px; min-height: 36px;
+    display: inline-flex; align-items: center; justify-content: center;
 }
 .asq-mini-delete:hover { color: var(--danger-text); background: rgba(244, 67, 54, 0.08); }
 .asq-result-normal { background: var(--tint-success); color: var(--success-text); }
@@ -10899,6 +11213,63 @@ body {
     gap: 16px;
 }
 
+.report-range {
+    font-size: 12px;
+    color: var(--text-light);
+    margin: -4px 0 0;
+    min-height: 16px;
+    flex: 1 1 auto;
+    min-width: 0;
+}
+
+/* 区间行：左「统计区间 a ~ b（N 天）」右「7 / 30 / 90 天」分段控件 */
+.report-range-bar {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin-bottom: 10px;
+}
+
+.report-days {
+    display: inline-flex;
+    flex-shrink: 0;
+    border: 1px solid var(--border-color);
+    border-radius: 14px;
+    overflow: hidden;
+    background: var(--card-bg);
+}
+
+.report-day {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-height: 34px;
+    padding: 0 12px;
+    border: 0;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 12px;
+    line-height: 1.4;
+    cursor: pointer;
+    white-space: nowrap;
+    transition: background 0.15s ease, color 0.15s ease;
+}
+
+.report-day + .report-day {
+    border-left: 1px solid var(--border-color);
+}
+
+.report-day.active {
+    background: var(--primary-color);
+    color: var(--on-primary-ink);
+}
+
+.report-day:disabled {
+    cursor: default;
+    opacity: 0.55;
+}
+
 .report-summary-cards {
     display: grid;
     grid-template-columns: repeat(3, 1fr);
@@ -11053,9 +11424,36 @@ body {
 }
 
 .tummytime-timer-controls {
-    display: flex;
-    justify-content: center;
-    gap: 12px;
+    /* 四个键（开始/暂停/保存/清零）等宽排成一行；手机放不下就 2×2，
+       别出现「三个一行 + 清零孤零零掉到第二行」那种半截版式 */
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 10px;
+}
+
+@media (max-width: 480px) {
+    .tummytime-timer-controls { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+/* 四个按钮（开始/暂停/保存/清零）在 320px 窄屏也不能挤成一排小药丸 */
+.tummytime-timer-controls .btn {
+    min-width: 0;
+    min-height: 44px;
+    width: 100%;
+}
+
+.tummytime-timer-controls .btn:disabled {
+    opacity: .45;
+    cursor: default;
+}
+
+/* 计时器用法一句说明：真机反馈「像是实时点击记录？抬起来点、放下暂停？」，说明必须写在按钮下面 */
+.tummytime-timer-hint {
+    margin: 12px 0 0;
+    font-size: 11.5px;
+    line-height: 1.65;
+    color: var(--text-light);
+    text-align: center;
 }
 
 /* 提示卡末尾的免责声明：刻意弱化，别跟正文抢注意力 */
@@ -11151,6 +11549,95 @@ body {
     color: var(--danger-text);
 }
 
+/* 记录卡片右侧的「编辑 / 删除」按钮组。
+   以前这里没有任何样式：.tummytime-delete 是 absolute 钉在右上角 44×44，
+   .tummytime-edit 是流内元素、又没写样式，正好落在同一个位置 ——
+   手指点「修改」永远先命中 ✕，真机就成了「计时器那条不能修改」。
+   现在两个按钮都是流内 40×40 圆按钮，并排、互不重叠。 */
+.tummytime-item-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+    align-self: center;
+}
+
+.tummytime-item-card .tummytime-edit,
+.tummytime-item-card .tummytime-delete {
+    position: static;
+    top: auto;
+    right: auto;
+    float: none;
+    width: 40px;
+    height: 40px;
+    min-width: 40px;
+    min-height: 40px;
+    padding: 0;
+    border: 1px solid var(--border-color);
+    border-radius: 50%;
+    background: var(--bg-color);
+    color: var(--text-secondary);
+    cursor: pointer;
+    font-size: 15px;
+    line-height: 1;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    transition: background .15s, color .15s, border-color .15s;
+}
+
+.tummytime-item-card .tummytime-edit:hover {
+    background: var(--tint-info);
+    border-color: transparent;
+    color: var(--info-text);
+}
+
+.tummytime-item-card .tummytime-edit:disabled,
+.tummytime-item-card .tummytime-delete:disabled {
+    opacity: .4;
+    cursor: default;
+}
+
+/* 文字区必须让开按钮，否则 320px 窄屏上「时长: 5 分钟」会被按钮压住半截 */
+.tummytime-item-card .tummytime-item-info {
+    flex: 1;
+    min-width: 0;
+    overflow-wrap: anywhere;
+}
+
+/* 其他列表里的圆形删除按钮，原来都是 24px —— 单手抱娃时基本点不中，而且是不可逆操作。
+   统一拉到 36px 点击区（C10 门禁按这个下限卡，新增页面照抄即可）。 */
+.temp-record-delete,
+.sf-delete,
+.leap-delete,
+.fontanelle-delete {
+    min-width: 36px;
+    min-height: 36px;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 14px;
+    line-height: 1;
+}
+
+/* 来源标签：计时器 / 手动。真机上用户分不清哪条是计时器生成的 */
+.tummytime-item-tag {
+    display: inline-block;
+    margin-left: 6px;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: var(--tint-info);
+    color: var(--info-text);
+    font-size: 10.5px;
+    font-weight: 500;
+    vertical-align: 1px;
+}
+
+.tummytime-item-tag--manual {
+    background: var(--bg-color);
+    color: var(--text-light);
+}
+
 /* 趴睡训练头部操作按钮 */
 .tummytime-header-actions {
     display: flex;
@@ -11176,8 +11663,7 @@ body {
 .tummytime-goal-fill { height: 100%; background: linear-gradient(90deg, var(--primary-color), var(--primary-strong)); border-radius: 4px; transition: width 0.5s ease; }
 .tummytime-goal-text { font-size: 12px; color: var(--text-secondary); }
 
-/* 图表卡片 */
-.tummytime-chart-card { background: var(--card-bg); border-radius: var(--radius); padding: 16px; margin-bottom: 16px; border: 1px solid var(--border-color); }
+/* 图表卡片 */.tummytime-chart-card { background: var(--card-bg); border-radius: var(--radius); padding: 16px; margin-bottom: 16px; border: 1px solid var(--border-color); }
 .tummytime-chart-card .section-subtitle { margin-top: 0; margin-bottom: 12px; }
 #tummytimeChart { width: 100%; height: 200px; }
 
@@ -11189,6 +11675,7 @@ body {
 .tummytime-milestone-icon { font-size: 24px; margin-bottom: 4px; }
 .tummytime-milestone-label { font-size: 11px; color: var(--text-light); }
 .tummytime-milestone-item.achieved .tummytime-milestone-label { color: var(--warning-text); font-weight: 600; }
+.tummytime-milestone-at { font-weight: 400; opacity: .75; }
 
 /* 训练记录区域 */
 .tummytime-records { margin-top: 16px; }
@@ -11482,6 +11969,19 @@ body {
     margin: 0 2px;
 }
 
+/* 「上次 12:34 2小时45分前」：绝对时间 + 相对时间两个节点。
+   相对时间小一号并允许换行 —— 早先只有一个长文本「2小时45分前」，
+   在窄屏被 text-overflow 吃掉后半截，变成「上次 2小时45…」。 */
+.stat-chip-ago {
+    margin-left: 3px;
+    font-size: 11px;
+    font-weight: 400;
+    color: var(--text-secondary);
+}
+.stat-chip--last {
+    white-space: normal;
+}
+
 .med-reminder-active, .med-reminder-all {
     margin-bottom: 20px;
 }
@@ -11758,6 +12258,15 @@ input:checked + .toggle-slider:before {
     background: var(--primary-color);
     color: var(--on-primary-ink);
     border-color: var(--primary-color);
+}
+
+/* 英文界面（i18n 把 <html lang> 设成 en）下 tab 文案更长：Sleep / Feeding /
+   Excretion / Care / Growth —— 390 宽放不下一排，第五个会被横向滚动切掉半截。
+   与其留一个「看不出还能滚」的截断，不如让它换行成两排。 */
+/* 真正的容器类名是 .reports-tabs（.report-tabs 是历史死类），后代选择器带上 .page 才压得住 shell.css 的 flex/overflow */
+html[lang="en"] .page .reports-tabs {
+    flex-wrap: wrap;
+    overflow-x: visible;
 }
 
 .report-content {
@@ -14685,7 +15194,9 @@ input:checked + .toggle-slider:before {
     .page {
         display: none !important;
     }
-    #page-clinic {
+    /* 打印疫苗单时（body.printing-vaccine）不显示看诊摘要 —— 两张纸各打各的；
+       打印由点击「打印接种记录」触发，body 在 print 前加类、afterprint 移除 */
+    body:not(.printing-vaccine) #page-clinic {
         display: block !important;
     }
     /* 但这一页里不止摘要本身：下面还挂着「健康随访规划」和「自定义倒计时」。
@@ -14709,12 +15220,91 @@ input:checked + .toggle-slider:before {
         box-shadow: none !important;
     }
 
-    /* 打印件上加一行出处，方便医生知道数据截止到哪天 */
-    .clinic-print-foot {
+/* 打印件上加一行出处，方便医生知道数据截止到哪天 */
+.clinic-print-foot {
+    margin-top: 14px;
+    font-size: 11px;
+    color: var(--text-light);
+    border-top: 1px dashed #ccc;
+    padding-top: 6px;
+}
+
+/* 体温趋势迷你折线（看诊摘要）：当前色描边 —— 屏幕上跟随主题，
+   打印时变量被覆盖成深灰，黑白彩色打印都可读。 */
+.clinic-temp-trend {
+    display: block;
+    width: 100%;
+    height: auto;
+    max-width: 560px;
+    margin: 4px 0 10px;
+    color: var(--text-secondary);
+}
+
+    /* ==================== 疫苗接种记录打印单 ====================
+       body 直下 #vaccinePrintSheet：屏幕上 display:none（inline），
+       打印疫苗时由 body.printing-vaccine 放开 —— 与看诊摘要白名单
+       （body:not(.printing-vaccine)）互斥，两张单各打各的。
+       打印件强制浅色由上面的变量覆盖统一负责，这里只管排版。 */
+    body.printing-vaccine .vaccine-print-sheet {
+        display: block !important;
+    }
+    .vaccine-print-sheet {
+        /* 打印时变量已被上面的规则覆盖成白底黑字，直接吃令牌即合规 */
+        color: var(--text-primary);
+        font-size: 13px;
+    }
+    .vpt-title {
+        text-align: center;
+        font-size: 22px;
+        margin: 0 0 10px;
+    }
+    .vpt-meta {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 4px 18px;
+        font-size: 13px;
+        border-bottom: 2px solid #000;
+        padding-bottom: 8px;
+        margin-bottom: 12px;
+    }
+    .vpt-section {
+        font-size: 15px;
+        margin: 12px 0 6px;
+    }
+    .vpt-table {
+        width: 100%;
+        border-collapse: collapse;
+        font-size: 12px;
+    }
+    .vpt-table th,
+    .vpt-table td {
+        border: 1px solid #999;
+        padding: 5px 7px;
+        text-align: left;
+        word-break: break-all;
+    }
+    .vpt-table th {
+        background: #f0f0f0;
+        text-align: center;
+        font-weight: 600;
+    }
+    .vpt-table .vt-center {
+        text-align: center;
+        white-space: nowrap;
+    }
+    .vpt-table tr {
+        break-inside: avoid;
+        page-break-inside: avoid;
+    }
+    .vpt-empty {
+        color: var(--text-secondary);
+        font-size: 12px;
+    }
+    .vpt-foot {
         margin-top: 14px;
         font-size: 11px;
-        color: var(--text-light);
-        border-top: 1px dashed #ccc;
+        color: var(--text-secondary);
+        border-top: 1px dashed var(--border-color);
         padding-top: 6px;
     }
 }
@@ -15396,54 +15986,168 @@ input:checked + .toggle-slider:before {
 .home-milk-head {
     display: flex;
     justify-content: space-between;
-    align-items: baseline;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 4px 6px;
     margin-bottom: 8px;
 }
 
 .home-milk-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
     font-size: 14px;
     font-weight: 600;
     color: var(--text-primary);
+    white-space: nowrap;
 }
 
-.home-milk-percent {
-    font-size: 16px;
+.home-milk-title .home-stat-icon {
+    width: 30px;
+    height: 30px;
+    margin: 0;
+    border-radius: 9px;
+    flex: none;
+}
+
+.home-milk-title .home-stat-icon .ic-svg {
+    width: 17px;
+    height: 17px;
+}
+
+.home-milk-status {
+    display: inline-flex;
+    align-items: center;
+    min-height: 22px;
+    padding: 1px 8px;
+    margin-left: auto;
+    border-radius: 999px;
+    background: var(--surface-muted, var(--bg-color));
+    font-size: 12px;
+    font-weight: 600;
+    line-height: 1.35;
+    color: var(--text-secondary);
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+}
+
+.home-milk-card.is-in-range .home-milk-status {
+    background: var(--tint-success, var(--bg-color));
+    color: var(--success-text);
+}
+
+.home-milk-card.is-below .home-milk-status,
+.home-milk-card.is-above .home-milk-status {
+    background: var(--tint-warning, var(--bg-color));
+    color: var(--warning-text);
+}
+
+.home-milk-card.is-partial .home-milk-status {
+    background: var(--tint-info, var(--bg-color));
+    color: var(--info-text);
+}
+
+.home-milk-nums {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 2px;
+    line-height: 1.15;
+    color: var(--text-secondary);
+    font-variant-numeric: tabular-nums;
+}
+
+.home-milk-now {
+    display: inline-flex;
+    align-items: baseline;
+    gap: 2px;
+    font-size: 12px;
+    color: var(--text-secondary);
+    white-space: nowrap;
+}
+
+.home-milk-now b {
+    font-size: 22px;
     font-weight: 700;
-    color: var(--primary-strong-text);
+    line-height: 1.05;
+    color: var(--text-primary);
+    font-variant-numeric: tabular-nums;
+}
+
+.home-milk-unit {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--text-secondary);
+}
+
+.home-milk-ref {
+    font-size: 11.5px;
+    color: var(--text-secondary);
+    white-space: nowrap;
     font-variant-numeric: tabular-nums;
 }
 
 .home-milk-bar {
+    position: relative;
     height: 8px;
-    border-radius: 4px;
+    border-radius: 999px;
     background: var(--bg-color);
     overflow: hidden;
 }
 
+.home-milk-bar-range {
+    position: absolute;
+    top: 0;
+    bottom: 0;
+    z-index: 1;
+    display: none;
+    border-radius: 999px;
+    background: var(--primary-color);
+    opacity: .24;
+}
+
 .home-milk-bar-fill {
-    height: 100%;
+    position: absolute;
+    left: 0;
+    top: 2px;
+    z-index: 2;
+    height: 4px;
     width: 0;
-    border-radius: 4px;
+    border-radius: 999px;
     background: linear-gradient(90deg, var(--primary-color), var(--primary-strong));
     transition: width 0.4s ease;
 }
 
-.home-milk-nums {
-    margin-top: 6px;
-    font-size: 12px;
-    color: var(--text-secondary);
+.home-milk-card.is-below .home-milk-bar-fill,
+.home-milk-card.is-above .home-milk-bar-fill {
+    background: var(--warning-text, var(--primary-color));
 }
 
-.home-milk-nums b {
-    font-size: 15px;
-    color: var(--text-primary);
-    font-variant-numeric: tabular-nums;
+.home-milk-foot {
+    display: flex;
+    align-items: flex-start;
+    gap: 6px;
+    min-width: 0;
 }
 
 .home-milk-detail {
-    margin-top: 2px;
+    flex: 1;
+    min-width: 0;
+    margin-top: 0;
     font-size: 11px;
+    line-height: 1.4;
     color: var(--text-light);
+    overflow-wrap: anywhere;
+}
+
+.home-milk-edit {
+    flex: none;
+    margin-left: 0;
+    padding: 0 2px;
+    font-size: 11px;
+    font-weight: 600;
+    line-height: 1.4;
+    white-space: nowrap;
 }
 
 /* 首页：即将到来的倒计时条。和「身体数据」并排成一行，
@@ -15667,13 +16371,7 @@ input:checked + .toggle-slider:before {
     color: var(--text-light);
 }
 
-/* 奶量卡右上角「目标」编辑入口 + 已完成随访档 */
-.home-milk-edit {
-    display: inline-flex;
-    align-items: baseline;
-    gap: 10px;
-}
-
+/* 已完成随访档 */
 .followup-badge.done {
     background: rgba(76, 175, 132, 0.15);
     color: var(--success-text);
@@ -15753,4 +16451,21 @@ time-field .tf-colon {
 
 .batch-record-row time-field .tf-ampm {
     width: 52px;
+}
+
+/* 英文界面：月龄指南 / 早教活动这类「正文仍是中文科普」的页面顶部的说明条。
+   内容库不做机翻（机翻急救条目比不翻更危险），所以只说明语言，不假装翻过。 */
+.i18n-content-note {
+    margin: 0 0 12px;
+    padding: 10px 12px;
+    border-radius: 10px;
+    border-left: 3px solid var(--primary-color);
+    background: var(--surface-alt, rgba(0, 0, 0, 0.04));
+    color: var(--text-secondary);
+    font-size: 13px;
+    line-height: 1.5;
+}
+
+html[lang="en"] .i18n-content-note {
+    letter-spacing: 0.1px;
 }

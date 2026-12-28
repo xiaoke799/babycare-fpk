@@ -279,6 +279,13 @@ function api(url, options = {}) {
     // 单次请求可传 timeout（毫秒）覆盖默认 30s：厂商模型实测要并发探测几十个模型，30s 不够
     const { timeout: requestTimeout, ...requestOptions } = options || {};
     const mergedOpts = { ...defaultOptions, ...requestOptions };
+    // 少数地方直接传了对象（没 stringify），fetch 会把 body 变成 "[object Object]"，
+    // 后端只能看到空字段 → 400。这里统一兜一层，FormData / Blob 不动。
+    if (mergedOpts.body && typeof mergedOpts.body === 'object'
+        && typeof FormData !== 'undefined' && !(mergedOpts.body instanceof FormData)
+        && typeof Blob !== 'undefined' && !(mergedOpts.body instanceof Blob)) {
+        mergedOpts.body = JSON.stringify(mergedOpts.body);
+    }
     const timeoutMs = (Number.isFinite(Number(requestTimeout)) && Number(requestTimeout) > 0)
         ? Number(requestTimeout) : _apiConfig.timeout;
 
@@ -289,6 +296,11 @@ function api(url, options = {}) {
         return fetch(fetchUrl, { ...fetchOpts, signal: controller.signal })
             .finally(() => clearTimeout(timer));
     };
+
+    // 只有幂等请求才自动重试（GET/HEAD/OPTIONS）：写请求在 503/429 上重试，
+    // 万一是「上游已经写成功、回包路上才变 503」，就会凭空多一条记录（连点问题的另一半）。
+    // 写失败宁可让用户看到错误再点一次——现在写入口都有 submitOnce 闸门，重试也是他手动来的。
+    const _retryable = !mergedOpts.method || /^(GET|HEAD|OPTIONS)$/i.test(mergedOpts.method);
 
     const doFetch = (retryCount = 0) =>
         fetchWithTimeout(fullUrl, mergedOpts, timeoutMs)
@@ -301,7 +313,7 @@ function api(url, options = {}) {
                 }
 
                 // 503 初始化中：自动重试
-                if (res.status === 503 && _apiConfig.retryOn503 && retryCount < _apiConfig.maxRetries503) {
+                if (res.status === 503 && _retryable && _apiConfig.retryOn503 && retryCount < _apiConfig.maxRetries503) {
                     const retryAfter = parseInt(res.headers?.get?.('Retry-After') || '3', 10);
                     return new Promise(resolve => {
                         setTimeout(() => resolve(doFetch(retryCount + 1)), retryAfter * 1000);
@@ -309,7 +321,7 @@ function api(url, options = {}) {
                 }
 
                 // 429 限流：按 Retry-After 等待后重试一次
-                if (res.status === 429 && _apiConfig.retryOn429 && retryCount < 1) {
+                if (res.status === 429 && _retryable && _apiConfig.retryOn429 && retryCount < 1) {
                     const retryAfter = parseInt(res.headers?.get?.('Retry-After') || '30', 10);
                     showToast(`操作频繁，${retryAfter}秒后重试...`);
                     return new Promise(resolve => {
@@ -347,6 +359,39 @@ function api(url, options = {}) {
             });
 
     return doFetch(0);
+}
+
+// ==================== 请求去重与旧响应防护 ====================
+/** 写操作在途闸门：同一把 key 在途时，重复点击直接丢弃。
+ *  实测复现：快捷「90ml」连点两下 → 库里两条一模一样的记录（页面还只显示旧的数字）。
+ *  用闸门而不是禁用按钮，是因为按钮在别的分支里也会被重新渲染。
+ */
+const _submitGates = new Set();
+function submitOnce(key, fn) {
+    if (_submitGates.has(key)) return false;
+    _submitGates.add(key);
+    Promise.resolve()
+        .then(fn)
+        .catch(() => {})
+        .then(() => { _submitGates.delete(key); });
+    return true;
+}
+
+/** 旧响应防护：同一个 key 只让「最后发出」的那次响应生效。
+ *  典型病症：连点添加后连发两次列表/统计请求，先发的后到，把「14 次」盖回「13 次」；
+ *  快速切页/切宝宝也会让旧页面的数据落到新页面上。
+ *
+ *  用法里有个必须记住的顺序：**序号要在发请求之前登记**。
+ *      const fresh = latestSeq('feeding.stats');   // ← 先登记，再发请求
+ *      api(url).then(res => { if (!fresh()) return; ... });
+ *  写在回调第一行会变成「谁最后回来谁赢」——旧响应照样能盖新数据（2026-12-27 实测抓到的原始实现
+ *  就是这个错法，靠修正后的延迟响应用例才验出来）。
+ */
+const _latestSeq = new Map();
+function latestSeq(key) {
+    const seq = (_latestSeq.get(key) || 0) + 1;
+    _latestSeq.set(key, seq);
+    return () => _latestSeq.get(key) === seq;
 }
 
 // ==================== 登录认证 ====================
@@ -1567,6 +1612,16 @@ showToast._show = function(msg, type) {
     setTimeout(() => toast.classList.remove('show'), type === 'error' ? 3500 : 2500);
 };
 
+/** canvas 上的文字不进 DOM，apply() 翻不到 —— 画之前自己过一遍词典 */
+function tt(text) {
+    return (window.i18n && window.i18n.t) ? window.i18n.t(text) : text;
+}
+
+/** 日期/时间转字符串用的 locale 跟着界面语言走（英文界面别蹦出中文格式） */
+function localeTag() {
+    return (window.i18n && window.i18n.getLang && window.i18n.getLang() !== 'zh') ? 'en-US' : 'zh-CN';
+}
+
 function formatDate(date) {
     if (!date) return '';
     const d = new Date(date);
@@ -1631,15 +1686,93 @@ function formatMinutesCN(mins) {
     return rest ? `${h}小时${rest}分` : `${h}小时`;
 }
 
+/* 图表配色跟随主题：浅色是暖纸色网格，深色压暗一档，避免白线刺眼 */
+function nxIsDark() {
+    return document.documentElement.getAttribute('data-theme') === 'dark';
+}
+function nxGridColor() { return nxIsDark() ? '#3B332F' : '#EBE4DF'; }
+function nxTickColor() { return nxIsDark() ? '#B8A79F' : '#8A7C74'; }
+function nxMainTextColor() { return nxIsDark() ? '#E6DCD5' : '#5F534D'; }
+
 /** 分钟 → 「2小时10分」/「45分钟」 */
+/** 界面语言是不是英文（词表在 i18n.js，这里只问语言，不改语言） */
+function isEnUI() {
+    // 门禁/分享图沙箱里可能没有 window.i18n（只抽函数跑），缺了就按中文处理
+    if (typeof window === 'undefined' || !window || !window.i18n) return false;
+    return !!(window.i18n.getLang && window.i18n.getLang() !== 'zh');
+}
+
 function formatAgoCN(minutes) {
     const m = Number(minutes);
     if (!isFinite(m) || m < 0) return '--';
+    if (isEnUI()) {
+        // 英文里 ago 本来就该跟在数值后，句子里不再补「在…前」
+        if (m < 1) return 'just now';
+        if (m < 60) return `${m} min ago`;
+        const eh = Math.floor(m / 60);
+        if (eh < 24) return `${eh}h${m % 60 ? ' ' + (m % 60) + 'm' : ''} ago`;
+        return `${Math.floor(eh / 24)}d ago`;
+    }
     if (m < 1) return '刚刚';
     if (m < 60) return `${m}分钟前`;
     const h = Math.floor(m / 60);
     if (h < 24) return `${h}小时${m % 60 ? (m % 60) + '分' : ''}前`;
     return `${Math.floor(h / 24)}天前`;
+}
+
+/**
+ * 某条记录的绝对时间 → 到现在过了多少分钟（用客户端时钟现算）。
+ *
+ * 接口给的 minutes_since_last 只是「取数那一刻」的快照：页面放着不动，
+ * 它就一直停在那一刻。所以相对时间一律用本函数现算，只有解析失败才回退接口值。
+ */
+function minutesSinceTime(value) {
+    const dt = parseDateSafe(value);
+    if (!dt) return null;
+    return Math.floor((Date.now() - dt.getTime()) / 60000);
+}
+
+/**
+ * 「现在 + N 分钟」的钟点文案；跨天带上月日，避免 23:50 写「预计 00:20」看不出是明天。
+ * 一律从「现在是几点」推出，保证钟点与「还有几分钟」永远同一把尺子。
+ */
+function hhmmAfter(minutesFromNow) {
+    const n = Number(minutesFromNow);
+    const d = new Date(Date.now() + (isFinite(n) ? n : 0) * 60000);
+    const now = new Date();
+    const p = x => String(x).padStart(2, '0');
+    const hhmm = `${p(d.getHours())}:${p(d.getMinutes())}`;
+    const sameDay = d.getFullYear() === now.getFullYear()
+        && d.getMonth() === now.getMonth() && d.getDate() === now.getDate();
+    return sameDay ? hhmm : `${d.getMonth() + 1}月${d.getDate()}日 ${hhmm}`;
+}
+
+/**
+ * 「上次 xx」小卡统一渲染：左边绝对时刻（HH:MM），右边多久前。
+ *
+ * 🔴 为什么要有这一个函数（2026-12-25）：喂奶、睡眠、换尿布三张卡都是同一件事，
+ * 各写各的就会各自漂移 —— 换尿布那张当时还自己算「35分钟前」写死，页面挂着就不动了。
+ * 现在统一走「绝对时间 + 客户端时钟现算」，写一次，三处共用。
+ */
+function renderLastChipAt(timeId, agoId, value) {
+    const timeEl = document.getElementById(timeId);
+    const agoEl = document.getElementById(agoId);
+    if (!timeEl && !agoEl) return null;
+    const dt = parseDateSafe(value);
+    const minutes = minutesSinceTime(value);
+    if (timeEl) {
+        if (dt) {
+            const p = n => String(n).padStart(2, '0');
+            timeEl.textContent = `${p(dt.getHours())}:${p(dt.getMinutes())}`;
+        } else {
+            timeEl.textContent = '--';
+        }
+    }
+    if (agoEl) {
+        // 负数是「记录时间比现在还晚」（时区/时钟不一致），不写成「-3小时前」
+        agoEl.textContent = (minutes == null || minutes < 0) ? '' : formatAgoCN(minutes);
+    }
+    return minutes;
 }
 
 function getToday() {
@@ -1682,6 +1815,51 @@ function wallClockSeconds(anchor) {
     return Math.max(0, Math.floor((Date.now() - anchor) / 1000));
 }
 
+// 计时数字固定字宽：每个数字单独包 inline-block 等宽格，避免不同字体/设备上
+// 数字宽度不等，每秒跳动时把居中或相邻元素带着左右抖（例如 1 比 8 窄）。
+function timerTextHtml(text) {
+    return String(text == null ? '' : text).replace(/[0-9]/g, d => `<span class="tm-d">${d}</span>`);
+}
+function setTimerText(el, text) {
+    if (!el) return;
+    const value = String(text == null ? '' : text);
+    if (el._tmText === value) return;
+    el._tmText = value;
+    el.innerHTML = timerTextHtml(value);
+}
+// 页面初始静态的 00:00 也按同样格子渲染，开始计时时不出现首帧宽度跳一下
+const TIMER_DISPLAY_IDS = [
+    'timerBarDuration', 'sleepTimerDisplay', 'tummyTimer',
+    'leftTimerDisplay', 'rightTimerDisplay', 'sideTimerTotal',
+    'singleTimerDisplay', 'simTimerDisplay', 'pumpLeftTimerDisplay', 'pumpRightTimerDisplay',
+    'cookingTimerDisplay', 'playerTimer'
+];
+function initTimerDigits() {
+    TIMER_DISPLAY_IDS.forEach(id => {
+        const el = document.getElementById(id);
+        if (el) setTimerText(el, el.textContent);
+    });
+}
+
+// 计时进行中禁止通过点空白遮罩 / 关闭按钮退出表单，避免正在计的时间未保存就丢失。
+// 只拦截用户主动关闭的入口；保存成功后的 hideModal() 等程序化关闭不受影响。
+function isModalTimerRunning(modalId) {
+    if (modalId === 'recordModal') return !!(leftTimerRunning || rightTimerRunning);
+    if (modalId === 'pumpingModal') return !!(pumpRunning || simRunning || pumpLeftRunning || pumpRightRunning);
+    if (modalId === 'recipeModal') return !!(cookingModeState && cookingModeState.timer);
+    return false;
+}
+let _timerDismissToastAt = 0;
+function guardModalTimerDismiss(modalId) {
+    if (!isModalTimerRunning(modalId)) return true;
+    const now = Date.now();
+    if (now - _timerDismissToastAt > 800) {
+        _timerDismissToastAt = now;
+        showToast('计时进行中，请先停止计时并保存');
+    }
+    return false;
+}
+
 // 亮屏 / 回到前台时立刻刷新所有运行中的秒表，不必等下一次 setInterval 回调。
 const wallTimerRefreshers = {};
 function registerWallTimer(name, fn) {
@@ -1721,6 +1899,26 @@ function hideModal(id) {
     const el = document.getElementById(id);
     if (el) el.classList.remove('show');
 }
+// 动态创建的弹窗统一入口：.modal-overlay 默认 display:none，必须加 .show 才可见；
+// 原代码多处 new 一个 .modal-overlay 直接 appendChild，弹窗在 DOM 里但永远隐藏，
+// 表现为点「完成活动 / 查看记录 / 活动统计 / 我的收藏 / 家长指导 / 换尿布报表」毫无反应。
+// 统一走 mountModal：去重同 id 旧节点 → 加 .show → 点遮罩关闭 → 挂到 body。
+function mountModal(modal) {
+    if (!modal) return modal;
+    if (modal.id) {
+        const old = document.getElementById(modal.id);
+        if (old && old !== modal) old.remove();
+    }
+    modal.classList.add('show');
+    modal.addEventListener('click', (e) => {
+        if (e.target === modal) {
+            if (!guardModalTimerDismiss(modal.id)) return;
+            modal.remove();
+        }
+    });
+    document.body.appendChild(modal);
+    return modal;
+}
 // 全局兜底：多处弹窗的"取消/保存"按钮通过 closeModal() 关闭当前打开的弹窗。
 // 原代码大量调用 closeModal() 但该函数从未定义，导致弹窗无法关闭（含编辑喂奶记录的保存后关闭）。
 function closeModal() {
@@ -1733,7 +1931,10 @@ document.addEventListener('click', (e) => {
     const btn = e.target.closest('.modal-close');
     if (!btn) return;
     const overlay = btn.closest('.modal-overlay');
-    if (overlay && overlay.id) hideModal(overlay.id);
+    if (overlay && overlay.id) {
+        if (!guardModalTimerDismiss(overlay.id)) return;
+        hideModal(overlay.id);
+    }
 });
 
 // ==================== 宝宝管理 ====================
@@ -2234,22 +2435,30 @@ function loadBabies() {
                         ? saved : App.babies[0].id;
                 }
                 saveCurrentBaby(App.currentBaby);
-                const baby = App.babies.find(b => b.id === App.currentBaby);
-                document.getElementById('currentBabyName').textContent = `${baby.name} (${baby.age})`;
+                syncBabyUI();
                 if (App.currentPage) { refreshCurrentPage(); } else { loadDashboard(); }
             } else {
                 App.currentBaby = null;
-                document.getElementById('currentBabyName').textContent = '请选择宝宝';
+                syncBabyUI();
             }
         }
     });
 }
 
 function selectBaby(babyId) {
+    // 计时中切宝宝：计时器不会跟着换人（归属在开始那一刻定死），但用户得知道
+    // 否则「我明明切成老二了，怎么记到老大名下」——这正是串号 bug 最难被发现的地方
+    const running = [];
+    if (typeof tummyTimerRunning !== 'undefined' && tummyTimerRunning && tummyTimerSeconds > 0
+        && tummyTimerBaby && String(tummyTimerBaby) !== String(babyId)) running.push('趴睡计时');
+    if (typeof sleepTimerStartMs !== 'undefined' && sleepTimerStartMs > 0
+        && sleepTimerBaby && String(sleepTimerBaby) !== String(babyId)) running.push('睡眠计时');
+    if (running.length) {
+        showToast(`${running.join('、')}还在进行，保存时会记在切换前的宝宝名下`);
+    }
     App.currentBaby = babyId;
     saveCurrentBaby(babyId);          // 记下来，刷新页面后还在同一个宝宝
-    const baby = App.babies.find(b => b.id === babyId);
-    document.getElementById('currentBabyName').textContent = `${baby.name} (${baby.age})`;
+    syncBabyUI();
     if (App.currentPage) { refreshCurrentPage(); } else { loadDashboard(); }
 }
 
@@ -2396,14 +2605,66 @@ NAV_HUBS.forEach(g => {
 });
 HUB_OF['ai'] = 'system'; // 兜底
 
+// 已并进宿主 Tab 的虚拟页：没有独立 section，但面包屑 / 顶栏标题仍要有归属
+const NAV_ALIAS = {
+    'followup': { hub: 'record', group: '健康', label: '随访' },
+    'temperature': { hub: 'record', group: '健康', label: '体温' },
+    'vaccine': { hub: 'record', group: '健康', label: '疫苗' },
+    'med-reminder': { hub: 'record', group: '健康', label: '用药提醒' },
+    'sleep-analysis': { hub: 'growth', group: '睡眠', label: '睡眠分析' },
+    'milestone-review': { hub: 'growth', group: '回顾', label: '成长回顾' },
+};
+
+/** page id -> { hub, group, label }：面包屑、顶栏标题、侧栏高亮共用同一份归属 */
+function navEntryOf(page) {
+    if (NAV_ALIAS[page]) return NAV_ALIAS[page];
+    for (const g of NAV_HUBS) {
+        if (g.page === page) return { hub: g.hub, group: '', label: g.label };
+        for (const gr of (g.groups || [])) {
+            const it = (gr.items || []).find(i => i.page === page);
+            if (it) return { hub: g.hub, group: gr.title, label: it.label };
+        }
+        const it = (g.items || []).find(i => i.page === page);
+        if (it) return { hub: g.hub, group: '', label: it.label };
+    }
+    return null;
+}
+
+// 宫格条目：按设计稿做成「色调图标 + 名称 + 一句说明 + 箭头」的行，
+// 每类记录有自己的颜色（与首页快捷入口、时间线同一套 --nx-tone-*）。
+const NAV_TONE = {
+    feeding: 'feeding', pumping: 'feeding', solidfood: 'food', recipes: 'food',
+    'sleep-record': 'sleep', 'sleep-analysis': 'sleep', pattern: 'sleep',
+    'diaper-record': 'diaper',
+    growth: 'growth', milestones: 'growth', leap: 'growth', reports: 'growth',
+    timeline: 'growth', bmi: 'growth', 'month-guide': 'growth', asq: 'growth', tummytime: 'growth',
+    care: 'care', diary: 'care', photos: 'care', activities: 'care',
+    teeth: 'health', fontanelle: 'health', health: 'health', followup: 'health',
+    temperature: 'health', vaccine: 'health', 'med-reminder': 'health',
+};
+const NAV_SUB = {
+    feeding: '母乳 / 配方奶', pumping: '吸奶量与时长', solidfood: '辅食与过敏观察', recipes: '按阶段挑食谱',
+    'sleep-record': '小睡 / 夜觉', 'sleep-analysis': '时长与节律', pattern: '一天怎么过的',
+    'diaper-record': '小便 / 大便',
+    growth: '身高体重曲线', milestones: '第一次与小成就', leap: '飞跃期与发育跳跃', reports: '阶段成长报告',
+    timeline: '全部记录按时间排', bmi: '身高体重指数', 'month-guide': '这个月该关注什么', asq: '发育筛查问卷', tummytime: '俯卧抬头练习',
+    care: '洗澡 / 抚触 / 户外', diary: '随手记一笔', photos: '相册与成长影集', activities: '一起玩什么',
+    teeth: '出牙顺序与时间', fontanelle: '囟门闭合记录', health: '体检 / 疫苗 / 用药', followup: '下一次检查',
+    temperature: '体温曲线', vaccine: '接种计划与记录', 'med-reminder': '按时吃药',
+    sounds: '白噪音与安抚音', countdowns: '生日 / 复查 / 旅行', ai: '问点什么', knowledge: '育儿百科',
+    wiki: '知识库', settings: '偏好与数据', about: '版本与说明',
+};
+
 function makeNavTile(it) {
     const b = document.createElement('button');
     b.type = 'button';
-    b.className = 'nav-item';
+    b.className = 'nav-item nx-tone-' + (NAV_TONE[it.page] || 'tool');
     b.dataset.page = it.page;
+    const sub = NAV_SUB[it.page] ? '<span class="nav-sub">' + NAV_SUB[it.page] + '</span>' : '';
     b.innerHTML =
         '<span class="nav-icon"><svg class="ic-svg" viewBox="0 0 24 24" aria-hidden="true"><use href="#' + it.icon + '"/></svg></span>' +
-        '<span class="nav-label">' + it.label + '</span>';
+        '<span class="nav-body"><span class="nav-label">' + it.label + '</span>' + sub + '</span>' +
+        '<svg class="ic-svg nav-chev" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-chev-right"/></svg>';
     return b;
 }
 
@@ -2423,8 +2684,9 @@ function buildHubPages() {
             row.className = 'hub-group';
             if (gr.title) {
                 const t = document.createElement('div');
-                t.className = 'hub-group-title';
-                t.textContent = gr.title;
+                t.className = 'hub-group-head';
+                t.innerHTML = '<span class="hub-group-title">' + gr.title + '</span>' +
+                    '<span class="hub-group-count">' + (gr.items || []).length + ' 项</span>';
                 row.appendChild(t);
             }
             const box = document.createElement('div');
@@ -2443,6 +2705,148 @@ function initBottomTabs() {
             if (g) switchPage(g.page);
         });
     });
+}
+
+// ==================== 侧边栏（平板 / 桌面） ====================
+// 与底部五栏同源（NAV_HUBS），只是把二级入口直接摊开：宽屏上一次点击到达任意功能页，
+// 不再经过「底部 tab → 宫格 → 功能页」三层。手机端不显示，导航仍走底部五栏。
+// 分组标题（喂养 / 睡眠 / 日常…）是可点击的折叠开关：此前是死 <div>，看着像按钮点了没反应。
+// 收起状态按「hub:分组名」存 localStorage；切到该组内页面时自动展开，避免当前页被藏起来。
+const SIDE_GROUP_STATE_KEY = 'babycare.side.collapsedGroups.v1';
+function _sideCollapsedGroups() {
+    try {
+        const arr = JSON.parse(localStorage.getItem(SIDE_GROUP_STATE_KEY) || '[]');
+        return new Set(Array.isArray(arr) ? arr : []);
+    } catch (e) { return new Set(); }
+}
+function _saveSideCollapsedGroups(set) {
+    try { localStorage.setItem(SIDE_GROUP_STATE_KEY, JSON.stringify([...set])); } catch (e) { }
+}
+function buildSidebar() {
+    const nav = document.getElementById('sideNav');
+    if (!nav) return;
+    const icon = id => '<svg class="ic-svg" viewBox="0 0 24 24" aria-hidden="true"><use href="#' + id + '"/></svg>';
+    const collapsed = _sideCollapsedGroups();
+    let html = '';
+    NAV_HUBS.forEach(g => {
+        if (g.hub === 'home') {
+            html += '<button type="button" class="side-item" data-page="' + g.page + '" title="' + g.label + '">' +
+                icon(g.icon) + '<span class="side-item__label">' + g.label + '</span></button>';
+            return;
+        }
+        const groups = g.groups || [{ title: '', items: g.items || [] }];
+        const body = groups.map(gr => {
+            const items = (gr.items || []).map(it =>
+                '<button type="button" class="side-item side-item--sub" data-page="' + it.page + '">' + it.label + '</button>'
+            ).join('');
+            if (!gr.title) return items;
+            const key = g.hub + ':' + gr.title;
+            const isCollapsed = collapsed.has(key);
+            return '<div class="side-group' + (isCollapsed ? ' is-collapsed' : '') + '" data-group-key="' + key + '">' +
+                '<button type="button" class="side-group__head" aria-expanded="' + (!isCollapsed) + '" title="展开或收起「' + gr.title + '」">' +
+                    '<span class="side-group__label">' + gr.title + '</span>' +
+                    icon('icon-chev-down') +
+                '</button>' +
+                '<div class="side-group__items">' + items + '</div>' +
+            '</div>';
+        }).join('');
+        html += '<div class="side-section" data-hub="' + g.hub + '">' +
+            '<div class="side-section__head">' +
+                '<button type="button" class="side-item side-section__main" data-page="' + g.page + '" title="' + g.label + '">' +
+                    icon(g.icon) + '<span class="side-item__label">' + g.label + '</span>' +
+                    '<span class="side-item__count">' + hubItems(g).length + '</span>' +
+                '</button>' +
+                '<button type="button" class="side-section__chev" aria-label="展开或收起' + g.label + '" aria-expanded="true">' + icon('icon-chev-down') + '</button>' +
+            '</div>' +
+            '<div class="side-section__body">' + body + '</div>' +
+        '</div>';
+    });
+    nav.innerHTML = html;
+}
+
+function initSidebar() {
+    const side = document.getElementById('appSidebar');
+    if (!side) return;
+    // 事件委托：条目由 buildSidebar 动态生成，监听挂在容器上
+    side.addEventListener('click', e => {
+        const gHead = e.target.closest('.side-group__head');
+        if (gHead) {
+            const grp = gHead.closest('.side-group');
+            if (grp) {
+                const collapsedNow = grp.classList.toggle('is-collapsed');
+                gHead.setAttribute('aria-expanded', String(!collapsedNow));
+                const set = _sideCollapsedGroups();
+                const key = grp.dataset.groupKey;
+                if (key) {
+                    if (collapsedNow) set.add(key); else set.delete(key);
+                    _saveSideCollapsedGroups(set);
+                }
+            }
+            return;
+        }
+        const chev = e.target.closest('.side-section__chev');
+        if (chev) {
+            const sec = chev.closest('.side-section');
+            const collapsedNow = sec.classList.toggle('is-collapsed');
+            chev.setAttribute('aria-expanded', String(!collapsedNow));
+            return;
+        }
+        const item = e.target.closest('.side-item');
+        if (item && item.dataset.page) switchPage(item.dataset.page);
+    });
+    const baby = document.getElementById('sideBaby');
+    if (baby) baby.addEventListener('click', showBabyListModal);
+}
+
+/** 顶栏面包屑 + 手机端标题 + 侧栏高亮。switchPage 的两条分支都要调。 */
+function updateNavChrome(page) {
+    const entry = navEntryOf(page);
+    const hub = NAV_HUBS.find(g => g.hub === (entry ? entry.hub : HUB_OF[page]));
+    const crumbs = document.getElementById('appCrumbs');
+    if (crumbs) {
+        const parts = [];
+        if (hub) parts.push(hub.label);
+        if (entry && entry.group) parts.push(entry.group);
+        if (entry && hub && entry.hub !== 'home' && entry.label !== hub.label) parts.push(entry.label);
+        crumbs.innerHTML = parts.map((t, i) =>
+            (i ? '<svg class="ic-svg" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-chev-right"/></svg>' : '') +
+            '<span' + (i === parts.length - 1 ? ' class="is-current"' : '') + '>' + t + '</span>'
+        ).join('');
+    }
+    // 手机端：一级页显示品牌名，子页显示页面名
+    setText('appTitle', entry && entry.hub !== 'home' ? entry.label : '育儿宝');
+
+    document.querySelectorAll('#sideNav .side-item').forEach(b => b.classList.toggle('active', b.dataset.page === page));
+    document.querySelectorAll('#sideNav .side-section').forEach(sec => {
+        const hit = !!sec.querySelector('[data-page="' + page + '"]');
+        sec.classList.toggle('is-current', hit);
+        if (hit) {
+            sec.classList.remove('is-collapsed');
+            const secChev = sec.querySelector('.side-section__chev');
+            if (secChev) secChev.setAttribute('aria-expanded', 'true');
+        }
+    });
+    // 当前页所在分组若被收起，自动展开并更新记忆，保证高亮项可见
+    document.querySelectorAll('#sideNav .side-group').forEach(grp => {
+        if (!grp.querySelector('.side-item.active') || !grp.classList.contains('is-collapsed')) return;
+        grp.classList.remove('is-collapsed');
+        const head = grp.querySelector('.side-group__head');
+        if (head) head.setAttribute('aria-expanded', 'true');
+        const set = _sideCollapsedGroups();
+        if (grp.dataset.groupKey) {
+            set.delete(grp.dataset.groupKey);
+            _saveSideCollapsedGroups(set);
+        }
+    });
+}
+
+/** 顶栏与侧栏的宝宝信息：列表接口一到就同步，不依赖首页是否加载过 */
+function syncBabyUI() {
+    const baby = (App.babies || []).find(b => b.id === App.currentBaby);
+    setText('currentBabyName', baby ? baby.name + ' (' + tt(baby.age || '') + ')' : '请选择宝宝');
+    setText('sideBabyName', baby ? baby.name : '请选择宝宝');
+    setText('sideBabyInitial', baby ? (baby.name || '宝').slice(0, 1) : '宝');
+    setText('sideBabyMeta', baby ? tt(baby.age || '') : '--');
 }
 
 // ==================== 页面导航历史 ====================
@@ -2515,6 +2919,10 @@ function updateBackButton() {
 
 function switchPage(page) {
     console.log('[switchPage] 切换到:', page);
+    // 上一页的提示不该跟到新页面：阶段报告这类页面会在加载时弹“记录时长异常”，
+    // 用户马上切页时，黑色 toast 会停在屏幕中央挡住新页面的内容。
+    const _pageToast = document.getElementById('toast');
+    if (_pageToast) _pageToast.classList.remove('show');
     const prevPage = App.currentPage;
     App.currentPage = page;
 
@@ -2568,6 +2976,7 @@ function switchPage(page) {
         document.querySelectorAll('.nav-tab').forEach(t => t.classList.toggle('active', t.dataset.hub === aliasHub));
         updateBackButton();
         renderRelatedLinks(page);
+        updateNavChrome(page);
         return;
     }
 
@@ -2616,6 +3025,7 @@ function switchPage(page) {
 
     // 渲染底部「相关功能」跳转条
     renderRelatedLinks(page);
+    updateNavChrome(page);
 }
 
 // 各页面的数据加载分支。抽成独立函数，供切换页面与切换宝宝时复用，
@@ -2768,6 +3178,7 @@ function loadPageData(page) {
             loadActivities();
             break;
         case 'teeth':
+            initTeethPage();
             loadTeethRecords();
             break;
         case 'health':
@@ -2779,6 +3190,7 @@ function loadPageData(page) {
         case 'solidfood':
             loadSolidFoodRecords();
             loadSolidFoodStats();
+            loadFoodWatch();
             break;
     }
 }
@@ -3039,6 +3451,31 @@ function renderHomeRecent(records) {
             '<div class="home-recent-time">' + time + '</div>' +
         '</div>';
     }).join('');
+    applyHomeRecentFilter();
+}
+
+/**
+ * 首页「最近记录」的类型筛选：按钮是静态写在 HTML 里的（全部/喂奶/睡眠/尿布/照护），
+ * 这里只按条目的类型类名切显隐。切换页面或刷新数据后重渲染，筛选状态要保留，
+ * 否则每次刷新都跳回「全部」。
+ */
+function filterHomeRecent(type, btn) {
+    App.homeRecentFilter = type;
+    const bar = document.getElementById('homeRecentFilters');
+    if (bar && btn) {
+        bar.querySelectorAll('.nx-chip').forEach(b => b.classList.toggle('is-active', b === btn));
+    }
+    applyHomeRecentFilter();
+}
+
+function applyHomeRecentFilter() {
+    const type = App.homeRecentFilter || 'all';
+    document.querySelectorAll('#homeRecentList .home-recent-item').forEach(el => {
+        // 吸奶归到喂奶下：两者在首页都是「喂养」语义，分两个按钮没有意义
+        const hit = type === 'all' || el.classList.contains(type) ||
+            (type === 'feeding' && el.classList.contains('pumping'));
+        el.style.display = hit ? '' : 'none';
+    });
 }
 
 // ==================== 首页「看某一天」（回看） ====================
@@ -3047,6 +3484,7 @@ function renderHomeRecent(records) {
 //            ② 概览三卡（喂奶次数 / 睡眠时长 / 尿布数）可以由事件直接算出来，
 //               与 dashboard 里那三条 SQL 的口径相同，算出来的数不会打架。
 let homeViewDate = null;   // null = 看今天（走 dashboard 原路径），否则是 YYYY-MM-DD
+let homeBabyAge = '';      // 首页副标题用的月龄（dashboard 的 baby_profile.age 到手后才有）
 
 /** 2026-08-15 -> 8月15日（非本年才补年份）；今天/昨天给口语词 */
 function humanizeDateCN(dateStr) {
@@ -3069,6 +3507,18 @@ function setHomeGreetingSuffix(suffix) {
     }
 }
 
+/** 今天的日期：中文「12月18日 周五」/ 英文「Dec 18, Fri」 */
+function formatTodayCN() {
+    const t = new Date();
+    if (window.i18n && window.i18n.getLang && window.i18n.getLang() === 'en') {
+        const wd = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'][t.getDay()];
+        const mo = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun',
+            'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'][t.getMonth()];
+        return mo + ' ' + t.getDate() + ', ' + wd;
+    }
+    return (t.getMonth() + 1) + '月' + t.getDate() + '日 周' + '日一二三四五六'[t.getDay()];
+}
+
 /** 回看态 / 今日态的文案与区块显隐（两种形态都从这里统一切换，别各写一份） */
 function applyHomeDateUI() {
     const d = homeViewDate;
@@ -3077,6 +3527,9 @@ function applyHomeDateUI() {
     setHomeGreetingSuffix(past ? humanizeDateCN(d) : '今日');
     setText('homeStatsTitle', (past ? humanizeDateCN(d) : '今日') + '概览');
     setText('homeRecentTitle', past ? '那天的记录' : '最近记录');
+    setText('homeSub', past
+        ? humanizeDateCN(d) + ' · 回看模式'
+        : formatTodayCN() + (homeBabyAge ? ' · ' + tt(homeBabyAge) : ''));
 
     // 回看是只读视图：录入入口和「最新测量」两块都收起来 ——
     // 免得在一份历史数据下面摆一排「现在记录」的按钮造成误点。
@@ -3123,24 +3576,35 @@ function setHomeDate(dateStr) {
     loadDashboard();
 }
 
-/** 回看某一天：取那天的全部事件 -> 概览三卡 + 当天明细 */
+/** 回看某一天：取那天的全部事件 -> 概览三卡 + 当天明细 + 那天的奶量卡 */
 function loadHomeDayView(dateStr) {
+    // 月历跟随回看日期：切到该日期所在月份（C8 —— 概览区每个块都要尊重所选日期，
+    // 在 11 月的月历旁摆一张 12 月的格子同样让人误会）
+    loadMonthGrid(String(dateStr).slice(0, 7));
     const container = document.getElementById('homeRecentList');
     const params = new URLSearchParams();
     params.set('from', dateStr);
     params.set('to', dateStr);
     params.set('limit', String(TIMELINE_LIMIT));
 
+        const __fresh = latestSeq('timeline');
     api(`/api/babies/${App.currentBaby}/timeline?${params.toString()}`).then(res => {
+        if (!__fresh()) return;
+        // 连点日期条时，先发的请求可能后回：只认「当前选中的还是这个日期」的响应
+        if (homeViewDate !== dateStr) return;
         if (!res.success) return;
         const events = res.data || [];
 
         // 口径与 dashboard 的今日统计一致：喂奶条数 / 睡眠总分钟 / 尿布条数
-        setText('homeFeedingCount', events.filter(e => e.type === 'feeding').length);
-        setText('homeSleepTime', formatHomeDuration(
-            events.filter(e => e.type === 'sleep')
-                .reduce((s, e) => s + (e.duration_minutes || 0), 0)));
-        setText('homeDiaperCount', events.filter(e => e.type === 'diaper').length);
+        const feedingCount = events.filter(e => e.type === 'feeding').length;
+        const sleepMinutes = events.filter(e => e.type === 'sleep')
+            .reduce((s, e) => s + (e.duration_minutes || 0), 0);
+        const diaperCount = events.filter(e => e.type === 'diaper').length;
+        // 走 setHomeStat 而不是裸 setText：那天没记录时「0 / 0m」要弱化成空状态，
+        // 与看今天时同一套视觉（否则回看态三个 22px 粗体 0 看着像真有数据）
+        setHomeStat('homeFeedingCount', feedingCount, feedingCount > 0);
+        setHomeStat('homeSleepTime', formatHomeDuration(sleepMinutes), sleepMinutes > 0);
+        setHomeStat('homeDiaperCount', diaperCount, diaperCount > 0);
 
         if (container) {
             container.innerHTML = events.length === 0
@@ -3150,6 +3614,18 @@ function loadHomeDayView(dateStr) {
                     + '</div>';
         }
         applyHomeDateUI();
+    });
+
+    // 奶量卡：必须按「那天」重算，不能留着今天那份 ——
+    // 参考区间还要按那天的月龄估（6 月龄时的量不能拿 1 岁后的档位去比），
+    // 所以走专用接口拿整份 payload，与 dashboard.milk_target 同源同口径。
+    api(`/api/babies/${App.currentBaby}/milk-target?date=${encodeURIComponent(dateStr)}`).then(res => {
+        if (homeViewDate !== dateStr) return;
+        // 接口失败就整块收起：宁可留白，也不把今天的数据摆在历史日期下面
+        const mt = (res && res.success) ? (res.data || null) : null;
+        renderHomeMilkTarget(mt, { date: dateStr });
+        const amount = mt ? (Number(mt.today_amount) || 0) : 0;
+        setText('homeFeedingMl', amount > 0 ? `共 ${amount} ml` : '');
     });
 }
 
@@ -3471,12 +3947,129 @@ function exportYearlyReport() {
     }
 }
 
+/** 「1岁5个月」/「5个月」/「17 个月」→ 月龄；解析不出来返回 0 */
+function ageMonthsFromText(s) {
+    const t = String(s || '');
+    const y = parseInt((t.match(/(\d+)\s*岁/) || [])[1], 10) || 0;
+    const m = parseInt((t.match(/(\d+)\s*个月/) || [])[1], 10) || 0;
+    return y * 12 + m;
+}
+
+/** 按月龄给一档「推荐睡眠时长」区间文案（与首页指标卡脚注同一口径） */
+function sleepRecommendText(months) {
+    const r = months <= 4 ? '12-16' : months <= 12 ? '11-14' : '10-13';
+    if (window.i18n && window.i18n.getLang && window.i18n.getLang() === 'en') {
+        return 'Recommended ' + r + ' h';
+    }
+    return '推荐 ' + r + ' 小时';
+}
+
+// ==================== 首页记录月历 ====================
+// 当月每天一格：色深=当天记录密度（喂奶+尿布+照护次数），点某天跳时间线回看。
+// 状态是模块级的：翻月按钮在两次渲染之间记住当前月份。
+let _monthGridMonth = null;   // 'YYYY-MM'，null = 当月
+let _monthGridBound = false;
+
+function initMonthGrid() {
+    if (_monthGridBound) return;
+    _monthGridBound = true;
+    const shift = (delta) => {
+        if (!_monthGridMonth) {
+            const t = new Date();
+            _monthGridMonth = `${t.getFullYear()}-${String(t.getMonth() + 1).padStart(2, '0')}`;
+        }
+        const [y, m] = _monthGridMonth.split('-').map(Number);
+        const d = new Date(y, m - 1 + delta, 1);
+        _monthGridMonth = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+        loadMonthGrid(_monthGridMonth);
+    };
+    document.getElementById('homeMonthPrev')?.addEventListener('click', () => shift(-1));
+    document.getElementById('homeMonthNext')?.addEventListener('click', () => shift(1));
+}
+
+function loadMonthGrid(month) {
+    const wrap = document.getElementById('homeMonthWrap');
+    if (!wrap || !App.currentBaby) return;
+    initMonthGrid();
+    if (month) _monthGridMonth = month;
+
+    // query 先拼进变量再传给 api()：契约门禁从 api(`...`) 字面量抽路径，
+    // `${ternary}` 直接跟在路径后面会被当成 path 的一部分（`month-grid*`），
+    // 与后端路由比对不上 —— 端点本身由 verify_month_grid 真测覆盖。
+    let url = `/api/babies/${App.currentBaby}/month-grid`;
+    if (_monthGridMonth) url += `?month=${encodeURIComponent(_monthGridMonth)}`;
+    api(url).then(res => {
+        if (!res || !res.success) { wrap.style.display = 'none'; return; }
+        const data = res.data || {};
+        const days = data.days || [];
+        // 全月零记录就收起 —— 画一张全空格子会让人以为「每天都记了」
+        if (!days.some(d => d.feeding_count || d.diaper_count || d.care_count || d.sleep_minutes)) {
+            wrap.style.display = 'none';
+            return;
+        }
+        document.getElementById('homeMonthLabel').textContent =
+        `${data.month} · ` + tt(`${days.filter(d => d.feeding_count || d.diaper_count || d.care_count).length} 天有记录`);
+        renderMonthGrid(days, data.today);
+        wrap.style.display = '';
+    }).catch(() => { wrap.style.display = 'none'; });
+}
+
+function renderMonthGrid(days, today) {
+    const grid = document.getElementById('homeMonthGrid');
+    if (!grid || !days.length) return;
+    const first = new Date(days[0].date + 'T00:00:00');
+    const leading = (first.getDay() + 6) % 7;   // 周一=0（与国内周历一致）
+    const dens = d => (d.feeding_count || 0) + (d.diaper_count || 0) + (d.care_count || 0);
+    const maxDens = Math.max(1, ...days.map(dens));
+    const level = d => {
+        if (!dens(d)) return 0;
+        const r = dens(d) / maxDens;
+        return r > 0.66 ? 3 : r > 0.33 ? 2 : 1;
+    };
+    const en = window.i18n && window.i18n.getLang && window.i18n.getLang() === 'en';
+    const dow = (en ? ['M', 'T', 'W', 'T', 'F', 'S', 'S'] : ['一', '二', '三', '四', '五', '六', '日'])
+        .map(w => `<span class="home-month-dow">${w}</span>`).join('');
+    const cells = Array(leading).fill('<span class="home-month-cell is-blank"></span>').concat(days.map(d => {
+        const lv = level(d);
+        const hrs = Math.round((d.sleep_minutes || 0) / 6) / 10;
+        const tip = (en
+            ? [`Feeding ${d.feeding_count || 0}`, `Diaper ${d.diaper_count || 0}`,
+               `Sleep ${hrs} h`, `Care ${d.care_count || 0}`]
+            : [`喂奶 ${d.feeding_count || 0} 次`, `尿布 ${d.diaper_count || 0} 次`,
+               `睡眠 ${hrs} 小时`, `照护 ${d.care_count || 0} 次`]).join(' · ');
+        return `<button type="button" class="home-month-cell${lv ? ` lv-${lv}` : ''}${d.date === today ? ' is-today' : ''}"
+                    title="${escapeHtml(d.date)} ${escapeHtml(tip)}"
+                    onclick="jumpToTimelineDay('${d.date}')">${Number(d.date.slice(8, 10))}</button>`;
+    }));
+    grid.innerHTML = dow + cells.join('');
+}
+
+/** 点月历某天 → 跳时间线并定位到那一天（自定义范围 = 当天）。
+ *  走真实的页面控件（timelineDays=custom + from/to），用户落地后还能改范围。 */
+function jumpToTimelineDay(date) {
+    const daysEl = document.getElementById('timelineDays');
+    if (daysEl) {
+        daysEl.value = 'custom';
+        const from = document.getElementById('timelineFrom');
+        const to = document.getElementById('timelineTo');
+        if (from) from.value = date;
+        if (to) to.value = date;
+        const box = document.getElementById('timelineCustomRange');
+        if (box) box.style.display = '';
+    }
+    switchPage('timeline');
+    loadTimeline();
+}
+
 function loadDashboard() {
     if (!App.currentBaby) return;
-
     // 「那年今天」两条分支都要：看今天就找往年的今天，
     // 回看某天就找往年的那一天（接口收 date 参数）。
     loadHomeMemories(homeViewDate);
+    // 月历跟随所选日期：看今天 → 记住的月份（默认当月）；回看历史日期 →
+    // 切到那个月。不能在回看态摆当月 —— 页面其它块都是历史日期，
+    // 一张「12 月」的月历夹在中间会让人以为是「那天所在月份」的数据（C8）。
+    loadMonthGrid(homeViewDate ? homeViewDate.slice(0, 7) : _monthGridMonth);
 
     // 回看某一天时走独立分支：复用时间线接口取那天的数据。
     // 放在这里（而不是只在点日期条时）是为了让 switchPage、切宝宝等
@@ -3486,7 +4079,9 @@ function loadDashboard() {
         return;
     }
 
+        const __fresh = latestSeq('dashboard');
     api(`/api/babies/${App.currentBaby}/dashboard`).then(res => {
+        if (!__fresh()) return;
         if (!res.success) return;
         const data = res.data || {};
 
@@ -3496,6 +4091,7 @@ function loadDashboard() {
         const bp = data.baby_profile;
         if (bp) {
             const name = bp.name || '宝宝';
+            homeBabyAge = bp.age || '';
             setText('homeBabyName', name);
             setText('homeProfileName', name);
             setText('homeBabyInitial', (name || '宝').slice(0, 1));
@@ -3519,8 +4115,20 @@ function loadDashboard() {
             (Number(diaper.count) || 0) > 0);
         // 今日奶量：后端真实字段是 total_amount（此前写过 feeding.ml/amount/total_ml，
         // 与返回体从未对上，这行等于从未生效——字段名必须对着返回体核）
-        if (mlToday != null && mlToday > 0) {
-            setHomeStat('homeFeedingCount', `${feedingCount} · ${mlToday}ml`, true);
+        // 新版式里次数与奶量分开放：次数是大数字，奶量是它下面的一行说明。
+        setText('homeFeedingMl', mlToday != null && mlToday > 0 ? `共 ${mlToday} ml` : '');
+
+        // 指标卡脚注：睡眠给「按年龄的推荐区间」，尿布给「上次换的时间」。
+        // 两行都只做说明，数值本身还是上面的大数字。
+        const sleepMeta = document.querySelector('#page-dashboard .home-stat-card.sleep .nx-kpi__meta');
+        if (sleepMeta) {
+            const months = ageMonthsFromText(homeBabyAge);
+            sleepMeta.textContent = months ? sleepRecommendText(months) : '';
+        }
+        const diaperMeta = document.querySelector('#page-dashboard .home-stat-card.diaper .nx-kpi__meta');
+        if (diaperMeta) {
+            const lastDiaper = (data.recent_records || []).find(r => r.type === 'diaper');
+            diaperMeta.textContent = lastDiaper && lastDiaper.time ? '上次 ' + lastDiaper.time : '';
         }
 
         // 今日奶量目标（估算不可用 → 整块隐藏，不硬编）
@@ -3570,13 +4178,46 @@ function renderHomeBodyData(growth) {
         : '还没有测量记录，点右边「记一次」');
 }
 
+const MILK_STATUS_LABELS = {
+    in_range: '参考范围内',
+    below: '低于参考',
+    above: '高于参考',
+    partial: '记录不完整',
+    empty: '待记录',
+    custom: '自定义',
+    approx: '参考值'
+};
+
 /**
- * 首页「今日奶量」卡：目标 vs 实际 + 进度条。
- * milk_target 为 null（没生日 / 数据异常）时整块隐藏——估算不可用就留白，不硬编。
+ * 奶量卡标题：今天叫「今日奶量」，回看某天就叫那一天的日期。
+ * 历史数据上顶着一句「今日奶量」，是这块最容易把人带偏的地方。
  */
-function renderHomeMilkTarget(mt) {
+function milkCardTitle(dateStr) {
+    const p = String(dateStr || '').split('-');
+    const m = parseInt(p[1], 10);
+    const d = parseInt(p[2], 10);
+    return (m && d) ? `${m}月${d}日奶量` : '今日奶量';
+}
+
+/**
+ * 首页奶量卡：参考区间 vs 实际 + 区间进度条。
+ * milk_target 为 null（没生日 / 数据异常）时整块隐藏——估算不可用就留白，不硬编。
+ * 自定义目标（医生方案）仍按单个目标显示，不伪装成参考区间。
+ *
+ * opts.date：这张卡讲的是哪一天（YYYY-MM-DD），缺省 = 今天（dashboard 那份数据）。
+ *   传了就是「回看某一天」：标题换成日期、状态文案换成过去时说法、收起「调整」
+ *   ——回看是只读视图，那个按钮改的是当前的自定义目标，摆在那儿必然被误点。
+ */
+function renderHomeMilkTarget(mt, opts) {
     const card = document.getElementById('homeMilkCard');
     if (!card) return;
+    const viewDate = (opts && opts.date) || '';
+    const isPast = !!viewDate;
+    // 标题与只读态先落定，再决定整块显隐：否则切回今天时标题会残留上一天的日期
+    setText('homeMilkTitleText', milkCardTitle(viewDate));
+    const editBtn = document.getElementById('milkTargetEditBtn');
+    if (editBtn) editBtn.style.display = isPast ? 'none' : '';
+    card.dataset.viewDate = viewDate;   // 说明弹窗据此把「今日统计」改叫「当日统计」
     if (!mt || !mt.target_ml) {
         card.style.display = 'none';
         return;
@@ -3586,21 +4227,189 @@ function renderHomeMilkTarget(mt) {
     // （内联样式优先级高于样式表，只有 !important 能压过它）。
     card.style.display = 'flex';
     window.__homeMilkTarget = mt;  // 目标弹窗回填用
-    setText('homeMilkNow', `${mt.today_amount != null ? mt.today_amount : 0}`);
-    setText('homeMilkTarget', mt.target_ml);
-    setText('homeMilkPercent', `${mt.percent != null ? mt.percent : 0}%`);
-    // 进度条封顶 100%（达成率数字保留真实值）
+
+    const target = Number(mt.target_ml) || 0;
+    const actual = Math.max(0, Number(mt.today_amount) || 0);
+    const min = mt.min_ml != null ? Number(mt.min_ml) : null;
+    const max = mt.max_ml != null ? Number(mt.max_ml) : null;
+    let rangeType = mt.range_type;
+    if (!rangeType) {
+        if (mt.method === 'custom') rangeType = 'target';
+        else if (min != null && max != null && min !== max) rangeType = 'range';
+        else if (min != null && max == null) rangeType = 'at_least';
+        else rangeType = 'approx';
+    }
+    let status = mt.status;
+    if (!status) {
+        if (mt.method === 'custom') status = 'custom';
+        else if (rangeType === 'approx') status = 'approx';
+        else if (actual <= 0) status = 'empty';
+        else if (min != null && actual < min) status = (Number(mt.unmeasured_count) || 0) > 0 ? 'partial' : 'below';
+        else if (max != null && actual > max) status = 'above';
+        else if ((Number(mt.unmeasured_count) || 0) > 0 && max != null) status = 'partial';
+        else status = 'in_range';
+    }
+
+    setText('homeMilkNow', `${actual}`);
+    // 回看某天且那天一条奶类记录都没有：写「待记录」是错的（那天已经过去了，
+    // 想记也记不了），应该是「无记录」。
+    setText('homeMilkPercent', (isPast && status === 'empty')
+        ? '无记录' : (MILK_STATUS_LABELS[status] || '参考值'));
+    const badge = document.getElementById('homeMilkPercent');
+    if (badge) badge.dataset.status = status;
+    card.classList.toggle('is-in-range', status === 'in_range');
+    card.classList.toggle('is-below', status === 'below');
+    card.classList.toggle('is-above', status === 'above');
+    card.classList.toggle('is-partial', status === 'partial');
+
+    let refLabel = '参考';
+    let targetText = `${target}`;
+    if (rangeType === 'range' && min != null && max != null) {
+        targetText = `${min}–${max}`;
+    } else if (rangeType === 'at_least' && min != null) {
+        refLabel = '参考';
+        targetText = `≥${min}`;
+    } else if (rangeType === 'approx') {
+        refLabel = '约';
+        targetText = `${target}`;
+    } else if (mt.method === 'custom') {
+        refLabel = '目标';
+        targetText = `${target}`;
+    }
+    setText('homeMilkRefLabel', refLabel);
+    setText('homeMilkTarget', targetText);
+
+    // 区间条：轨道上的色带标出参考区间；实心条表示今日已记录奶量。
+    // 满量程取「参考上限 × 1.2」，给上限以上留 20% 余量——否则区间带会一直顶到轨道最右端，
+    // 看起来像进度条尾巴，而不是一个可定位的参考区间。
+    // 低于参考时实心条停在区间左侧；高于上限时封顶满条，具体状态由右上角文案提示。
     const bar = document.getElementById('homeMilkBar');
-    if (bar) bar.style.width = `${Math.min(mt.percent || 0, 100)}%`;
-    setText('homeMilkDetail', mt.detail || '');
+    const rangeEl = document.getElementById('homeMilkBarRange');
+    let fillPct = 0;
+    const hasRange = rangeType === 'range' && min != null && max != null && max > min && max > 0;
+    if (hasRange) {
+        const scaleMax = max * 1.2;
+        fillPct = Math.min(actual / scaleMax * 100, 100);
+        if (rangeEl) {
+            const bandLeft = Math.max(0, Math.min(100, min / scaleMax * 100));
+            const bandWidth = Math.max(0, Math.min(100 - bandLeft, (max - min) / scaleMax * 100));
+            rangeEl.style.display = 'block';
+            rangeEl.style.left = `${bandLeft}%`;
+            rangeEl.style.width = `${bandWidth}%`;
+        }
+    } else {
+        if (rangeEl) rangeEl.style.display = 'none';
+        const denom = rangeType === 'at_least' && min > 0 ? min : target;
+        fillPct = denom > 0 ? Math.min(actual / denom * 100, 100) : 0;
+    }
+    if (bar) bar.style.width = `${fillPct}%`;
+
+    // 后端 detail 形如「13-24 月龄：奶量参考 400–600ml/天（月龄 13.5）」，
+    // 区间值已经在卡片上显示，正文只留月龄区间和当前月龄，避免一行塞满还要折行。
+    let detail = mt.detail
+        ? mt.detail.replace(/^([^：]+)：.*?（([^）]+)）\s*$/, '$1 · $2')
+            .replace(/·\s*月龄\s*([\d.]+)$/, '· $1 个月')
+        : '';
+    // 回看态补一句「当日 N 次」：只有进度条的话，看不出那天到底是几次喂出来的；
+    // 月龄说明此时也是**那一天**的月龄（后端按 as_of 算），不是今天的。
+    if (isPast) {
+        const cnt = Number(mt.today_count) || 0;
+        detail = `当日 ${cnt} 次` + (detail ? ' · ' + detail : '');
+    }
+    // 后端 detail 是自由中文串（阶段标签 + 指南来源），没法逐句翻：
+    // 英文界面只留冒号前那段阶段标签（可翻成 `2 mo`），参考量上方 `Reference ...` 已有
+    if (window.i18n && window.i18n.getLang && window.i18n.getLang() === 'en') {
+        detail = tt(String(detail).split('：')[0]);
+        if (/[\u4e00-\u9fff]/.test(detail)) detail = '';
+    }
+    setText('homeMilkDetail', detail);
 }
 
-/** 打开目标弹窗：自定义值回填输入框，自动估算则留空 */
+/** 奶量相关弹窗的焦点管理：打开记录触发元素，关闭后把焦点还回去 */
+function _milkModalRememberFocus(el) {
+    window.__milkModalReturnFocus = el || document.activeElement || null;
+}
+function _milkModalRestoreFocus() {
+    const el = window.__milkModalReturnFocus;
+    window.__milkModalReturnFocus = null;
+    if (!el || !document.contains(el)) return;
+    try {
+        const r = el.getBoundingClientRect();
+        if (r.width > 0 || r.height > 0) el.focus({ preventScroll: true });
+    } catch (e) {}
+}
+function _setMilkModalVisible(id, on) {
+    const el = document.getElementById(id);
+    if (!el) return;
+    el.classList.toggle('show', !!on);
+    el.setAttribute('aria-hidden', on ? 'false' : 'true');
+}
+
+/** 奶量参考说明：依据、估算口径、免责声明全部由后端下发，前端只渲染 */
+function openMilkInfoModal(returnEl) {
+    const cur = window.__homeMilkTarget;
+    if (!cur || (!cur.basis && !cur.disclaimer)) {
+        showToast('说明暂时无法获取，请稍后重试');
+        return;
+    }
+    setText('milkInfoBasis', cur.basis || '');
+    setText('milkInfoMethod', cur.method_note || '');
+    // 回看某一天时这整块讲的是那一天，标签跟着换，不然读起来像在说今天
+    const milkCard = document.getElementById('homeMilkCard');
+    const pastView = !!(milkCard && milkCard.dataset.viewDate);
+    setText('milkInfoTodayLabel', pastView ? '当日统计' : '今日统计');
+    setText('milkInfoTodayNote', cur.note || '按有 ml 记录的喂养统计；母乳亲喂未记量不计入');
+    const cautionBlock = document.getElementById('milkInfoCautionBlock');
+    if (cautionBlock) {
+        setText('milkInfoCaution', cur.caution || '');
+        cautionBlock.style.display = cur.caution ? '' : 'none';
+    }
+    setText('milkInfoDisclaimer', cur.disclaimer || '');
+    const link = document.getElementById('milkInfoSourceLink');
+    if (link) {
+        if (cur.source_url) {
+            link.href = cur.source_url;
+            link.style.display = '';
+        } else {
+            link.style.display = 'none';
+        }
+    }
+    _milkModalRememberFocus(returnEl || document.activeElement);
+    _setMilkModalVisible('milkInfoModal', true);
+    setTimeout(() => {
+        const ok = document.getElementById('milkInfoOkBtn');
+        if (ok) ok.focus({ preventScroll: true });
+    }, 30);
+}
+function closeMilkInfoModal() {
+    _setMilkModalVisible('milkInfoModal', false);
+    _milkModalRestoreFocus();
+}
+
+/** 打开目标弹窗：自定义值回填输入框，自动估算则留空；非自定义时隐藏「恢复自动估算」 */
 function openMilkTargetModal() {
     const input = document.getElementById('milkTargetInput');
     const cur = window.__homeMilkTarget;
     if (input) input.value = cur && cur.method === 'custom' ? cur.target_ml : '';
-    showModal('milkTargetModal');
+    const clearBtn = document.getElementById('clearMilkTargetBtn');
+    if (clearBtn) clearBtn.style.display = cur && cur.method === 'custom' ? '' : 'none';
+    _milkModalRememberFocus(document.activeElement);
+    _setMilkModalVisible('milkTargetModal', true);
+    setTimeout(() => {
+        if (input) {
+            try { input.focus({ preventScroll: true }); input.select(); } catch (e) {}
+        }
+    }, 30);
+}
+function closeMilkTargetModal() {
+    _setMilkModalVisible('milkTargetModal', false);
+    _milkModalRestoreFocus();
+}
+function _setMilkTargetBusy(busy) {
+    ['saveMilkTargetBtn', 'clearMilkTargetBtn'].forEach(id => {
+        const b = document.getElementById(id);
+        if (b) b.disabled = !!busy;
+    });
 }
 
 function initMilkTargetModal() {
@@ -3609,30 +4418,106 @@ function initMilkTargetModal() {
         editBtn.dataset.bound = '1';
         editBtn.addEventListener('click', openMilkTargetModal);
     }
+    const infoBtn = document.getElementById('milkInfoBtn');
+    if (infoBtn && !infoBtn.dataset.bound) {
+        infoBtn.dataset.bound = '1';
+        infoBtn.addEventListener('click', (e) => {
+            e.stopPropagation();
+            openMilkInfoModal(infoBtn);
+        });
+    }
+    const basisLink = document.getElementById('milkTargetBasisLink');
+    if (basisLink && !basisLink.dataset.bound) {
+        basisLink.dataset.bound = '1';
+        basisLink.addEventListener('click', () => {
+            closeMilkTargetModal();
+            openMilkInfoModal(editBtn || infoBtn);
+        });
+    }
+    ['closeMilkInfoModal', 'milkInfoOkBtn'].forEach(id => {
+        const btn = document.getElementById(id);
+        if (btn && !btn.dataset.bound) {
+            btn.dataset.bound = '1';
+            btn.addEventListener('click', closeMilkInfoModal);
+        }
+    });
     const closeBtn = document.getElementById('closeMilkTargetModal');
     if (closeBtn && !closeBtn.dataset.bound) {
         closeBtn.dataset.bound = '1';
-        closeBtn.addEventListener('click', () => hideModal('milkTargetModal'));
+        closeBtn.addEventListener('click', closeMilkTargetModal);
+    }
+    // 点击遮罩空白处关闭（仅这两个轻量弹窗；记录/计时类弹窗不适用）
+    [['milkInfoModal', closeMilkInfoModal], ['milkTargetModal', closeMilkTargetModal]].forEach(([id, fn]) => {
+        const overlay = document.getElementById(id);
+        if (overlay && !overlay.dataset.backdropBound) {
+            overlay.dataset.backdropBound = '1';
+            overlay.addEventListener('click', (e) => {
+                if (e.target === overlay) fn();
+            });
+        }
+    });
+    // Esc 关闭：优先关最上层的说明弹窗，其次目标弹窗
+    if (!window.__milkModalEscBound) {
+        window.__milkModalEscBound = true;
+        document.addEventListener('keydown', (e) => {
+            const info = document.getElementById('milkInfoModal');
+            const target = document.getElementById('milkTargetModal');
+            if (e.key === 'Tab') {
+                // 对话框内 Tab 循环：aria-modal 打开时焦点不应跑到背后页面
+                const open = (info && info.classList.contains('show')) ? info
+                    : ((target && target.classList.contains('show')) ? target : null);
+                if (!open) return;
+                const items = Array.from(open.querySelectorAll(
+                    'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), a[href]'
+                )).filter(el => el.offsetParent !== null);
+                if (!items.length) return;
+                const first = items[0];
+                const last = items[items.length - 1];
+                const active = document.activeElement;
+                if (e.shiftKey && (active === first || !open.contains(active))) {
+                    e.preventDefault();
+                    last.focus({ preventScroll: true });
+                } else if (!e.shiftKey && (active === last || !open.contains(active))) {
+                    e.preventDefault();
+                    first.focus({ preventScroll: true });
+                }
+                return;
+            }
+            if (e.key !== 'Escape' || e.defaultPrevented) return;
+            if (info && info.classList.contains('show')) {
+                e.preventDefault();
+                closeMilkInfoModal();
+                return;
+            }
+            if (target && target.classList.contains('show')) {
+                e.preventDefault();
+                closeMilkTargetModal();
+            }
+        });
     }
     const saveBtn = document.getElementById('saveMilkTargetBtn');
     if (saveBtn && !saveBtn.dataset.bound) {
         saveBtn.dataset.bound = '1';
         saveBtn.addEventListener('click', async () => {
+            if (saveBtn.disabled) return;
             const raw = (document.getElementById('milkTargetInput') || {}).value;
             if (raw !== '' && (isNaN(+raw) || +raw < 30 || +raw > 3000)) {
                 showToast('奶量目标应在 30-3000ml 之间');
                 return;
             }
             const body = raw === '' ? { custom_milk_target: null } : { custom_milk_target: +raw };
+            _setMilkTargetBusy(true);
             try {
                 const res = await api(`/api/babies/${App.currentBaby}`, { method: 'PUT', body });
                 showToast(res.success ? '目标已保存' : (res.message || '保存失败'));
                 if (res.success) {
-                    hideModal('milkTargetModal');
+                    closeMilkTargetModal();
                     loadDashboard();
                 }
             } catch (e) {
                 showToast('保存失败，请检查网络');
+            } finally {
+                _setMilkTargetBusy(false);
             }
         });
     }
@@ -3640,17 +4525,21 @@ function initMilkTargetModal() {
     if (clearBtn && !clearBtn.dataset.bound) {
         clearBtn.dataset.bound = '1';
         clearBtn.addEventListener('click', async () => {
+            if (clearBtn.disabled) return;
+            _setMilkTargetBusy(true);
             try {
                 const res = await api(`/api/babies/${App.currentBaby}`, {
                     method: 'PUT', body: { custom_milk_target: null }
                 });
                 showToast(res.success ? '已恢复自动估算' : (res.message || '操作失败'));
                 if (res.success) {
-                    hideModal('milkTargetModal');
+                    closeMilkTargetModal();
                     loadDashboard();
                 }
             } catch (e) {
                 showToast('操作失败，请检查网络');
+            } finally {
+                _setMilkTargetBusy(false);
             }
         });
     }
@@ -3664,14 +4553,28 @@ function initMilkTargetModal() {
 function renderHomeCountdowns(list, followup) {
     const wrap = document.getElementById('homeCountdowns');
     if (!wrap) return;
-    const chips = [];
-    // 随访 chip 排最前（体检是日程里最不能拖的）。
-    // 跳转目标是「健康档案 → 随访」Tab（虚拟页 id = followup），
-    // 不是看诊摘要 —— 随访规划 2026-10-17 从那儿搬走了。
+    const rows = [];
+    // 逾期 / 临近的徽标配色：<=0 红、<=7 橙、其余中性
+    const badgeHtml = (days) => {
+        if (days == null) return '';
+        const cls = days < 0 || days === 0 ? 'is-danger' : days <= 7 ? 'is-warning' : '';
+        const text = days < 0 ? `逾期 ${Math.abs(days)} 天` : days === 0 ? '就在今天' : `${days} 天后`;
+        return `<span class="home-cd-badge ${cls}">${text}</span>`;
+    };
+    const mdCN = (s) => {
+        if (!s) return '';
+        const p = String(s).slice(0, 10).split('-').map(n => parseInt(n, 10));
+        return p.length === 3 && p[2] ? `${p[1]}月${p[2]}日` : String(s);
+    };
+    // 随访排最前（体检是日程里最不能拖的）。跳转目标是「健康档案 → 随访」Tab。
     if (followup && followup.label) {
-        const d = followup.days_left;
-        const dayText = d === 0 ? '就在今天' : `${d} 天后`;
-        chips.push(`<button type="button" class="home-cd-chip is-followup" onclick="switchPage('followup')">🩺 ${escapeHtml(followup.label)} · ${dayText}</button>`);
+        const sub = [mdCN(followup.due_date || followup.date || ''), followup.place || followup.note || '']
+            .filter(Boolean).join(' · ');
+        rows.push(`<button type="button" class="home-cd-item nx-tone-health" onclick="switchPage('health'); activateHealthTab('followup')">
+            <span class="home-cd-icon"><svg class="ic-svg" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-stethoscope"/></svg></span>
+            <span class="home-cd-body"><span class="home-cd-title">${escapeHtml(followup.label)}</span>` +
+            (sub ? `<span class="home-cd-sub">${escapeHtml(sub)}</span>` : '') + `</span>
+            ${badgeHtml(followup.days_left)}</button>`);
     }
     const today = new Date();
     today.setHours(0, 0, 0, 0);
@@ -3681,19 +4584,27 @@ function renderHomeCountdowns(list, followup) {
             const t = new Date(cd.target_date + 'T00:00:00');
             days = Math.round((t - today) / 86400000);
         }
-        const dayText = days == null ? '' : (days === 0 ? '今天' : days > 0 ? `${days} 天后` : '已过期');
-        chips.push(`<button type="button" class="home-cd-chip" onclick="switchPage('countdowns')">⏰ ${escapeHtml(cd.title)} · ${dayText}</button>`);
+        rows.push(`<button type="button" class="home-cd-item nx-tone-care" onclick="switchPage('countdowns')">
+            <span class="home-cd-icon"><svg class="ic-svg" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-hourglass"/></svg></span>
+            <span class="home-cd-body"><span class="home-cd-title">${escapeHtml(cd.title)}</span>` +
+            (mdCN(cd.target_date) ? `<span class="home-cd-sub">${escapeHtml(mdCN(cd.target_date))}</span>` : '') + `</span>
+            ${badgeHtml(days)}</button>`);
     });
-    if (!chips.length) {
+    // 新版式里条目装在「即将到来」卡片里：没有条目时连卡片外壳一起收起来
+    const card = wrap.closest('.nx-upcoming');
+    if (!rows.length) {
         wrap.style.display = 'none';
+        if (card) card.style.display = 'none';
         return;
     }
     wrap.style.display = 'flex';
-    wrap.innerHTML = chips.join('');
+    wrap.innerHTML = rows.join('');
+    if (card) card.style.display = '';
 }
 
 function renderFeedingTrend(trendData) {
     const container = document.getElementById('feedingTrendChart');
+    if (!container) return;   // 这个 id 在 index.html 里没有（趋势图早改到别的容器），别让调用方一调就抛
     if (!trendData || trendData.length === 0) {
         container.innerHTML = '<p class="empty-tip">暂无数据</p>';
         return;
@@ -4062,6 +4973,7 @@ function showRecordModal(type) {
 
 function bindRecordFormEvents(type) {
     document.getElementById('cancelRecordForm')?.addEventListener('click', () => {
+        if (!guardModalTimerDismiss('recordModal')) return;
         if (type === 'feeding') {
             resetSideTimers();
             editingFeedingId = null;
@@ -4076,10 +4988,17 @@ function bindRecordFormEvents(type) {
     } else if (type === 'sleep') {
         document.getElementById('sleepForm')?.addEventListener('submit', function(e) {
             e.preventDefault();
+            const startVal = document.getElementById('sleepStart')?.value || '';
+            const endVal = document.getElementById('sleepEnd')?.value || null;
+            const rangeErr = validateSleepRange(startVal, endVal);
+            if (rangeErr) {
+                showToast.error(rangeErr);
+                return;
+            }
             const data = {
                 baby_id: App.currentBaby,
-                start_time: document.getElementById('sleepStart')?.value || '',
-                end_time: document.getElementById('sleepEnd')?.value || null,
+                start_time: startVal,
+                end_time: endVal,
                 sleep_quality: document.getElementById('sleepQuality')?.value || null,
                 note: document.getElementById('sleepNote')?.value || '',
                 author: readAuthor('sleepAuthor')
@@ -4208,11 +5127,17 @@ function initRecordPages() {
     // 吸奶弹窗关闭
     const closePumpingModal = document.getElementById('closePumpingModal');
     if (closePumpingModal) {
-        closePumpingModal.addEventListener('click', () => hideModal('pumpingModal'));
+        closePumpingModal.addEventListener('click', () => {
+            if (!guardModalTimerDismiss('pumpingModal')) return;
+            hideModal('pumpingModal');
+        });
     }
     const cancelPumpingForm = document.getElementById('cancelPumpingForm');
     if (cancelPumpingForm) {
-        cancelPumpingForm.addEventListener('click', () => hideModal('pumpingModal'));
+        cancelPumpingForm.addEventListener('click', () => {
+            if (!guardModalTimerDismiss('pumpingModal')) return;
+            hideModal('pumpingModal');
+        });
     }
 
     // 吸奶表单提交
@@ -4320,7 +5245,9 @@ function loadFeedingPage() {
     }
     params.set('limit', '200');
 
+        const __fresh = latestSeq('feeding.list');
     api(`/api/babies/${App.currentBaby}/feeding?${params.toString()}`).then(res => {
+        if (!__fresh()) return;
         // 🔴 失败必须让用户看见：早先这里只有 `if (!res.success) return;`，
         // 接口一挂列表就保持空白且毫无提示，用户只会以为"今天没记录"。
         if (!res.success) {
@@ -4334,61 +5261,145 @@ function loadFeedingPage() {
     bindFeedingPageControls();
 }
 
+/** 喂奶页最后一次 stats 响应 + 取数那天 + 取的哪个宝宝
+ *  三个都要记：跨零点要重拉（否则「今日 N 次」停在前一天），
+ *  切宝宝也要重拉（否则新宝宝的页面挂着上一个宝宝的「上次喂奶」）。 */
+let feedingStatsCache = null;
+let feedingStatsDay = '';
+let feedingStatsBaby = null;
+
 /** 顶部统计栏：今日次数 / 瓶喂总量 / 亲喂总时长 / 距上次 / 节奏 */
 function loadFeedingStats() {
-    api(`/api/babies/${App.currentBaby}/feeding/stats`).then(res => {
-        if (!res.success) return;
+    const baby = App.currentBaby;
+    if (!baby) return;
+        const __fresh = latestSeq('feeding.stats');
+    api(`/api/babies/${baby}/feeding/stats`).then(res => {
+        if (!__fresh()) return;
+        // 切了宝宝 / 换了天，晚到的旧响应不许盖上去
+        if (App.currentBaby !== baby) return;
+        if (!res.success) {
+            // 🔴 失败不能留着上一次的数字充数：宁可显示 '--' + 收起提醒条，
+            // 也别让人拿旧数据当真（与列表的 renderListError 同一原则）。
+            feedingStatsCache = null;
+            feedingStatsBaby = null;
+            setText('feedingTodayCount', '--');
+            setText('feedingTodayAmount', '--');
+            setText('feedingTodayBreast', '--');
+            const t = document.getElementById('feedingLastTime');
+            if (t) t.textContent = '--';
+            const a = document.getElementById('feedingLastAgo');
+            if (a) a.textContent = '';
+            const box = document.getElementById('feedingReminder');
+            if (box) box.style.display = 'none';
+            return;
+        }
         const d = res.data || {};
+        feedingStatsCache = d;
+        feedingStatsDay = getToday();
+        feedingStatsBaby = baby;
         const total = d.today_total || {};
         setText('feedingTodayCount', total.count || 0);
         // 瓶喂只认 bottle+mixed 的 ml，别把辅食克数加进去
         const bottleMl = total.bottle_ml != null ? total.bottle_ml : (total.amount || 0);
         setText('feedingTodayAmount', Math.round(bottleMl));
         setText('feedingTodayBreast', Math.round((total.breast_seconds || 0) / 60));
-
-        const lastEl = document.getElementById('feedingLastTime');
-        if (lastEl) {
-            lastEl.textContent = (d.minutes_since_last == null) ? '--' : formatAgoCN(d.minutes_since_last);
-        }
-        renderFeedingReminder(d);
+        renderFeedingLive();
     });
 }
 
-/** 距上次喂奶提醒条：超过设定小时数就变红提示；有节奏时带上「预计下次」 */
-function renderFeedingReminder(stats) {
+/** 只随「当前时间」变的那几个数：上次几点 / 多久前 / 预计下次。
+ *
+ *  🔴 为什么单独拎出来（2026-12-25 真机反馈「时间不对」）：
+ *  以前这些数在进页面那一刻算好、写进 DOM 就再没动过。手机 00:51 的截图里写着
+ *  「上次喂奶在 2小时45分前…还有约 15 分钟，预计 00:39 左右再喂」——
+ *  这三个数只有 00:24 那一刻才同时成立，页面就这么挂了 27 分钟没再算一次。
+ *  现在一律用「上次记录的绝对时间 + 当前时钟」现算，由 syncLiveAgo 每 10 秒刷一次。
+ */
+function renderFeedingLive() {
+    const stats = feedingStatsCache;
+    if (!stats) return;
+    const live = minutesSinceTime(stats.last_time);
+    const minutes = (live != null) ? live : stats.minutes_since_last;
+    renderFeedingLastChip(stats, minutes);
+    renderFeedingReminder(stats, minutes);
+}
+
+/** 「上次」小卡：绝对时间 + 多久前两个节点 —— 绝对时间短，不会被省略号把「分前」吃掉 */
+function renderFeedingLastChip(stats, minutes) {
+    const value = stats && stats.last_time;
+    const timeEl = document.getElementById('feedingLastTime');
+    if (timeEl) {
+        renderLastChipAt('feedingLastTime', 'feedingLastAgo', value);
+        // 接口值只在绝对时间解析不出来时兜底（正常永远走现算）
+        const agoEl = document.getElementById('feedingLastAgo');
+        if (agoEl && !agoEl.textContent) {
+            const m = Number(minutes);
+            if (minutes != null && isFinite(m) && m >= 0) agoEl.textContent = formatAgoCN(m);
+        }
+    }
+}
+
+/** 距上次喂奶提醒条：过了提醒间隔就变红；「预计下次」与「还有几分钟」必须同一把尺子。
+ *
+ *  🔴 以前一句话里混了两个基准：「距离 3 小时还有约 15 分钟」用设置里的提醒间隔，
+ *  「预计 00:39」用近 7 天平均间隔，两个数各算各的，屏幕上必然打架。
+ *  现在只留一个基准（有平均间隔用平均间隔，没有才退回提醒间隔），
+ *  且「预计 HH:MM」由「现在 + 还剩几分钟」推出，钟点与分钟数永远对得上。
+ */
+function renderFeedingReminder(stats, minutesArg) {
     const box = document.getElementById('feedingReminder');
     const textEl = document.getElementById('feedingReminderText');
     if (!box || !textEl) return;
 
-    const minutes = stats.minutes_since_last;
-    if (minutes == null) {
+    const minutes = (minutesArg === undefined) ? stats.minutes_since_last : minutesArg;
+    const m = Number(minutes);
+    // 负数是「记录的喂奶时间比现在还晚」，多半是时区/时钟不一致。
+    // 这种情况算不出「还有多久」，直接不显示，别写出「还有约 621 分钟」这种鬼话。
+    if (minutes == null || !isFinite(m) || m < 0) {
         box.style.display = 'none';
         return;
     }
 
     const hours = getFeedingReminderHours();
     const threshold = hours * 60;
-    const overdue = minutes >= threshold;
+    const avg = Number(stats.avg_interval_minutes);
+    const interval = (isFinite(avg) && avg > 0) ? Math.round(avg) : threshold;
+    const overdue = m >= threshold;
+
     box.style.display = 'flex';
     box.classList.toggle('overdue', overdue);
 
-    // 预计下次：用真实节奏（近 7 天平均间隔），没有就退回提醒阈值
-    let nextHint = '';
-    if (stats.next_expected) {
-        const nx = parseDateSafe(stats.next_expected);
-        if (nx) {
-            const p = n => String(n).padStart(2, '0');
-            nextHint = `，预计 ${p(nx.getHours())}:${p(nx.getMinutes())} 左右再喂`;
+    const left = Math.round(interval - m);   // >0 还没到点，<=0 已经过了
+    const when = hhmmAfter(left);
+    const ago = formatAgoCN(m);
+    if (isEnUI()) {
+        // 英文分支：ago 已自带 ago，句子不再套「在…前」；三个数仍用同一把尺子（见上方注释）
+        if (left > 0 && !overdue) {
+            textEl.textContent = `Last feed ${ago}, next around ${when} (in about ${left} min)`;
+        } else if (left > 0) {
+            textEl.textContent = `Last feed ${ago}, past the ${hours} h reminder; `
+                + `by the usual rhythm, next around ${when}`;
+        } else {
+            const lateEn = -left;
+            const tailEn = lateEn === 0
+                ? ', right on time — time to feed'
+                : `, ${lateEn} min late` + (overdue ? ' — time to feed' : ', almost due');
+            textEl.textContent = `Last feed ${ago}, next around ${when}${tailEn}`;
         }
-    } else if (stats.avg_interval_minutes) {
-        nextHint = `，平均间隔约 ${Math.round(stats.avg_interval_minutes)} 分钟`;
+        return;
     }
-
-    if (overdue) {
-        textEl.textContent = `距离上次喂奶已经 ${formatAgoCN(minutes)}，超过 ${hours} 小时了，该喂啦${nextHint}`;
+    if (left > 0 && !overdue) {
+        textEl.textContent = `上次喂奶在 ${ago}，预计 ${when} 左右再喂，还有约 ${left} 分钟`;
+    } else if (left > 0) {
+        // 已超过提醒间隔、但按平时节奏还没到点：这句里不再报「还有几分钟」，
+        // 否则一边变红喊该喂、一边说还早，自己打自己。
+        textEl.textContent = `上次喂奶在 ${ago}，已超过 ${hours} 小时，按平时节奏预计 ${when} 左右再喂`;
     } else {
-        const left = Math.max(0, Math.round(threshold - minutes));
-        textEl.textContent = `距离上次喂奶 ${formatAgoCN(minutes)}，还有约 ${left} 分钟到 ${hours} 小时${nextHint}`;
+        const late = -left;
+        const tail = late === 0
+            ? '，刚到点，该喂啦'
+            : `，已过 ${late} 分钟` + (overdue ? '，该喂啦' : '，差不多该喂了');
+        textEl.textContent = `上次喂奶在 ${ago}，预计 ${when} 左右再喂${tail}`;
     }
 }
 
@@ -4495,6 +5506,11 @@ function bindFeedingPageControls() {
 // 快捷添加喂奶记录
 function quickAddFeeding(type, amount) {
     if (!App.currentBaby) return;
+    // 手抖连点：在途期间重复点击直接丢弃（实测连点两下会写两条一模一样的记录）
+    submitOnce('feeding.quick', () => quickAddFeedingWork(type, amount));
+}
+
+function quickAddFeedingWork(type, amount) {
     const data = {
         baby_id: App.currentBaby,
         feeding_type: type,
@@ -4506,7 +5522,7 @@ function quickAddFeeding(type, amount) {
     } else if (amount > 0) {
         data.amount = amount;
     }
-    api('/api/babies/' + App.currentBaby + '/feeding', {
+    return api('/api/babies/' + App.currentBaby + '/feeding', {
         method: 'POST',
         body: JSON.stringify(data)
     }).then(res => {
@@ -4606,7 +5622,9 @@ function loadPumpingPage() {
     const container = document.getElementById('pumpingList');
     if (!container) return;
 
+        const __fresh = latestSeq('pumping.list');
     api(`/api/babies/${App.currentBaby}/pumping`).then(res => {
+        if (!__fresh()) return;
         if (!res.success) return;
 
         // 更新统计栏
@@ -4650,7 +5668,9 @@ function loadSleepPage() {
     }
     params.set('limit', '200');
 
+        const __fresh = latestSeq('sleep.list');
     api(`/api/babies/${App.currentBaby}/sleep?${params.toString()}`).then(res => {
+        if (!__fresh()) return;
         // 🔴 同 loadFeedingPage：失败不能静默 return，否则页面停在上一次的旧内容
         // （或一片空白），用户完全看不出是加载失败。
         if (!res.success) {
@@ -4666,25 +5686,106 @@ function loadSleepPage() {
     bindSleepPageControls();
 }
 
+/** 睡眠页最后一次 stats 响应 + 取数那天 + 取的哪个宝宝（同 feeding 的三件套） */
+let sleepStatsCache = null;
+let sleepStatsDay = '';
+let sleepStatsBaby = null;
+
 /** 顶部统计栏：今日次数 / 总时长 / 昨夜长觉 / 小憩 / 距上次（走 /stats，前端不再全量自己算）
  *  日归属 wake-day：昨夜长觉+今日小憩都算「今日」 */
 function loadSleepStats() {
-    api(`/api/babies/${App.currentBaby}/sleep/stats`).then(res => {
-        if (!res.success) return;
+    const baby = App.currentBaby;
+    if (!baby) return;
+        const __fresh = latestSeq('sleep.stats');
+    api(`/api/babies/${baby}/sleep/stats`).then(res => {
+        if (!__fresh()) return;
+        if (App.currentBaby !== baby) return;
+        if (!res.success) {
+            sleepStatsCache = null;
+            sleepStatsBaby = null;
+            setText('sleepTodayCount', '--');
+            setText('sleepTodayDuration', '--');
+            setText('sleepTodayNight', '--');
+            setText('sleepTodayNap', '--');
+            const t = document.getElementById('sleepLastTime');
+            if (t) t.textContent = '--';
+            const a = document.getElementById('sleepLastAgo');
+            if (a) a.textContent = '';
+            return;
+        }
         const d = res.data || {};
+        sleepStatsCache = d;
+        sleepStatsDay = getToday();
+        sleepStatsBaby = baby;
         const t = d.today || {};
         setText('sleepTodayCount', t.count || 0);
         setText('sleepTodayDuration', ((t.total_minutes || 0) / 60).toFixed(1));
         setText('sleepTodayNight', ((t.night_minutes || 0) / 60).toFixed(1));
         setText('sleepTodayNap', Math.round(t.nap_minutes || 0));
-
-        const lastEl = document.getElementById('sleepLastTime');
-        if (lastEl) {
-            const mins = d.minutes_since_last;
-            // 负数说明记了未来的时间，显示成 '--' 而不是「-3小时前」
-            lastEl.textContent = (mins == null || mins < 0) ? '--' : formatAgoCN(mins);
-        }
+        renderSleepLastChip();
     });
+}
+
+/** 「上次睡」小卡：同样只随当前时间变，交给 syncLiveAgo 每 10 秒重算（理由见 renderFeedingLive） */
+function renderSleepLastChip() {
+    const timeEl = document.getElementById('sleepLastTime');
+    const agoEl = document.getElementById('sleepLastAgo');
+    if (!timeEl && !agoEl) return;
+    const stats = sleepStatsCache || {};
+    const minutes = renderLastChipAt('sleepLastTime', 'sleepLastAgo', stats.last_time);
+    if (agoEl && !agoEl.textContent) {
+        const m = Number(stats.minutes_since_last);
+        if (minutes == null && isFinite(m) && m >= 0) agoEl.textContent = formatAgoCN(m);
+    }
+}
+
+// ==================== 相对时间实时刷新（2026-12-25）====================
+// 「多久前」「预计几点再喂/再睡」这类文案以前只在取数那一刻算一次，页面放着不动
+// 就一直停在原地：真机 00:51 的截图里还写着「预计 00:39 左右再喂」。
+// 这里统一每 10 秒按当前时钟重算一遍，回到前台（灭屏/切走）立刻补算，
+// 跨零点顺手重拉统计 —— 否则「今日 N 次」会一直挂着前一天的数。
+const LIVE_AGO_TICK_MS = 10000;
+let liveAgoTicker = null;
+let liveAgoDay = getToday();     // 上次刷新时的本地日期：跨零点要重拉按天算的块
+
+function syncLiveAgo() {
+    // 灭屏 / 切到后台时 WebView 会把定时器降频：这时候不空转，
+    // 回前台由 registerWallTimer 一次性补算（wall timer 也是调本函数）。
+    if (document.hidden) return;
+    const baby = App.currentBaby;
+
+    if (feedingStatsBaby != null) {
+        // 切了宝宝 / 跨了零点：数据本身要重拉，不是重算时间就能对的
+        if (feedingStatsBaby !== baby || getToday() !== feedingStatsDay) loadFeedingStats();
+        else renderFeedingLive();
+    }
+    if (sleepStatsBaby != null) {
+        if (sleepStatsBaby !== baby || getToday() !== sleepStatsDay) loadSleepStats();
+        else renderSleepLastChip();
+    }
+    if (sleepPredictionBaby != null) {
+        if (sleepPredictionBaby !== baby) loadSleepPrediction();
+        else renderSleepPrediction();
+    }
+    // 换尿布：只存了绝对时间，重算即可；换了宝宝要重拉
+    if (diaperLastBaby != null) {
+        if (diaperLastBaby !== baby) loadDiaperLatest();
+        else renderDiaperLastChip();
+    }
+
+    // 跨零点：首页「今日 X 次」和「N 天后」这类按天算的块不会自己变，
+    // 页面挂一整夜第二天还是昨天的数 —— 一过零点整块重拉一次。
+    const today = getToday();
+    if (today !== liveAgoDay) {
+        liveAgoDay = today;
+        if (App.currentPage === 'dashboard' || App.currentPage === 'home') loadDashboard();
+    }
+}
+
+function startLiveAgo() {
+    if (liveAgoTicker) return;
+    liveAgoTicker = setInterval(syncLiveAgo, LIVE_AGO_TICK_MS);
+    registerWallTimer('liveAgo', syncLiveAgo);
 }
 
 /** 本周概览（平均睡眠 / 入睡时间 / 次数 / 质量评分） */
@@ -4729,7 +5830,9 @@ function renderSleepList(records) {
 
     const groups = new Map();
     records.forEach(r => {
-        const day = (r.start_time || '').slice(0, 10) || '未知日期';
+        // 与统计同口径：优先用后端返回的 sleep_day（醒来日）；
+        // 老接口/缓存没有该字段时退回 start_time，至少不会空组。
+        const day = r.sleep_day || (r.start_time || '').slice(0, 10) || '未知日期';
         if (!groups.has(day)) groups.set(day, []);
         groups.get(day).push(r);
     });
@@ -4810,6 +5913,11 @@ function bindSleepPageControls() {
 // ==================== 睡眠计时器 ====================
 let sleepTimerInterval = null;
 let sleepTimerStartMs = 0;
+/** 这次睡眠计时属于哪个宝宝：开始那一刻的快照。保存时才读 App.currentBaby 的话，
+ *  中途切宝宝会把这段睡眠记到另一个孩子头上（与趴睡计时同一个坑）。 */
+let sleepTimerBaby = null;
+/** 防止连点「结束并保存」在请求返回前重复入库 */
+let sleepTimerSaving = false;
 
 /** 按开始时刻的墙钟时间刷新睡眠计时显示（灭屏回来也能一次补准） */
 function syncSleepTimerDisplay() {
@@ -4820,7 +5928,7 @@ function syncSleepTimerDisplay() {
     const h = Math.floor(elapsed / 3600);
     const m = Math.floor((elapsed % 3600) / 60);
     const s = elapsed % 60;
-    display.textContent = `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+    setTimerText(display, `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`);
 }
 
 function toggleSleepTimer() {
@@ -4853,12 +5961,15 @@ function startSleepTimer() {
     // 开始计时：以开始时刻为锚点算时间差，灭屏/后台期间也不丢秒
     if (sleepTimerInterval) clearInterval(sleepTimerInterval);
     sleepTimerStartMs = now.getTime();
+    sleepTimerBaby = App.currentBaby;   // 归属在开始那一刻定死，中途切宝宝不改
+    sleepTimerSaving = false;           // 新一次计时，上一次的「保存中」态作废
     registerWallTimer('sleep', syncSleepTimerDisplay);
     sleepTimerInterval = setInterval(syncSleepTimerDisplay, 1000);
     syncSleepTimerDisplay();
 }
 
 function stopSleepTimer() {
+    if (sleepTimerSaving) return;   // 连点「结束并保存」以前会写出两条一模一样的睡眠记录
     if (sleepTimerInterval) {
         syncSleepTimerDisplay();
         clearInterval(sleepTimerInterval);
@@ -4874,8 +5985,13 @@ function stopSleepTimer() {
         return;
     }
 
+    const saveBaby = sleepTimerBaby || App.currentBaby;
+    if (!saveBaby) { cancelSleepTimer(); return; }
+    const switched = String(saveBaby) !== String(App.currentBaby);
+    sleepTimerSaving = true;
+
     const data = {
-        baby_id: App.currentBaby,
+        baby_id: saveBaby,
         start_time: startTime.replace('T', ' ').slice(0, 19),
         end_time: nowLocalStr(),
         is_nap: 0,
@@ -4883,20 +5999,26 @@ function stopSleepTimer() {
         note: '计时器记录'
     };
 
-    api(`/api/babies/${App.currentBaby}/sleep`, {
+    api(`/api/babies/${saveBaby}/sleep`, {
         method: 'POST',
         body: JSON.stringify(data)
     }).then(res => {
         if (res.success) {
-            showToast.success('睡眠记录已保存');
+            showToast.success(switched ? '睡眠记录已保存（记在切换前的宝宝名下）' : '睡眠记录已保存');
+            sleepTimerBaby = null;
             document.getElementById('sleepTimerCard').style.display = 'none';
-            document.getElementById('sleepTimerDisplay').textContent = '00:00:00';
+            setTimerText(document.getElementById('sleepTimerDisplay'), '00:00:00');
             loadSleepPage();
             loadTimeline();
             loadDashboard();
         } else {
-            showToast.error(res.message || '保存失败');
+            // 失败时卡片和开始时间都留着，用户再点一次「结束并保存」就能重试
+            showToast.error(res.message || '保存失败，请再点一次「结束并保存」');
         }
+    }).catch(err => {
+        showToast.error('保存失败: ' + (err && err.message ? err.message : '网络异常'));
+    }).then(() => {
+        sleepTimerSaving = false;
     });
 }
 
@@ -4906,10 +6028,11 @@ function cancelSleepTimer() {
         sleepTimerInterval = null;
     }
     sleepTimerStartMs = 0;
+    sleepTimerBaby = null;
     const card = document.getElementById('sleepTimerCard');
     if (card) card.style.display = 'none';
     const display = document.getElementById('sleepTimerDisplay');
-    if (display) display.textContent = '00:00:00';
+    if (display) setTimerText(display, '00:00:00');
 }
 
 // ==================== 月龄睡眠参考 ====================
@@ -4922,7 +6045,7 @@ function cancelSleepTimer() {
 // 10-13 小时，都不是 WHO 的分段值（12-16、11-14）。夜间与小睡两列只有 Galland
 // 2 岁以内有观察值，2 岁以上不编，显示「—」。
 const SLEEP_REFERENCE = [
-    { maxMonths: 3, label: '0-3月龄', total: '14-17小时', night: '8-9小时', nap: '7-9小时', note: '每次2-4小时' },
+    { maxMonths: 3, label: '0-3月龄', total: '14-17小时', night: '8-9小时', nap: '7-9小时', note: '每次2-4小时；个体差异大，AASM 2016 不对 4 月龄以下给推荐时长，本阶段不做达标判定' },
     { maxMonths: 11, label: '4-11月龄', total: '12-16小时', night: '10-11小时', nap: '3-4小时', note: '3次小睡' },
     { maxMonths: 23, label: '1-2岁', total: '11-14小时', night: '10-12小时', nap: '1-3小时', note: '1-2次小睡' },
     { maxMonths: 35, label: '2-3岁', total: '11-14小时', night: '10-12小时', nap: '1-2小时', note: '1次小睡（WHO 1-2 岁档）' },
@@ -4931,6 +6054,39 @@ const SLEEP_REFERENCE = [
     { maxMonths: 155, label: '6-12岁', total: '9-12小时', night: '—', nap: '—', note: 'AASM 2016：只给 24 小时总量' },
     { maxMonths: 215, label: '13-18岁', total: '8-10小时', night: '—', nap: '—', note: 'AASM 2016：只给 24 小时总量' },
 ];
+
+/**
+ * 已满几个「日历月」：与后端 growth_utils.age_months_floor 同口径。
+ * 不能用 (now - birthday) / (1000*60*60*24*30.44)：月长是 28~31 天不是 30.44 天，
+ * 且生日当天带时刻会把月龄算小 —— 月初满 4 个月当天会得到 3.9 个月，
+ * 月龄参考卡还停在「0-3月龄」档（应进「4-11月龄」）。
+ * 月末对齐：1/31 加 1 个月没有 2/31，退到 2/28（闰年 2/29）；锚点晚于今天再退一个月。
+ */
+function calendarAgeMonths(birthdayStr, today) {
+    const m = /^(\d{4})-(\d{1,2})-(\d{1,2})/.exec(String(birthdayStr || ''));
+    if (!m) return null;
+    const b = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+    const t = today || new Date();
+    const t0 = new Date(t.getFullYear(), t.getMonth(), t.getDate());
+    if (b > t0) return 0;
+    const anchorFor = (months) => {
+        const total = b.getMonth() + months;
+        const y = b.getFullYear() + Math.floor(total / 12);
+        const mo = ((total % 12) + 12) % 12;
+        let day = b.getDate();
+        while (day >= 1) {
+            const d = new Date(y, mo, day);
+            if (d.getFullYear() === y && d.getMonth() === mo && d.getDate() === day) return d;
+            day -= 1;
+        }
+        return null;
+    };
+    let months = (t0.getFullYear() - b.getFullYear()) * 12 + (t0.getMonth() - b.getMonth());
+    if (months < 0) months = 0;
+    const anchor = anchorFor(months);
+    if (anchor && anchor > t0) months -= 1;
+    return Math.max(months, 0);
+}
 
 function loadSleepReference() {
     const content = document.getElementById('sleepReferenceContent');
@@ -4942,9 +6098,12 @@ function loadSleepReference() {
             content.innerHTML = '<span>请设置宝宝生日后查看参考</span>';
             return;
         }
-        const birthday = new Date(res.data.birthday);
-        const now = new Date();
-        const ageMonths = (now - birthday) / (1000 * 60 * 60 * 24 * 30.44);
+        // 日历月龄（与后端同口径），不再用天数/30.44 近似
+        const ageMonths = calendarAgeMonths(res.data.birthday);
+        if (ageMonths == null) {
+            content.innerHTML = '<span>请设置宝宝生日后查看参考</span>';
+            return;
+        }
 
         // 超出末档（>215 月龄 / 18 岁）不给参考：AASM 2016 的儿科分段到 18 岁为止，
         // 再往上不是育儿场景，也不再回退到最后一行假装它是 13-18 岁。
@@ -4969,7 +6128,39 @@ function loadSleepReference() {
 // 快捷添加睡眠记录
 function quickAddSleep(duration, isNap) {
     if (!App.currentBaby) return;
+    // 同 feeding：在途期间连点只算一次
+    submitOnce('sleep.quick', () => quickAddSleepWork(duration, isNap));
+}
+
+function quickAddSleepWork(duration, isNap) {
     const now = new Date();
+    // 「🌙 夜间睡眠」按钮 data-duration=0：语义是「此刻开始夜间睡眠」，不是 0 分钟睡完。
+    // 旧实现 start=end=now 发 duration=0；Round 12 起后端拒绝「结束必须晚于开始」→ 点按钮 400。
+    // 现在记成「进行中」：只写入睡时间、end_time/duration 为 null，列表显示「进行中」，
+    // 醒来后在编辑页补上结束时间（跨夜把结束日期选次日），时长由后端按起止重算。
+    if (!duration || duration <= 0) {
+        const openData = {
+            baby_id: App.currentBaby,
+            start_time: toLocalStr(now),
+            end_time: null,
+            is_nap: isNap,
+            note: '快捷记录·入睡',
+        };
+        return api('/api/babies/' + App.currentBaby + '/sleep', {
+            method: 'POST',
+            body: JSON.stringify(openData)
+        }).then(res => {
+            if (res.success) {
+                showToast.success('已记录入睡时间，醒来后编辑这条记录补上结束时间');
+                loadSleepPage();
+                loadTimeline();
+                loadDashboard();
+            } else {
+                showToast.error(res.message || '添加失败');
+            }
+        });
+        return;
+    }
     const startTime = new Date(now.getTime() - duration * 60000);
     const data = {
         baby_id: App.currentBaby,
@@ -4978,7 +6169,7 @@ function quickAddSleep(duration, isNap) {
         duration_minutes: duration,
         is_nap: isNap,
     };
-    api('/api/babies/' + App.currentBaby + '/sleep', {
+    return api('/api/babies/' + App.currentBaby + '/sleep', {
         method: 'POST',
         body: JSON.stringify(data)
     }).then(res => {
@@ -5005,24 +6196,35 @@ let diaperLoading = false;           // 翻页请求进行中（防连点重复 
 /**
  * 「上次换尿布」要的是**全局**最近一条，不能跟着列表的日期筛选走：
  * 选「今日」而今天还没换过时，它应该显示「3小时前」，而不是「--」。
+ *
+ * 🔴 2026-12-25 一并修掉同类问题：以前这里自己算 `新 Date() - 记录时间` 写成
+ *   「35分钟前」，进页面算一次就再没动过（和喂奶页「2小时45分前」是同一个病），
+ *   而且格式与喂奶/睡眠两张卡不一致。现在只存绝对时间，渲染交给 renderLastChipAt，
+ *   由 syncLiveAgo 每 10 秒重算。
  */
+let diaperLastAt = null;      // 最近一条换尿布的绝对时间（字符串）
+let diaperLastBaby = null;    // 这条记录属于哪个宝宝
+
+function renderDiaperLastChip() {
+    renderLastChipAt('diaperLastTime', 'diaperLastAgo', diaperLastAt);
+}
+
 function loadDiaperLatest() {
     if (!App.currentBaby) return;
-    api(`/api/babies/${App.currentBaby}/diaper?limit=1`).then(res => {
-        if (!res.success) return;
-        const latest = (res.data || [])[0] || null;
-        App.diaperLatest = latest;
-        const lastEl = document.getElementById('diaperLastTime');
-        if (!lastEl) return;
-        if (!latest || !latest.change_time) {
-            lastEl.textContent = '--';
+    const baby = App.currentBaby;
+    api(`/api/babies/${baby}/diaper?limit=1`).then(res => {
+        if (App.currentBaby !== baby) return;
+        if (!res.success) {
+            diaperLastAt = null;
+            diaperLastBaby = null;
+            renderDiaperLastChip();
             return;
         }
-        const diffMin = Math.floor((new Date() - new Date(latest.change_time)) / 60000);
-        if (diffMin < 0) lastEl.textContent = '刚刚';
-        else if (diffMin < 60) lastEl.textContent = `${diffMin}分钟前`;
-        else if (diffMin < 1440) lastEl.textContent = `${Math.floor(diffMin / 60)}小时前`;
-        else lastEl.textContent = `${Math.floor(diffMin / 1440)}天前`;
+        const latest = (res.data || [])[0] || null;
+        App.diaperLatest = latest;
+        diaperLastAt = (latest && latest.change_time) ? latest.change_time : null;
+        diaperLastBaby = baby;
+        renderDiaperLastChip();
     });
 }
 
@@ -5051,7 +6253,9 @@ function loadDiaperPage(append) {
         if (append && moreBtn) moreBtn.disabled = false;
     };
 
+        const __fresh = latestSeq('diaper.list');
     api(`/api/babies/${App.currentBaby}/diaper?${params.toString()}`).then(res => {
+        if (!__fresh()) return;
         // 🔴 原先是 `if (!res.success) return;`：首屏失败留着上一批（或「加载中…」），
         // 翻页失败则点了毫无反应——用户以为「就这么几条」。失败必须看得见，
         // 且翻页失败不能把已经看得到的列表整片清掉。
@@ -5291,7 +6495,7 @@ function showDiaperReportModal() {
                 </div>
             </div>
         `;
-        document.body.appendChild(modal);
+        mountModal(modal);
     }).catch(err => {
         console.error('加载报表失败:', err);
         showToast('加载报表失败');
@@ -5306,12 +6510,17 @@ function closeDiaperReportModal() {
 // 快捷添加换尿布记录
 function quickAddDiaper(type) {
     if (!App.currentBaby) return;
+    // 同 feeding：在途期间连点只算一次
+    submitOnce('diaper.quick', () => quickAddDiaperWork(type));
+}
+
+function quickAddDiaperWork(type) {
     const data = {
         baby_id: App.currentBaby,
         diaper_type: type,
         change_time: nowLocalStr(),
     };
-    api('/api/babies/' + App.currentBaby + '/diaper', {
+    return api('/api/babies/' + App.currentBaby + '/diaper', {
         method: 'POST',
         body: JSON.stringify(data)
     }).then(res => {
@@ -5511,13 +6720,18 @@ function renderSleepItems(r) {
     const qualityMap = { good: '好', normal: '一般', poor: '差' };
     const napText = r.is_nap === 1 ? '小憩' : '夜间';
     const dur = formatMinutesCN(r.duration_minutes);
+    // 跨零点时给一个小标：这条记录会归到醒来日，但入睡时间还在前一天。
+    // 不标的话，用户在「今天」组里看到 12/18 23:00 会以为分组错了。
+    const startDay = (r.start_time || '').slice(0, 10);
+    const endDay = (r.end_time || '').slice(0, 10);
+    const crossNight = !!(startDay && endDay && startDay !== endDay);
     return `
         <div class="care-item">
             <button class="care-delete" onclick="deleteRecord('sleep', ${r.id})">✕</button>
             <button class="care-edit" onclick="editSleep(${r.id})">✎</button>
             <div class="care-item-header">
-                <span class="care-type">${napText}${dur ? ' · ' + dur : ''}</span>
-                <span class="care-time">${formatDateTime(r.start_time)}</span>
+                <span class="care-type">${napText}${dur ? ' · ' + dur : ''}${crossNight ? '<span class="sleep-cross-badge">跨夜</span>' : ''}</span>
+                <span class="care-time">${crossNight ? '<span class="sleep-start-label">入睡 </span>' : ''}${formatDateTime(r.start_time)}</span>
             </div>
             <div class="care-detail">
                 ${r.end_time ? `至 ${formatDateTime(r.end_time)}` : '进行中'}
@@ -5529,11 +6743,13 @@ function renderSleepItems(r) {
 }
 
 // 编辑睡眠记录
+let editingSleepRecord = null;   // 正在编辑的原记录（保留秒级起止时间，见 saveSleepEdit）
 function editSleep(id) {
     if (!App.currentBaby) return;
     api(`/api/babies/${App.currentBaby}/sleep/${id}`).then(res => {
         if (!res.success) return showToast.error('加载失败');
         const r = res.data;
+        editingSleepRecord = r;
         showModal(`
             <div class="modal-header"><h3>编辑睡眠记录</h3></div>
             <div class="modal-body">
@@ -5574,12 +6790,42 @@ function editSleep(id) {
     });
 }
 
+function validateSleepRange(startVal, endVal) {
+    // 前端先用同一口径拦一道：结束必须晚于开始（跨夜由结束日期选次日表达），
+    // 避免同一天 18:50→18:45 被旧后端按次日算成 23 小时 55 分。
+    if (!startVal || !endVal) return '';
+    const s = new Date(String(startVal).replace(' ', 'T'));
+    const e = new Date(String(endVal).replace(' ', 'T'));
+    if (isNaN(s.getTime()) || isNaN(e.getTime())) return '';
+    if (e.getTime() <= s.getTime()) {
+        return '结束时间必须晚于开始时间；若跨夜，请把结束日期选为次日';
+    }
+    if (e.getTime() - s.getTime() > 24 * 3600 * 1000) {
+        return '单次睡眠时长不能超过 24 小时';
+    }
+    return '';
+}
+
 function saveSleepEdit(id) {
     if (!App.currentBaby) return;
+    const startInputVal = document.getElementById('editSleepStart').value;
+    const endInputVal = document.getElementById('editSleepEnd').value || null;
+    // datetime-local 只能到分钟：没改动起止、但原记录带秒（计时器记的 18:16:59）时沿用原值，
+    // 否则「只改备注」也会把起止截成整分 —— 时长悄悄少几十秒，几分钟的短睡眠甚至被截成 0 分钟。
+    const orig = (editingSleepRecord && editingSleepRecord.id === id) ? editingSleepRecord : null;
+    const sameStart = !!(orig && startInputVal === String(orig.start_time || '').slice(0, 16).replace(' ', 'T'));
+    const sameEnd = !!(orig && orig.end_time && endInputVal === String(orig.end_time || '').slice(0, 16).replace(' ', 'T'));
+    const startVal = (sameStart && orig && orig.start_time) ? orig.start_time : startInputVal;
+    const endVal = (sameEnd && orig) ? orig.end_time : endInputVal;
+    const rangeErr = validateSleepRange(startVal, endVal);
+    if (rangeErr) {
+        showToast.error(rangeErr);
+        return;
+    }
     const data = {
         is_nap: document.getElementById('editSleepNap').value === '1' ? 1 : 0,
-        start_time: document.getElementById('editSleepStart').value,
-        end_time: document.getElementById('editSleepEnd').value || null,
+        start_time: startVal,
+        end_time: endVal,
         // 传 null 让后端按新的起止时间重算（含跨夜），避免改了结束时间时长还停在旧值
         duration_minutes: null,
         // 「未评」要发 null 而不是空串，空串会被当成无效枚举值
@@ -5749,8 +6995,13 @@ function saveDiaperEdit(id) {
 
 function deleteRecord(type, id) {
     if (!confirm('确定要删除这条记录吗？')) return;
+    // 连点「✕」：第二次 DELETE 只会拿到 404，再弹一次「记录不存在」纯属噪音
+    submitOnce('delete:' + type + ':' + id, () => deleteRecordWork(type, id));
+}
 
-    api(`/api/${type}/${id}`, { method: 'DELETE' }).then(res => {
+function deleteRecordWork(type, id) {
+
+    return api(`/api/${type}/${id}`, { method: 'DELETE' }).then(res => {
         if (res.success) {
             showToast.success('已删除');
             // 根据类型重新加载对应页面
@@ -5949,9 +7200,6 @@ function loadDiaryList() {
         let lastMonth = '';
 
         container.innerHTML = `
-            <div style="text-align:right;margin-bottom:12px;">
-                <button class="btn btn-primary" onclick="showDiaryModal()" style="width:auto;padding:8px 16px;">+ 写日记</button>
-            </div>
             ${entries.map(entry => {
                 const mood = moodIcons[entry.mood] || null;
                 const isFav = isDiaryFavorite(entry.id);
@@ -6105,7 +7353,9 @@ function deleteDiary(id) {
         if (res.success) {
             showToast.success('已删除');
             loadDiaryList();
-        }
+        } else {
+    showToast.error(res.message || '删除失败，请稍后重试');
+}
     });
 }
 
@@ -6340,15 +7590,24 @@ function loadKnowledgeList(searchKeyword) {
             health: '健康', care: '护理', vaccine: '疫苗'
         };
 
-        container.innerHTML = res.data.map(article => `
+        container.innerHTML = res.data.map(article => {
+            // 列表里给一段摘要 + 阅读时长，卡片不再只有标题和标签。
+            // content 是纯文本（种子数据没有 Markdown 图片），直接截断即可。
+            const plain = String(article.content || '').replace(/\s+/g, ' ').trim();
+            const excerpt = plain.length > 62 ? plain.slice(0, 62) + '…' : plain;
+            const minutes = Math.max(1, Math.round(plain.length / 300));
+            const created = String(article.created_at || '').slice(0, 10);
+            const dateCN = created ? `${Number(created.slice(5, 7))}月${Number(created.slice(8, 10))}日` : '';
+            return `
             <div class="knowledge-item" onclick="viewArticle(${article.id})">
                 <div class="knowledge-title">${escapeHtml(article.title)}</div>
-                <div class="knowledge-meta">
+                ${excerpt ? `<div class="knowledge-excerpt">${escapeHtml(excerpt)}</div>` : ''}
+                <div class="knowledge-foot">
                     <span class="knowledge-tag">${escapeHtml(categoryMap[article.category] || article.category)}</span>
-                    ${article.age_range ? `<span>${escapeHtml(article.age_range)}</span>` : ''}
+                    <span class="knowledge-foot-meta">${article.age_range ? escapeHtml(article.age_range) + ' · ' : ''}${minutes} 分钟读完${dateCN ? ' · ' + dateCN : ''}</span>
                 </div>
-            </div>
-        `).join('');
+            </div>`;
+        }).join('');
     });
 }
 
@@ -6575,7 +7834,7 @@ function renderMonthGuide(d) {
         <div class="mg-card">
             <div class="mg-card-head"><h4>疫苗</h4></div>
             <p class="mg-desc">还没有生成接种计划。生成后这里会提示到期和逾期的疫苗。</p>
-            <button class="btn btn-sm btn-secondary" onclick="switchPage('vaccines')">去疫苗页生成</button>
+            <button class="btn btn-sm btn-secondary" onclick="switchPage('health'); activateHealthTab('vaccine')">去疫苗页生成</button>
         </div>`);
     } else {
         parts.push(`
@@ -7364,18 +8623,33 @@ const TIMELINE_TYPE_MAP = {
  * 时间线页与首页「看某一天」共用这一份 —— 两处各写一遍的话，
  * 迟早出现「首页显示的和时间线不一样」这种难查的偏差。
  */
+// 时间线的图标：设计稿用线性图标而不是「布 / 喂」这类单字块，
+// 单字块在深浅两套主题下都像占位符，也不好在缩略视图里认。
+const TL_ICON = {
+    feeding: 'icon-bottle', pumping: 'icon-pumping', solidfood: 'icon-bowl',
+    sleep: 'icon-moon', diaper: 'icon-diaper', growth: 'icon-chart',
+    milestone: 'icon-trophy', tummy: 'icon-activity', care: 'icon-care',
+    teething: 'icon-tooth', fontanelle: 'icon-circle', leap: 'icon-rocket',
+    temperature: 'icon-thermometer', medication: 'icon-pill', vaccine: 'icon-syringe',
+    allergy: 'icon-shield', checkup: 'icon-stethoscope', diary: 'icon-text', photo: 'icon-image',
+};
+
 function timelineItemHtml(event) {
     const t = TIMELINE_TYPE_MAP[event.type] || { icon: '记', class: '', title: () => '记录' };
     const detail = getTimelineDetail(event);
     const time = event.time ? formatClock(event.time) : '';
+    const iconId = TL_ICON[event.type];
+    const iconHtml = iconId
+        ? `<svg class="ic-svg" viewBox="0 0 24 24" aria-hidden="true"><use href="#${iconId}"/></svg>`
+        : escapeHtml(t.icon);
     return `
         <div class="timeline-item">
-            <div class="timeline-icon ${t.class}">${t.icon}</div>
+            <span class="timeline-time">${time}</span>
+            <div class="timeline-icon ${t.class}">${iconHtml}</div>
             <div class="timeline-content">
                 <div class="timeline-title">${escapeHtml(String(t.title(event) || ''))}</div>
                 ${detail ? `<div class="timeline-detail">${escapeHtml(String(detail))}</div>` : ''}
             </div>
-            <span class="timeline-time">${time}</span>
         </div>
     `;
 }
@@ -7449,7 +8723,9 @@ function loadTimeline() {
     if (typeFilter !== 'all') params.set('type', typeFilter);
     params.set('limit', String(TIMELINE_LIMIT));
 
+        const __fresh = latestSeq('timeline');
     api(`/api/babies/${App.currentBaby}/timeline?${params.toString()}`).then(res => {
+        if (!__fresh()) return;
         if (!res.success) return;
         const container = document.getElementById('timelineList');
         const statsEl = document.getElementById('timelineStats');
@@ -7475,7 +8751,7 @@ function loadTimeline() {
             const diaperCount = events.filter(e => e.type === 'diaper').length;
             statsEl.innerHTML = `
                 <div class="stat-chip">喂奶 ${feedingCount} 次</div>
-                <div class="stat-chip">睡眠 ${sleepCount} 次 (${Math.floor(sleepMinutes / 60)}h${sleepMinutes % 60}m)</div>
+                <div class="stat-chip">睡眠 ${sleepCount} 次 (${Math.floor(sleepMinutes / 60)}h${sleepMinutes % 60 ? (sleepMinutes % 60) + 'm' : ''})</div>
                 <div class="stat-chip">换尿布 ${diaperCount} 次</div>
                 <div class="stat-chip">共 ${events.length} 条</div>
             `;
@@ -7548,9 +8824,10 @@ function getTimelineDetail(event) {
                 const colorMap = {black: '黑色', brown: '棕色', green: '绿色', yellow: '黄色', other: '其他'};
                 parts.push(colorMap[event.color] || event.color);
             }
-            // 大便性状/量是中文原值（稀水/糊状…、少/中/多），直接显示
-            if (event.stool_texture) parts.push(event.stool_texture);
-            if (event.stool_amount) parts.push(event.stool_amount);
+            // 大便性状/量是中文原值（稀水/糊状…、少/中/多）；旧数据里混过英文枚举，兜一层
+            const stoolMap = { soft: '软条', medium: '中', hard: '干硬', loose: '稀水', little: '少', much: '多', watery: '稀水', pasty: '糊状' };
+            if (event.stool_texture) parts.push(stoolMap[event.stool_texture] || event.stool_texture);
+            if (event.stool_amount) parts.push(stoolMap[event.stool_amount] || event.stool_amount);
             if (event.note) parts.push(event.note);
             return parts.filter(Boolean).join(' ');
         }
@@ -7919,7 +9196,7 @@ function drawWhoChart(refData, records, metric, sex) {
         ctx.fillStyle = axisText;
         ctx.font = '14px sans-serif';
         ctx.textAlign = 'center';
-        ctx.fillText('暂无参考数据', w / 2, h / 2);
+        ctx.fillText(tt('暂无参考数据'), w / 2, h / 2);
         return;
     }
 
@@ -7957,7 +9234,7 @@ function drawWhoChart(refData, records, metric, sex) {
         const idx = Math.floor(i * (refData.length - 1) / (xSteps - 1));
         const x = padding.left + (chartW / (xSteps - 1)) * i;
         const months = Math.round(refData[idx].age_in_days / 30);
-        ctx.fillText(`${months}月`, x, h - padding.bottom + 20);
+        ctx.fillText(tt(`${months}月`), x, h - padding.bottom + 20);
     }
 
     function xPos(days) {
@@ -7995,11 +9272,11 @@ function drawWhoChart(refData, records, metric, sex) {
 
     // 绘制百分位曲线
     const percentiles = [
-        { key: 'p3', color: '#e17055', label: 'P3', width: 1 },
-        { key: 'p15', color: '#fdcb6e', label: 'P15', width: 1 },
-        { key: 'p50', color: '#00b894', label: 'P50', width: 2.5 },
-        { key: 'p85', color: '#6c5ce7', label: 'P85', width: 1 },
-        { key: 'p97', color: '#e84393', label: 'P97', width: 1 }
+        { key: 'p3', color: '#A32424', label: 'P3', width: 1 },
+        { key: 'p15', color: '#C08A2E', label: 'P15', width: 1 },
+        { key: 'p50', color: '#2F8F6B', label: 'P50', width: 2.5 },
+        { key: 'p85', color: '#9C8CC9', label: 'P85', width: 1 },
+        { key: 'p97', color: '#C2451D', label: 'P97', width: 1 }
     ];
 
     percentiles.forEach(p => {
@@ -8029,34 +9306,42 @@ function drawWhoChart(refData, records, metric, sex) {
         const baby = App.babies.find(b => b.id === App.currentBaby);
         if (baby) {
             const birthday = new Date(baby.birthday);
-            records.forEach(r => {
-                const recordDate = new Date(r.record_date);
-                const ageDays = Math.max(0, (recordDate - birthday) / (1000 * 60 * 60 * 24));
+            // 点多了（>8 个）不逐点标注数值：横轴 0-62 月时每点只隔十几像素，
+            // 十几个「5.5 6.2 6.7…」会糊成一条斜线，只标最新一个。
+            const dense = records.length > 8;
+            // records 是按日期倒序来的，数组末尾反而是最早的点，
+            // 所以「最新」要按时龄找最大的那个，不能取末位。
+            const ages = records.map(r => Math.max(0, (new Date(r.record_date) - birthday) / (1000 * 60 * 60 * 24)));
+            const latestIdx = ages.indexOf(Math.max(...ages));
+            records.forEach((r, idx) => {
+                const ageDays = ages[idx];
                 const val = metric === 'weight' ? r.weight : metric === 'height' ? r.height : metric === 'head_circumference' ? r.head_circumference : r.bmi;
                 if (val && ageDays <= maxAge) {
                     const x = xPos(ageDays);
                     const y = yPos(val);
 
                     // 外圈光晕
-                    ctx.fillStyle = 'rgba(255, 107, 157, 0.2)';
+                    ctx.fillStyle = 'rgba(194, 69, 29, 0.16)';
                     ctx.beginPath();
                     ctx.arc(x, y, 10, 0, Math.PI * 2);
                     ctx.fill();
 
                     // 主点
-                    ctx.fillStyle = '#ff6b9d';
+                    ctx.fillStyle = '#C2451D';
                     ctx.beginPath();
                     ctx.arc(x, y, 6, 0, Math.PI * 2);
                     ctx.fill();
-                    ctx.strokeStyle = '#fff';
+                    ctx.strokeStyle = isDarkChart ? '#241F1C' : '#fff';
                     ctx.lineWidth = 2.5;
                     ctx.stroke();
 
                     // 数值标签（深色底上必须换成浅色，否则数值看不见）
-                    ctx.fillStyle = isDarkChart ? '#F5EDE8' : '#2d3436';
-                    ctx.font = 'bold 10px sans-serif';
-                    ctx.textAlign = 'center';
-                    ctx.fillText(val.toFixed(1), x, y - 12);
+                    if (!dense || idx === latestIdx) {
+                        ctx.fillStyle = isDarkChart ? '#F5EDE8' : '#2d3436';
+                        ctx.font = 'bold 10px sans-serif';
+                        ctx.textAlign = 'center';
+                        ctx.fillText(val.toFixed(1), x, y - 12);
+                    }
                 }
             });
         }
@@ -8258,7 +9543,7 @@ function loadCorrelationData() {
             </div>
             <div class="correlation-stat">
                 <span class="stat-value">${feeding.avg_amount} ml</span>
-                <span class="stat-label">平均每次</span>
+                <span class="stat-label">${feeding.unmeasured_count > 0 ? '平均每次（已记量）' : '平均每次'}</span>
             </div>
             <div class="correlation-stat">
                 <span class="stat-value">${feeding.active_days}</span>
@@ -8345,14 +9630,18 @@ function loadCorrelationData() {
         } else if (sleep.assessment) {
             insights.push({ type: 'normal', text: sleep.assessment });
         }
-        // 奶量按年龄分档（13–24 月 500 / 2–5 岁 350~500 / ≥6 岁 至少 300），
-        // 分母是「有喝奶记录的天数」；旧写死 600/400 会把学龄期达标的孩子判「偏低」。
-        if (feeding.assessment === '偏低') {
-            insights.push({ type: 'warn', text: `日均奶量偏低（${feeding.reference || ''}）` });
-        } else if (feeding.assessment === '正常') {
-            insights.push({ type: 'good', text: `日均奶量达标（${feeding.reference || ''}）` });
-        } else if (feeding.assessment === '偏高') {
-            insights.push({ type: 'normal', text: `日均奶量偏高（${feeding.reference || ''}）` });
+        // 奶量按年龄分档（12–17 月 600–700 / 18–24 月 400–600 / 2–5 岁 350~500 / ≥6 岁 至少 300），
+        // 分母是「有喝奶记录的天数」；判定只作参考区间比较，不写成「偏低/达标」等诊断式结论。
+        if (feeding.assessment === '记录不完整') {
+            insights.push({ type: 'normal', text: `近30天有 ${feeding.unmeasured_count} 次奶类/亲喂未记量，奶量记录不完整，暂不判断是否低于参考；纯母乳按需哺喂，不按毫升评估` });
+        } else if (feeding.assessment === '自定义目标') {
+            insights.push({ type: 'normal', text: `近30天日均奶量约 ${feeding.daily_milk} ml，${feeding.reference || '自定义目标'}；仅作记录参考，请按医生或临床营养师方案执行` });
+        } else if (feeding.assessment === '低于参考') {
+            insights.push({ type: 'normal', text: `日均奶量低于参考区间（${feeding.reference || ''}），仅作记录参考` });
+        } else if (feeding.assessment === '参考范围内') {
+            insights.push({ type: 'good', text: `日均奶量在参考区间内（${feeding.reference || ''}）` });
+        } else if (feeding.assessment === '高于参考') {
+            insights.push({ type: 'normal', text: `日均奶量高于参考区间（${feeding.reference || ''}），仅作记录参考` });
         } else if (feeding.assessment) {
             insights.push({ type: 'normal', text: feeding.assessment });
         }
@@ -8373,6 +9662,47 @@ function loadCorrelationData() {
 }
 
 // ==================== 看诊摘要 ====================
+
+/** 看诊摘要体温趋势的迷你折线（SVG 字符串，空串 = 不画）。
+ *  ≥2 次才画（单点没有趋势）；不画发烧参考线 —— 阈值随测量部位不同
+ *  （腋 37.5 / 耳 38.0…），一条线必误导，「是不是发热」由每条记录自带的
+ *  is_fever 承担（发热点实心、正常点空心，黑白打印都分得清）。
+ *  任何异常都返回空串 —— 趋势图挂了不能拖垮整张打印单。 */
+function renderTempTrendSvg(temps) {
+    try {
+        const pts = (Array.isArray(temps) ? temps : [])
+            .filter(t => t && t.temperature != null && isFinite(Number(t.temperature)))
+            .slice(0, 10)
+            .map(t => ({ v: Number(t.temperature), fever: !!t.is_fever,
+                         d: String(t.measure_time || '').slice(5, 10) }))
+            .reverse();   // 旧 → 新，从左往右
+        if (pts.length < 2) return '';
+        const W = 640, H = 110, padL = 34, padR = 10, padT = 8, padB = 20;
+        const vs = pts.map(p => p.v);
+        let lo = Math.floor((Math.min(...vs) - 0.2) * 2) / 2;
+        let hi = Math.ceil((Math.max(...vs) + 0.2) * 2) / 2;
+        if (hi - lo < 1) { hi = lo + 1; }   // 单一温度反复：扩出可视域，别把线压成一个点
+        const x = i => padL + (W - padL - padR) * i / (pts.length - 1);
+        const y = v => padT + (H - padT - padB) * (1 - (v - lo) / (hi - lo));
+        const line = pts.map((p, i) => `${i ? 'L' : 'M'}${x(i).toFixed(1)},${y(p.v).toFixed(1)}`).join(' ');
+        const dots = pts.map((p, i) =>
+            `<circle cx="${x(i).toFixed(1)}" cy="${y(p.v).toFixed(1)}" r="3"
+                fill="${p.fever ? 'currentColor' : 'none'}" stroke="currentColor" stroke-width="1.5"/>`).join('');
+        const grid = [lo, (lo + hi) / 2, hi].map(v =>
+            `<text x="${padL - 5}" y="${(y(v) + 3).toFixed(1)}" text-anchor="end" font-size="10">${v.toFixed(v % 1 ? 1 : 0)}°</text>`).join('');
+        const dates = pts.map((p, i) =>
+            `<text x="${x(i).toFixed(1)}" y="${H - 6}" text-anchor="middle" font-size="9">${escapeHtml(p.d)}</text>`).join('');
+        return `<svg class="clinic-temp-trend" viewBox="0 0 ${W} ${H}" role="img"
+                aria-label="近 ${pts.length} 次体温趋势" preserveAspectRatio="xMidYMid meet">
+                <line x1="${padL}" y1="${y(lo)}" x2="${W - padR}" y2="${y(lo)}" stroke="var(--border-color)" stroke-width="1"/>
+                <line x1="${padL}" y1="${y(hi)}" x2="${W - padR}" y2="${y(hi)}" stroke="var(--border-color)" stroke-width="1"/>
+                ${grid}${dates}
+                <path d="${line}" fill="none" stroke="currentColor" stroke-width="1.5"/>
+                ${dots}</svg>`;
+    } catch (e) {
+        return '';
+    }
+}
 
 function loadClinicSummary() {
     if (!App.currentBaby) return;
@@ -8421,13 +9751,16 @@ function loadClinicSummary() {
 
         const TEMP_METHOD = { ear: '耳温', armpit: '腋温', oral: '口温', rectal: '肛温' };
         const temps = data.recent_temperatures || [];
-        const tempHtml = temps.length ? temps.map(t =>
+        // 体温趋势（给医生的迷你折线）：门诊看「退烧没有 / 还在反复」看一眼走势
+        // 比扫一串数字快。渲染逻辑独立成 renderTempTrendSvg（浏览器门禁按真源码执行）。
+        const tempTrend = temps.length ? renderTempTrendSvg(temps) : '';
+        const tempHtml = tempTrend + (temps.length ? temps.map(t =>
             `<div class="clinic-milestone-item">
                 <b${t.is_fever ? ' class="clinic-danger"' : ''}>${escapeHtml(String(t.temperature))}°C</b>
                 ${t.is_fever ? '<span class="clinic-tag clinic-tag-danger">发热</span>' : ''}
                 <div class="clinic-sub">${escapeHtml(formatDateTime(t.measure_time))} · ${escapeHtml(TEMP_METHOD[t.measure_method] || t.measure_method || '')}${t.note ? ' · ' + escapeHtml(t.note) : ''}</div>
             </div>`
-        ).join('') : EMPTY_TIP + '近期无体温记录</p>';
+        ).join('') : EMPTY_TIP + '近期无体温记录</p>');
 
         const meds = data.recent_medications || [];
         const medHtml = meds.length ? meds.map(m =>
@@ -8457,7 +9790,7 @@ function loadClinicSummary() {
             <div class="clinic-card">
                 <div class="clinic-card-title"> 宝宝基本信息</div>
                 <div class="clinic-baby-info">
-                    <div class="clinic-baby-avatar"></div>
+                    <div class="clinic-baby-avatar">${escapeHtml((data.baby.name || '宝').slice(0, 1))}</div>
                     <div>
                         <div class="clinic-baby-name">${escapeHtml(data.baby.name)}</div>
                         <div class="clinic-baby-age">${ageText} | ${genderMap[data.baby.gender] || '未知'} | 出生: ${data.baby.birthday}</div>
@@ -8536,14 +9869,19 @@ function loadClinicSummary() {
 function getAgeText(days) {
     // 生日解析不了时后端给 null，别把「未知」显示成「0天」——那是静默的错数据
     if (days === null || days === undefined || isNaN(days)) return '--';
-    if (days < 30) return `${days}天`;
+    // 月龄是系统生成的文案，得跟着界面语言走：英文界面里挂一整页「3个月28天」很扎眼。
+    // （宝宝名是用户数据，不翻。）
+    const en = !!(window.i18n && window.i18n.getLang && window.i18n.getLang() === 'en');
+    if (days < 30) return en ? `${days}d` : `${days}天`;
     if (days < 365) {
         const m = Math.floor(days / 30);
         const d = days % 30;
+        if (en) return d > 0 ? `${m}mo ${d}d` : `${m}mo`;
         return d > 0 ? `${m}个月${d}天` : `${m}个月`;
     }
     const y = Math.floor(days / 365);
     const m = Math.floor((days % 365) / 30);
+    if (en) return m > 0 ? `${y}y ${m}mo` : `${y}y`;
     return m > 0 ? `${y}岁${m}个月` : `${y}岁`;
 }
 
@@ -8685,7 +10023,7 @@ function renderCountdowns(items) {
         }
         return `<div class="cd-item ${cls}">
             <div class="cd-info">
-                <b>⏰ ${escapeHtml(cd.title)}</b>
+                <b>${escapeHtml(cd.title)}</b>
                 <div class="cd-sub">${escapeHtml(cd.target_date || '')} · ${dayText}${cd.note ? ' · ' + escapeHtml(cd.note) : ''}</div>
             </div>
             <button type="button" class="btn-link" onclick="deleteCountdown(${cd.id})">删除</button>
@@ -8732,7 +10070,58 @@ function initCountdownForm() {
 
 // ==================== 应用设置 ====================
 
+/** 设置页的分区导航：把六张卡的标题抽出来做锚点，滚动时高亮当前分区。
+ *  DOM 只在第一次进设置页时补一次（nav 是页面级的，重进不重复插）。
+ *  设置页在宽屏是「左导航 + 右单列」，手机/平板隐藏导航，卡片直接顺排。 */
+function buildSettingsNav() {
+    const page = document.getElementById('page-settings');
+    const nav = document.getElementById('settingsNav');
+    if (!page || !nav) return;
+    const cards = Array.from(page.querySelectorAll('.settings-card'));
+    if (!cards.length) return;
+    if (page.dataset.navBuilt !== '1') {
+        nav.innerHTML = '';
+        cards.forEach((card, i) => {
+            if (!card.id) card.id = 'settingsSec' + i;
+            const titleEl = card.querySelector('.settings-card-title');
+            const label = titleEl ? titleEl.textContent.trim().replace(/^[^\u4e00-\u9fa5A-Za-z]+/, '') : ('分区 ' + (i + 1));
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'settings-nav__item';
+            btn.dataset.target = card.id;
+            btn.textContent = label;
+            btn.addEventListener('click', () => {
+                const scroller = document.querySelector('.app-content');
+                if (scroller) {
+                    const delta = card.getBoundingClientRect().top - scroller.getBoundingClientRect().top;
+                    scroller.scrollTo({ top: scroller.scrollTop + delta - 12, behavior: 'smooth' });
+                } else {
+                    card.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                }
+                markSettingsNav(card.id);
+            });
+            nav.appendChild(btn);
+        });
+        page.dataset.navBuilt = '1';
+        const scroller = document.querySelector('.app-content') || window;
+        scroller.addEventListener('scroll', () => {
+            const box = (scroller === window) ? 0 : scroller.getBoundingClientRect().top;
+            let current = cards[0];
+            cards.forEach(card => { if (card.getBoundingClientRect().top - box <= 96) current = card; });
+            markSettingsNav(current.id);
+        }, { passive: true });
+    }
+    markSettingsNav(cards[0].id);
+}
+
+function markSettingsNav(id) {
+    document.querySelectorAll('#page-settings .settings-nav__item').forEach(b => {
+        b.classList.toggle('is-active', b.dataset.target === id);
+    });
+}
+
 function loadSettings() {
+    buildSettingsNav();
     api('/api/settings').then(res => {
         if (!res.success) return;
         const settings = res.data || {};
@@ -8747,6 +10136,11 @@ function loadSettings() {
         if (heightEl && settings.height_unit) heightEl.value = settings.height_unit;
         if (tempEl && settings.temp_unit) tempEl.value = settings.temp_unit;
         if (sizeEl && settings.page_size) sizeEl.value = settings.page_size;
+        // 家庭成员访问模式：后端没存过该键时保持下拉默认值 full（与历史行为一致）
+        const modeEl = document.getElementById('familyMemberMode');
+        if (modeEl && (settings.family_member_mode === 'readonly' || settings.family_member_mode === 'full')) {
+            modeEl.value = settings.family_member_mode;
+        }
 
         // 时间格式：后端为准；后端未保存过时沿用本地（首启默认值），再同步三处
         let stored = '24h';
@@ -8757,6 +10151,10 @@ function loadSettings() {
         try { localStorage.setItem('babycare_time_format', fmt); } catch (e) { /* 隐私模式忽略 */ }
         if (fmtEl) fmtEl.value = fmt;
         if (typeof refreshTimeFields === 'function') refreshTimeFields();
+
+        // 界面语言：下拉框显示当前值（真正的翻译由 i18n.js 在页面加载时完成）
+        const langEl = document.getElementById('settingsLanguage');
+        if (langEl && window.i18n) langEl.value = window.i18n.getLang();
     });
     // 加载"保持登录状态"设置（默认关闭）
     const keepLogin = localStorage.getItem('babycare_keep_login') === '1';
@@ -8765,6 +10163,15 @@ function loadSettings() {
 }
 
 function initSettings() {
+    // 语言切换是即时生效的（不像单位/时制那样要等「保存设置」）：
+    // 它是界面本身的渲染方式，改完刷新一次，留在当前页。
+    const langEl = document.getElementById('settingsLanguage');
+    if (langEl && window.i18n) {
+        langEl.value = window.i18n.getLang();
+        langEl.addEventListener('change', function () {
+            window.i18n.setLang(this.value);
+        });
+    }
     const saveBtn = document.getElementById('saveSettingsBtn');
     if (saveBtn) {
         saveBtn.addEventListener('click', () => {
@@ -8773,7 +10180,9 @@ function initSettings() {
                 height_unit: document.getElementById('settingsHeightUnit')?.value || 'cm',
                 temp_unit: document.getElementById('settingsTempUnit')?.value || '°C',
                 page_size: document.getElementById('settingsPageSize')?.value || '20',
-                time_format: document.getElementById('settingsTimeFormat')?.value || '24h'
+                time_format: document.getElementById('settingsTimeFormat')?.value || '24h',
+                // 家庭成员访问模式（full/readonly，后端 before_request 按它拦截）
+                family_member_mode: document.getElementById('familyMemberMode')?.value || 'full'
             };
 
             api('/api/settings', {
@@ -8926,6 +10335,18 @@ function loadNotificationConfig() {
         // 体检 / 自定义健康提醒（health_reminders 表）
         setCheck('notifyHealthReminderEnabled', cfg.health_reminder_enabled);
         setVal('notifyHealthReminderDays', cfg.health_reminder_days);
+        // 周报 / 月报推送 + 出站事件 Webhook：后端 CONFIG_KEYS 里早就有，
+        // 只是设置页没暴露（verify_notify_config 会把这种「能存不能改」判红）。
+        setCheck('notifyReportPushEnabled', cfg.report_push_enabled);
+        setVal('notifyReportPushPeriod', cfg.report_push_period);
+        setVal('notifyReportPushHour', cfg.report_push_hour);
+        // setVal 会跳过 0（按 falsy 判），「0 点推送」会被留成默认 8 点，单独补一次
+        if (cfg.report_push_hour === 0) {
+            document.getElementById('notifyReportPushHour').value = '0';
+        }
+        setCheck('notifyEventWebhookEnabled', cfg.event_webhook_enabled);
+        setVal('notifyEventWebhookUrl', cfg.event_webhook_url);
+        setVal('notifyEventWebhookSecret', cfg.event_webhook_secret);
     });
 }
 
@@ -8956,6 +10377,15 @@ function saveNotificationConfig() {
         // 体检提醒：health_reminder_days 后端 clamp 到 1-60，非法值退回默认 1
         health_reminder_enabled: document.getElementById('notifyHealthReminderEnabled')?.checked || false,
         health_reminder_days: parseInt(document.getElementById('notifyHealthReminderDays')?.value, 10) || 1,
+        // 周报 / 月报定时推送：后端 notifier/report_push.py 早已实现，但设置页一直没有入口，
+        // 等于「报表做了、发不出去」。默认关（会把宝宝数据发往第三方渠道）。
+        report_push_enabled: document.getElementById('notifyReportPushEnabled')?.checked || false,
+        report_push_period: document.getElementById('notifyReportPushPeriod')?.value || 'week',
+        report_push_hour: parseInt(document.getElementById('notifyReportPushHour')?.value, 10) || 8,
+        // 出站事件 Webhook（notifier/event_outbox）：默认关，密钥留空即不签名
+        event_webhook_enabled: document.getElementById('notifyEventWebhookEnabled')?.checked || false,
+        event_webhook_url: document.getElementById('notifyEventWebhookUrl')?.value || '',
+        event_webhook_secret: document.getElementById('notifyEventWebhookSecret')?.value || '',
     };
 
     // 喂奶页顶部的提醒条也用这个间隔，存一份到本地免得每次去服务端取
@@ -9867,7 +11297,7 @@ function renderCustomModelTags(providerId) {
     tagsContainer.innerHTML = '';
 
     if (!currentCustomModels || currentCustomModels.length === 0) {
-        tagsContainer.innerHTML = '<span style="color:var(--text-muted);font-size:12px;">暂无自定义模型</span>';
+        tagsContainer.innerHTML = '<span style="color:var(--text-light);font-size:12px;">暂无自定义模型</span>';
         return;
     }
 
@@ -10151,6 +11581,8 @@ function testLLMConnection() {
 
 let timerInterval = null;
 let activeTimerId = null;
+/** 停止请求在途：防止连点 stop 打出两条记录 */
+let activeTimerStopping = false;
 let timerStartTime = null;
 
 function initTimerBar() {
@@ -10434,6 +11866,12 @@ function askRuleAnswer(question) {
 function addChatMessage(role, content, tag) {
     const container = document.getElementById('aiChatMessages');
     if (!container) return;
+    // 模型偶尔把工具调用当普通文本吐出来，历史记录里会出现 seed 工具标签。
+    // 渲染前整段剥离，避免用户看到一长串 XML；剥完为空就整条不显示。
+    content = String(content == null ? '' : content)
+        .replace(new RegExp('<' + 'seed:' + 'tool_call>[\\s\\S]*?<' + '/seed:' + 'tool_call>', 'gi'), '')
+        .trim();
+    if (!content) return;
 
     const messageDiv = document.createElement('div');
     // analysis 类型使用特殊样式；notice 用于「没能回答」这类提示
@@ -10443,21 +11881,21 @@ function addChatMessage(role, content, tag) {
     messageDiv.className = cssClass;
 
     const avatar = document.createElement('div');
-    avatar.className = 'ai-message-avatar';
-    // 根据角色显示不同头像
-    let avatarIcon = '';
-    if (role === 'user') avatarIcon = '';
-    else if (role === 'analysis') avatarIcon = '';
+    avatar.className = 'ai-message-avatar ai-message-avatar-' + role;
+    // 头像给一个明确身份：家长「我」、顾问「育」、分析「析」、提示「!」
+    // 之前四个角色都是空粉圆，像没加载完的占位图。
+    let avatarIcon = '育';
+    if (role === 'user') avatarIcon = '我';
+    else if (role === 'analysis') avatarIcon = '析';
+    else if (role === 'notice') avatarIcon = '!';
     avatar.textContent = avatarIcon;
+    avatar.setAttribute('aria-hidden', 'true');
 
     const contentDiv = document.createElement('div');
     contentDiv.className = 'ai-message-content';
-    // 支持换行
-    content.split('\n').forEach(line => {
-        const p = document.createElement('p');
-        p.textContent = line || ' ';
-        contentDiv.appendChild(p);
-    });
+    // 支持换行，并把模型常返回的 **加粗**、`代码` 渲染出来。
+    // 之前整行 textContent 直接输出，用户会看到“1. **先排查基本需求**”这种原始标记。
+    content.split('\n').forEach(line => appendAiRichLine(contentDiv, line));
 
     // 来源标签：显式标注「本地回复」，让用户一眼看出这条不是模型答的
     if (tag) {
@@ -10473,6 +11911,49 @@ function addChatMessage(role, content, tag) {
 
     // 滚动到底部
     container.scrollTop = container.scrollHeight;
+}
+
+/** 安全渲染 AI 单行文本：只识别行内加粗/代码和简单列表，不拼接 innerHTML */
+function appendAiRichLine(parent, line) {
+    const p = document.createElement('p');
+    let text = line || ' ';
+    let className = '';
+
+    const heading = text.match(/^\s*#{1,4}\s+(.*)$/);
+    if (heading) {
+        text = heading[1];
+        className = 'ai-heading';
+    } else {
+        const bullet = text.match(/^\s*[-*•]\s+(.*)$/);
+        if (bullet) {
+            text = '• ' + bullet[1];
+            className = 'ai-bullet';
+        }
+    }
+    if (className) p.className = className;
+
+    const tokenRe = /(\*\*[^*]+\*\*|`[^`]+`)/g;
+    let last = 0;
+    let match;
+    while ((match = tokenRe.exec(text)) !== null) {
+        if (match.index > last) {
+            p.appendChild(document.createTextNode(text.slice(last, match.index)));
+        }
+        const token = match[0];
+        if (token.startsWith('**')) {
+            const strong = document.createElement('strong');
+            strong.textContent = token.slice(2, -2);
+            p.appendChild(strong);
+        } else {
+            const code = document.createElement('code');
+            code.className = 'ai-inline-code';
+            code.textContent = token.slice(1, -1);
+            p.appendChild(code);
+        }
+        last = match.index + token.length;
+    }
+    if (last < text.length) p.appendChild(document.createTextNode(text.slice(last)));
+    parent.appendChild(p);
 }
 
 function addLoadingMessage() {
@@ -10592,6 +12073,7 @@ function clearChatHistory() {
     if (!confirm('确定要清除所有聊天记录吗？')) return;
 
     api(`/api/ai/chat/history/${App.currentBaby}`, { method: 'DELETE' }).then(res => {
+        if (!res.success) { showToast.error(res.message || '清除聊天记录失败，请稍后重试'); return; }
         if (res.success) {
             showToast('聊天记录已清除');
             // 重置聊天页面
@@ -10622,6 +12104,7 @@ function startNewTimer(type, name) {
         method: 'POST',
         body: JSON.stringify({ timer_type: type, name: name })
     }).then(res => {
+        if (!res.success) { showToast.error(res.message || '计时器启动失败，请稍后重试'); return; }
         if (res.success) {
             showToast('计时器已启动');
             showTimerBar(res.data);
@@ -10634,7 +12117,9 @@ function showTimerBar(timer) {
     activeTimerType = timer.timer_type;
     timerStartTime = new Date(timer.start_time);
 
-    const icons = { feeding: '', sleep: '', tummy: '' };
+    // 图标与名称都给齐：以前 icons 全是空字符串，计时条上只剩一个空方块，
+    // 用户看不出这条是喂奶还是睡眠在计时
+    const icons = { feeding: '🍼', sleep: '😴', tummy: '🐣' };
     const names = { feeding: '喂奶计时', sleep: '睡眠计时', tummy: '俯卧计时' };
 
     document.getElementById('timerBarIcon').textContent = icons[timer.timer_type] || '⏱';
@@ -10650,14 +12135,17 @@ function updateTimerDisplay() {
     const mins = String(Math.floor(elapsed / 60)).padStart(2, '0');
     const secs = String(elapsed % 60).padStart(2, '0');
     const el = document.getElementById('timerBarDuration');
-    if (el) el.textContent = `${mins}:${secs}`;
+    if (el) setTimerText(el, `${mins}:${secs}`);
 }
 
 function stopActiveTimer() {
     if (!activeTimerId) return;
+    if (activeTimerStopping) return;   // 连点会发两次 stop，服务端可能生成两条记录
+    activeTimerStopping = true;
     const timerType = activeTimerType;
     const startTime = timerStartTime;
-    const babyId = App.currentBaby;
+    // 顶部计时器条是服务端计时器，记录归属由服务端按启动时的宝宝决定 ——
+    // 这里不要读 App.currentBaby（读了也不能用，只会让人误以为在按当前宝宝存）
 
     api(`/api/timers/${activeTimerId}/stop`, {
         method: 'POST',
@@ -10665,11 +12153,18 @@ function stopActiveTimer() {
     }).then(res => {
         if (res.success) {
             showToast(res.message || '计时器已停止');
+        } else {
+            // 以前不看 res.success：失败了也把计时条清掉，用户以为停了，
+            // 实际上服务端还在计时、记录也没生成
+            showToast.error(res.message || '停止失败，计时仍在进行，请再点一次');
+            activeTimerStopping = false;
+            return;
         }
         activeTimerId = null;
         timerStartTime = null;
         activeTimerType = null;
         document.getElementById('timerBar').classList.remove('active');
+        activeTimerStopping = false;
 
         // 刷新当前页面
         if (App.currentPage === 'dashboard') loadDashboard();
@@ -10678,6 +12173,12 @@ function stopActiveTimer() {
         if (App.currentPage === 'pumping') loadPumpingPage();
         if (App.currentPage === 'sleep-record') loadSleepPage();
         if (App.currentPage === 'diaper-record') loadDiaperPage();
+        // 俯卧计时停在趴睡页时必须重拉列表：以前这里漏了 tummytime，
+        // 用户在趴睡页看着顶部计时条停表，列表里却没多出那一条
+        if (App.currentPage === 'tummytime') loadTummytimeRecords();
+    }).catch(err => {
+        activeTimerStopping = false;
+        showToast.error('停止失败: ' + (err && err.message ? err.message : '网络异常'));
     });
 }
 
@@ -10799,7 +12300,7 @@ function updateSideTimerDisplay(side, seconds) {
     const mins = String(Math.floor(seconds / 60)).padStart(2, '0');
     const secs = String(seconds % 60).padStart(2, '0');
     const el = document.getElementById(side + 'TimerDisplay');
-    if (el) el.textContent = `${mins}:${secs}`;
+    if (el) setTimerText(el, `${mins}:${secs}`);
 }
 
 function updateSideTimerTotal() {
@@ -10807,7 +12308,7 @@ function updateSideTimerTotal() {
     const mins = String(Math.floor(total / 60)).padStart(2, '0');
     const secs = String(total % 60).padStart(2, '0');
     const el = document.getElementById('sideTimerTotal');
-    if (el) el.textContent = `${mins}:${secs}`;
+    if (el) setTimerText(el, `${mins}:${secs}`);
 }
 
 function resetSideTimers() {
@@ -10942,7 +12443,7 @@ function syncSingleTimer() {
     if (!pumpRunning) return;
     pumpSeconds = wallClockSeconds(pumpAnchor);
     const el = document.getElementById('singleTimerDisplay');
-    if (el) el.textContent = formatTime(pumpSeconds);
+    if (el) setTimerText(el, formatTime(pumpSeconds));
 }
 
 function startSingleTimer() {
@@ -10976,7 +12477,7 @@ function resetSingleTimer() {
     stopSingleTimer();
     pumpSeconds = 0;
     const el = document.getElementById('singleTimerDisplay');
-    if (el) el.textContent = '00:00';
+    if (el) setTimerText(el, '00:00');
 }
 
 // ==================== 双侧同时计时器 ====================
@@ -10986,7 +12487,7 @@ function syncSimTimer() {
     if (!simRunning) return;
     simSeconds = wallClockSeconds(simAnchor);
     const el = document.getElementById('simTimerDisplay');
-    if (el) el.textContent = formatTime(simSeconds);
+    if (el) setTimerText(el, formatTime(simSeconds));
 }
 
 function startSimTimer() {
@@ -11059,7 +12560,7 @@ function resetSimTimer() {
     simLeftStopped = false;
     simRightStopped = false;
     const el = document.getElementById('simTimerDisplay');
-    if (el) el.textContent = '00:00';
+    if (el) setTimerText(el, '00:00');
     updateSimSideStatus('left', '进行中');
     updateSimSideStatus('right', '进行中');
 }
@@ -11072,14 +12573,14 @@ function syncPumpLeftTimer() {
     if (!pumpLeftRunning) return;
     pumpLeftSeconds = wallClockSeconds(pumpLeftAnchor);
     const el = document.getElementById('pumpLeftTimerDisplay');
-    if (el) el.textContent = formatTime(pumpLeftSeconds);
+    if (el) setTimerText(el, formatTime(pumpLeftSeconds));
 }
 
 function syncPumpRightTimer() {
     if (!pumpRightRunning) return;
     pumpRightSeconds = wallClockSeconds(pumpRightAnchor);
     const el = document.getElementById('pumpRightTimerDisplay');
-    if (el) el.textContent = formatTime(pumpRightSeconds);
+    if (el) setTimerText(el, formatTime(pumpRightSeconds));
 }
 
 function startPumpLeftTimer() {
@@ -11154,7 +12655,7 @@ function resetPumpSideTimers() {
     simRightStopped = false;
     // 重置显示
     const displays = ['pumpLeftTimerDisplay', 'pumpRightTimerDisplay', 'singleTimerDisplay', 'simTimerDisplay'];
-    displays.forEach(id => { const el = document.getElementById(id); if (el) el.textContent = '00:00'; });
+    displays.forEach(id => { setTimerText(document.getElementById(id), '00:00'); });
     // 重置按钮状态
     const startBtns = ['pumpLeftTimerStart', 'pumpRightTimerStart', 'singleTimerStart', 'simTimerStart'];
     const stopBtns = ['pumpLeftTimerStop', 'pumpRightTimerStop', 'singleTimerStop', 'simTimerStop'];
@@ -11456,7 +12957,7 @@ function initPhotoModal() {
 }
 
 // 相册分页状态（照片多于一页时靠它做「加载更多」）
-const photoPageState = { limit: 60, offset: 0, items: [], hasMore: false, totalFiltered: 0 };
+const photoPageState = { limit: 60, offset: 0, items: [], hasMore: false, totalFiltered: 0, stats: {} };
 // 大图查看当前照片 id（左右切换用）
 let photoViewCurrentId = null;
 
@@ -11507,6 +13008,7 @@ function loadPhotosPage(reset = true) {
         photoPageState.offset = photoPageState.items.length;
         photoPageState.hasMore = !!res.has_more;
         photoPageState.totalFiltered = res.total != null ? res.total : photoPageState.items.length;
+        photoPageState.stats = res.stats || {};
 
         renderPhotosStats(res.stats || {});
         renderPhotosGrid();
@@ -11551,6 +13053,31 @@ function renderPhotosGrid() {
     }
 
     if (photos.length === 0) {
+        const category = (document.getElementById('photoCategoryFilter') || {}).value || '';
+        const totalAll = Number(photoPageState.stats && photoPageState.stats.total) || 0;
+        if (!category && totalAll === 0) {
+            // 一张照片都没有时，不要只说“没有符合条件的照片”，给一个明确的上传入口
+            grid.innerHTML = `
+                <div class="empty-tip photos-empty">
+                    <span class="photos-empty-icon" aria-hidden="true">
+                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                            <path d="M4 8h3l1.6-2.2h6.8L17 8h3a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1V9a1 1 0 0 1 1-1Z"/>
+                            <circle cx="12" cy="13.5" r="3.2"/>
+                        </svg>
+                    </span>
+                    <strong class="photos-empty-title">还没有照片</strong>
+                    <span class="photos-empty-desc">上传第一张照片，记录宝宝的每个第一次</span>
+                    <button type="button" class="btn btn-primary btn-sm" id="photosEmptyUpload">上传第一张照片</button>
+                </div>`;
+            const emptyUpload = document.getElementById('photosEmptyUpload');
+            if (emptyUpload) {
+                emptyUpload.addEventListener('click', () => {
+                    const uploadBtn = document.getElementById('uploadPhotoBtn');
+                    if (uploadBtn) uploadBtn.click();
+                });
+            }
+            return;
+        }
         grid.innerHTML = '<p class="empty-tip">没有符合条件的照片</p>';
         return;
     }
@@ -11640,14 +13167,18 @@ function showGrowthComparison() {
     if (!App.currentBaby) return;
 
     // 创建成长对比模态框
+    // ⚠️ 结构必须和全站一致：外层 .modal-overlay（fixed 遮罩，默认 display:none，
+    //    加 .show 才出来），内层才是 .modal 卡片。以前这里写反了 —— 外层是 .modal（卡片、
+    //    没有 display:none）、内层才是 .modal-overlay，于是「成长对比」被 showModal 加了
+    //    .show 也毫无反应（.modal.show 没有对应规则），卡片却一直挂在页面最底下，
+    //    连 ✕ 都关不掉（hideModal 只是摘 .show）。
     let compareModal = document.getElementById('growthCompareModal');
     if (!compareModal) {
         compareModal = document.createElement('div');
         compareModal.id = 'growthCompareModal';
-        compareModal.className = 'modal';
+        compareModal.className = 'modal-overlay';
         compareModal.innerHTML = `
-            <div class="modal-overlay" onclick="hideModal('growthCompareModal')"></div>
-            <div class="modal-content modal-lg">
+            <div class="modal modal-lg">
                 <div class="modal-header">
                     <h3>成长对比</h3>
                     <button class="modal-close" onclick="hideModal('growthCompareModal')">&times;</button>
@@ -11662,6 +13193,10 @@ function showGrowthComparison() {
                 <div class="comparison-view" id="comparisonView" style="display:none;"></div>
             </div>
         `;
+        // 点遮罩空白处关闭（与外层就是遮罩的其它动态弹窗一致）
+        compareModal.addEventListener('click', (e) => {
+            if (e.target === compareModal) hideModal('growthCompareModal');
+        });
         document.body.appendChild(compareModal);
     }
 
@@ -11855,6 +13390,92 @@ function initVaccinesPage() {
             loadVaccineTimeline();
         });
     }
+
+    // 打印接种记录（入托 / 入园材料）。填好 body 直下的打印单再 window.print()；
+    // 数据拉取失败必须说出来 —— 打印单还留着上一次的内容才是最糟的。
+    document.getElementById('printVaccineBtn')?.addEventListener('click', () => {
+        if (!App.currentBaby) {
+            showToast.warning('请先选择宝宝');
+            return;
+        }
+        Promise.all([
+            api(`/api/babies/${App.currentBaby}/vaccines`),
+            api(`/api/babies/${App.currentBaby}`),
+        ]).then(([vres, bres]) => {
+            if (!vres || !vres.success) {
+                showToast.error((vres && vres.message) || '接种记录加载失败');
+                return;
+            }
+            const baby = (bres && bres.success && bres.data) || App.babies.find(b => b.id === App.currentBaby) || {};
+            renderVaccinePrintSheet(baby, vres.data || []);
+            // 标记「正在打印疫苗单」：打印 CSS 按它切白名单（显示疫苗单、不显示看诊摘要）；
+            // afterprint 移除 —— 卡死不清理会导致下一次打印看诊摘要时疫苗单混进纸里
+            document.body.classList.add('printing-vaccine');
+            const cleanup = () => document.body.classList.remove('printing-vaccine');
+            window.addEventListener('afterprint', cleanup, { once: true });
+            window.print();
+        }).catch(err => {
+            showToast.error('接种记录加载失败：' + (err && err.message ? err.message : '网络异常'));
+        });
+    });
+}
+
+/** 疫苗接种记录打印单（body 直下 #vaccinePrintSheet，屏幕隐藏、打印时显示）。
+ *  与看诊摘要打印互不影响：那张单走 #page-clinic 白名单，这张走独立区块。 */
+function renderVaccinePrintSheet(baby, vaccines) {
+    const sheet = document.getElementById('vaccinePrintSheet');
+    if (!sheet) return;
+    const rows = (Array.isArray(vaccines) ? vaccines : []).slice();
+    // 已接种在前（按实际接种日期），待接种在后（按应种日期）；都没有日期的垫底
+    const done = rows.filter(v => v.status === 'completed')
+        .sort((a, b) => String(a.actual_date || '').localeCompare(String(b.actual_date || '')));
+    const todo = rows.filter(v => v.status !== 'completed')
+        .sort((a, b) => String(a.scheduled_date || '').localeCompare(String(b.scheduled_date || '')));
+    const typeText = v => v.vaccine_type === 'free' ? '免费' : (v.vaccine_type === 'paid' ? '自费' : '');
+    const cell = v => escapeHtml(String(v ?? ''));
+    // 不良反应列：库里是 has_reaction(0/1) + reaction_severity(none/mild/moderate/severe)
+    // + reaction_detail，none 且无详情就留空 —— 不是编一个「无」
+    const SEVERITY_TEXT = { mild: '轻微', moderate: '中等', severe: '严重' };
+    const reactionText = v => {
+        const sev = SEVERITY_TEXT[v.reaction_severity] || '';
+        const detail = v.reaction_detail || '';
+        if (!sev && !detail) return '';
+        return detail ? `${sev ? sev + '：' : ''}${detail}` : sev;
+    };
+
+    const trHtml = (list, isDone) => list.map(v => `
+        <tr>
+            <td>${cell(v.vaccine_name)}</td>
+            <td class="vt-center">${cell(v.dose_number || '1')}</td>
+            <td class="vt-center">${cell(isDone ? (v.actual_date || v.scheduled_date || '').slice(0, 10) : (v.scheduled_date || '').slice(0, 10))}</td>
+            <td class="vt-center">${cell(typeText(v))}</td>
+            <td>${cell(v.manufacturer)}</td>
+            <td>${cell(v.batch_number)}</td>
+            ${isDone ? `<td>${cell(reactionText(v))}</td>` : ''}
+        </tr>`).join('');
+
+    sheet.innerHTML = `
+        <h1 class="vpt-title">预防接种记录</h1>
+        <div class="vpt-meta">
+            <span>姓名：${cell(baby.name)}</span>
+            <span>出生日期：${cell(String(baby.birthday || '').slice(0, 10))}</span>
+            <span>性别：${cell(baby.gender === 'boy' ? '男' : (baby.gender === 'girl' ? '女' : ''))}</span>
+            <span>打印日期：${cell(getToday())}</span>
+        </div>
+        ${done.length ? `
+        <h2 class="vpt-section">已接种（${done.length} 剂）</h2>
+        <table class="vpt-table">
+            <thead><tr><th>疫苗名称</th><th>剂次</th><th>接种日期</th><th>类别</th><th>厂家</th><th>批号</th><th>不良反应</th></tr></thead>
+            <tbody>${trHtml(done, true)}</tbody>
+        </table>` : '<p class="vpt-empty">暂无已接种记录</p>'}
+        ${todo.length ? `
+        <h2 class="vpt-section">待接种计划（${todo.length} 剂）</h2>
+        <table class="vpt-table">
+            <thead><tr><th>疫苗名称</th><th>剂次</th><th>应种日期</th><th>类别</th><th>厂家</th><th>批号</th></tr></thead>
+            <tbody>${trHtml(todo, false)}</tbody>
+        </table>` : ''}
+        <p class="vpt-foot">数据来自「育儿宝」本地记录（生成于 ${getToday()}），供入托、入园或就医时参考；接种情况以接种证与接种单位记录为准。</p>
+    `;
 }
 
 function loadVaccineTimeline() {
@@ -11966,7 +13587,9 @@ function generateShareCard() {
         return;
     }
 
+        const __fresh = latestSeq('dashboard');
     api(`/api/babies/${App.currentBaby}/dashboard`).then(res => {
+        if (!__fresh()) return;
         if (!res || !res.success) {
             clearCanvas();
             // 以前这里直接 return：弹窗开着、画布一片空白，用户分不清
@@ -12008,7 +13631,7 @@ function generateShareCard() {
         ctx.fillStyle = '#2d3436';
         ctx.font = 'bold 32px "PingFang SC", "Microsoft YaHei", sans-serif';
         ctx.textAlign = 'center';
-        ctx.fillText(`${baby.name}的成长记录`, W / 2, 90);
+        ctx.fillText(tt(`${baby.name}的成长记录`), W / 2, 90);
 
         // 宝宝头像区域
         const avatarY = 140;
@@ -12023,7 +13646,7 @@ function generateShareCard() {
         // 年龄
         ctx.font = '18px "PingFang SC", "Microsoft YaHei", sans-serif';
         ctx.fillStyle = '#636e72';
-        ctx.fillText(baby.age || '', W / 2, avatarY + 70);
+        ctx.fillText(tt(baby.age || ''), W / 2, avatarY + 70);
 
         // 分隔线
         ctx.strokeStyle = '#eee';
@@ -12063,7 +13686,7 @@ function generateShareCard() {
             ctx.fillStyle = '#2d3436';
             ctx.font = 'bold 18px "PingFang SC", "Microsoft YaHei", sans-serif';
             ctx.textAlign = 'center';
-            ctx.fillText('成长数据', W / 2, growthY);
+            ctx.fillText(tt('成长数据'), W / 2, growthY);
 
             const growthItems = [];
             if (data.latest_growth.height) growthItems.push(`身高 ${data.latest_growth.height}cm`);
@@ -12082,7 +13705,7 @@ function generateShareCard() {
             ctx.fillStyle = '#2d3436';
             ctx.font = 'bold 18px "PingFang SC", "Microsoft YaHei", sans-serif';
             ctx.textAlign = 'center';
-            ctx.fillText('最近里程碑', W / 2, mileY);
+            ctx.fillText(tt('最近里程碑'), W / 2, mileY);
 
             ctx.font = '14px "PingFang SC", "Microsoft YaHei", sans-serif';
             ctx.fillStyle = '#636e72';
@@ -12095,7 +13718,7 @@ function generateShareCard() {
         ctx.fillStyle = '#b2bec3';
         ctx.font = '13px "PingFang SC", "Microsoft YaHei", sans-serif';
         ctx.textAlign = 'center';
-        ctx.fillText('育儿宝 · 飞牛 fnOS 育儿助手', W / 2, H - 50);
+        ctx.fillText(tt('育儿宝 · 飞牛 fnOS 育儿助手'), W / 2, H - 50);
 
         // 日期
         ctx.font = '12px "PingFang SC", "Microsoft YaHei", sans-serif';
@@ -12430,6 +14053,10 @@ function loadSleepAnalysis() {
         let tips = '';
         if (data.averages.days_with_data === 0) {
             tips = '暂无足够睡眠记录，先记几天再看分析。';
+        } else if (sc.age_note) {
+            // 0–3 月龄：后端已清空 BISQ flags 并给出 age_note（不做筛查判定），
+            // 这里不能落进「✅ 未触发筛查提示」也不应提示咨询 —— 直接给观察重点。
+            tips = '💡 ' + sc.age_note;
         } else if (sc.should_consult) {
             tips = '📋 近几天有指标落在筛查提示区间（见上方提示卡），如持续担心，建议咨询儿保。';
         } else if (data.bedtime_variance && data.bedtime_variance > 60) {
@@ -12623,6 +14250,10 @@ function renderSleepScreening(screening, bands) {
     let scHtml;
     if (!sc || (det.night_wakes == null && det.total_24h_min == null)) {
         scHtml = '<p class="empty-tip">暂无足够数据做筛查提示</p>';
+    } else if (sc.age_note) {
+        // 0–3 月龄不做 BISQ 判定（新生儿夜醒 >3 次是常态，会被误报咨询）：
+        // 不显示「✅ 未触发」也不显示警告，只展示后端给的观察重点说明。
+        scHtml = `<p class="sleep-bisq-meta">${escapeHtml(sc.age_note)}</p>`;
     } else if (flags.length) {
         scHtml = `
             <p class="sleep-bisq-warn">⚠️ ${flags.map(f => escapeHtml(flagLabel[f] || f)).join('；')}
@@ -12672,7 +14303,7 @@ function drawSleepPatternChart(patternData) {
         ctx.fillStyle = '#b2bec3';
         ctx.font = '14px "PingFang SC", sans-serif';
         ctx.textAlign = 'center';
-        ctx.fillText('暂无数据', W / 2, H / 2);
+        ctx.fillText(tt('暂无数据'), W / 2, H / 2);
         return;
     }
 
@@ -12735,7 +14366,7 @@ function drawSleepPatternChart(patternData) {
             ctx.fillStyle = '#636e72';
             ctx.font = '9px sans-serif';
             ctx.textAlign = 'center';
-            ctx.fillText(`${i}时`, x + barWidth / 2, H - padding.bottom + 12);
+            ctx.fillText(tt(`${i}时`), x + barWidth / 2, H - padding.bottom + 12);
         }
     });
 
@@ -12746,12 +14377,12 @@ function drawSleepPatternChart(patternData) {
     ctx.fillStyle = '#6c5ce7';
     ctx.fillRect(padding.left, legendY - 6, 10, 10);
     ctx.fillStyle = '#636e72';
-    ctx.fillText('夜间', padding.left + 14, legendY + 3);
+    ctx.fillText(tt('夜间'), padding.left + 14, legendY + 3);
 
     ctx.fillStyle = '#fdcb6e';
     ctx.fillRect(padding.left + 50, legendY - 6, 10, 10);
     ctx.fillStyle = '#636e72';
-    ctx.fillText('小憩', padding.left + 64, legendY + 3);
+    ctx.fillText(tt('小憩'), padding.left + 64, legendY + 3);
 }
 
 function formatMinutes(mins) {
@@ -12776,7 +14407,7 @@ function drawSleepChart(dailyData) {
         ctx.fillStyle = '#b2bec3';
         ctx.font = '14px "PingFang SC", sans-serif';
         ctx.textAlign = 'center';
-        ctx.fillText('暂无数据', W / 2, H / 2);
+        ctx.fillText(tt('暂无数据'), W / 2, H / 2);
         return;
     }
 
@@ -12861,12 +14492,12 @@ function drawSleepChart(dailyData) {
     ctx.fillStyle = '#6c5ce7';
     ctx.fillRect(padding.left, legendY - 8, 12, 12);
     ctx.fillStyle = '#636e72';
-    ctx.fillText('夜间', padding.left + 16, legendY + 2);
+    ctx.fillText(tt('夜间'), padding.left + 16, legendY + 2);
 
     ctx.fillStyle = '#fdcb6e';
     ctx.fillRect(padding.left + 60, legendY - 8, 12, 12);
     ctx.fillStyle = '#636e72';
-    ctx.fillText('小憩', padding.left + 76, legendY + 2);
+    ctx.fillText(tt('小憩'), padding.left + 76, legendY + 2);
 }
 
 // ==================== 数据导入导出 ====================
@@ -13184,7 +14815,7 @@ function drawTemperatureChart(temps) {
         ctx.fillStyle = '#b2bec3';
         ctx.font = '14px sans-serif';
         ctx.textAlign = 'center';
-        ctx.fillText('暂无数据', W / 2, H / 2);
+        ctx.fillText(tt('暂无数据'), W / 2, H / 2);
         return;
     }
 
@@ -13271,7 +14902,9 @@ function deleteTemperature(id) {
         if (res.success) {
             showToast.success('已删除');
             loadTemperaturePage();
-        }
+        } else {
+    showToast.error(res.message || '删除失败，请稍后重试');
+}
     });
 }
 
@@ -13343,7 +14976,9 @@ function loadMedicationPage() {
 
 function deleteMedication(id) {
     if (!confirm('确定删除？')) return;
-    api(`/api/medications/${id}`, { method: 'DELETE' }).then(res => { if (res.success) { showToast.success('已删除'); loadMedicationPage(); } });
+    api(`/api/medications/${id}`, { method: 'DELETE' }).then(res => { if (res.success) { showToast.success('已删除'); loadMedicationPage(); } else {
+    showToast.error(res.message || '删除失败，请稍后重试');
+} });
 }
 
 // ==================== 趴睡训练 ====================
@@ -13396,13 +15031,15 @@ function loadAsqScreenings() {
     if (!App.currentBaby) return;
     api(`/api/babies/${App.currentBaby}/asq`).then(res => {
         if (!res.success) return;
-        const records = res.data || [];
+        // 后端返回的字段是 screenings（不是 data），早先这里读错字段，
+        // 真实库里明明有记录、页面却一直显示「暂无筛查记录」。
+        const records = res.data || res.screenings || [];
         // 概览 + 五领域趋势：独立成一个报表页，只给个列表太空（2026-09-19 丰富）
         renderAsqOverview(records);
         renderAsqTrend(records);
         const container = document.getElementById('asqList');
         if (records.length === 0) {
-            container.innerHTML = '<p class="empty-tip">暂无筛查记录<br><small>录入请到「记录 → 健康档案 → ASQ筛查」</small></p>';
+            container.innerHTML = '<p class="empty-tip">暂无筛查记录<br><small>点右上角「＋ 记录筛查」开始</small></p>';
             return;
         }
         container.innerHTML = records.map(r => {
@@ -13453,31 +15090,35 @@ function renderAsqOverview(records) {
     if (!box) return;
     if (!records || records.length === 0) { box.innerHTML = ''; return; }
 
-    // 非标准 ASQ-3 常模判读，不再显示临床结论
-    const resultMap = {
-        score_only: '自评分数',
-        normal: '自评分数',
-        monitor: '自评分数',
-        refer: '自评分数',
-    };
+    // 非标准 ASQ-3 常模判读，不再显示临床结论；这里只报自评总分
     // 最近一次按筛查日期取，别假定后端已排好序
     const latest = records.slice().sort((a, b) =>
         String(b.screening_date || '').localeCompare(String(a.screening_date || '')))[0];
 
     const baby = (App.babies || []).find(b => b.id === App.currentBaby);
-    const months = baby && baby.birth_date ? calcAgeMonths(baby.birth_date) : null;
+    // 宝宝对象上生日字段叫 birthday，没有 birth_date —— 只认后者会永远算不出月龄，
+    // 第三张卡就一直是「—」。
+    const birthday = baby && (baby.birth_date || baby.birthday);
+    const months = birthday ? calcAgeMonths(birthday) : null;
+    // 拿不到月龄时不能显示「已覆盖」——那是在断言「所有年龄段都做完了」，
+    // 实际只是没算出来。这种情况下显示 —。
     const next = (months === null || months === undefined)
-        ? null : ASQ_AGE_POINTS.find(a => a > months);
+        ? undefined : ASQ_AGE_POINTS.find(a => a > months);
+    const nextText = (months === null || months === undefined)
+        ? '—' : (next ? next + ' 月龄' : '已覆盖');
 
     const resultCls = 'good';
+    const total = Number(latest.total_score);
+    // 三大领域满分 60/题 × 6 题 = 60 分，五领域合计 300
+    const totalText = Number.isFinite(total) && total > 0 ? total : '—';
 
     box.innerHTML =
         '<div class="asq-ov-card"><span class="asq-ov-value">' + records.length +
             '</span><span class="asq-ov-label">已筛查次数</span></div>' +
-        '<div class="asq-ov-card"><span class="asq-ov-value asq-ov-' + resultCls + '">' +
-            (resultMap[latest.result] || '—') + '</span><span class="asq-ov-label">最近结论</span></div>' +
+        '<div class="asq-ov-card"><span class="asq-ov-value' + (totalText === '—' ? '' : ' asq-ov-' + resultCls) + '">' +
+            totalText + '</span><span class="asq-ov-label">最近自评总分 / 300</span></div>' +
         '<div class="asq-ov-card"><span class="asq-ov-value">' +
-            (next ? next + ' 月龄' : '已覆盖') + '</span><span class="asq-ov-label">下次建议</span></div>';
+            nextText + '</span><span class="asq-ov-label">下次建议月龄</span></div>';
 }
 
 /** 五领域得分随月龄的变化曲线。只有一次记录时只画点，并提示多筛几次才看得出趋势。 */
@@ -13509,7 +15150,8 @@ function renderAsqTrend(records) {
 
     let maxV = 0;
     rows.forEach(r => fields.forEach(f => { maxV = Math.max(maxV, Number(r[f.key]) || 0); }));
-    maxV = Math.max(5, Math.ceil(maxV / 5) * 5);
+    // 取 10 的整数倍，刻度才是 0/15/30/45/60 这种整数
+    maxV = Math.max(10, Math.ceil(maxV / 10) * 10);
 
     // 横向网格 + Y 轴刻度
     ctx.lineWidth = 1;
@@ -13592,6 +15234,23 @@ function asqIntervalOptions(selected) {
     return opts;
 }
 
+/** 当前宝宝的月龄；早产满 3 周以上按矫正月龄（矫正到 2 岁），拿不到生日时回退 12。 */
+function currentBabyAgeMonths() {
+    const baby = (App.babies || []).find(b => b.id === App.currentBaby);
+    if (!baby || !baby.birthday) return 12;
+    const months = calcAgeMonths(baby.birthday);
+    if (baby.due_date) {
+        const birth = new Date(baby.birthday);
+        const due = new Date(baby.due_date);
+        const pretermDays = (due - birth) / 86400000;
+        const ageDays = (Date.now() - birth.getTime()) / 86400000;
+        const corrected = Math.floor((ageDays - pretermDays) / 30.44);
+        // 不足 3 周不算早产矫正；矫正月龄只用到 2 岁，之后回到实际月龄。
+        if (pretermDays >= 21 && corrected >= 0 && corrected <= 24) return corrected;
+    }
+    return Number.isFinite(months) ? Math.max(0, months) : 12;
+}
+
 /** 选月龄后显示这份问卷的施测窗口（早产宝宝请用矫正月龄） */
 function updateAsqWindowHint() {
     const el = document.getElementById('asqWindowHint');
@@ -13619,7 +15278,7 @@ async function showAsqModal() {
                 <div class="form-group">
                     <label>问卷档位（月龄）</label>
                     <select id="asqAgeMonths" onchange="updateAsqWindowHint()">
-                        ${asqIntervalOptions(12)}
+                        ${asqIntervalOptions(currentBabyAgeMonths())}
                     </select>
                     <p class="asq-window-hint" id="asqWindowHint"></p>
                 </div>
@@ -13741,7 +15400,9 @@ function deleteAsq(id) {
         if (res.success) {
             showToast.success('已删除');
             loadAsqScreenings();
-        }
+        } else {
+    showToast.error(res.message || '删除失败，请稍后重试');
+}
     });
 }
 
@@ -13750,137 +15411,18 @@ function deleteAsq(id) {
 function initCheckupPage() {
     const addCheckupBtn = document.getElementById('addCheckupBtn');
     if (addCheckupBtn) {
-        addCheckupBtn.addEventListener('click', showCheckupModal);
+        // 必须包一层：直接传函数会把 click 事件对象当成 record 参数，
+        // showCheckupForm 会误以为在「编辑」，标题变成「编辑体检记录」并回填垃圾值。
+        addCheckupBtn.addEventListener('click', () => showCheckupForm());
     }
     loadCheckupRecords();
 }
 
-function showCheckupModal() {
-    if (!App.currentBaby) return;
-    const today = getToday();
-    const html = `
-        <form id="checkupForm">
-            <div class="form-group">
-                <label>记录日期 *</label>
-                <input type="date" id="checkupDate" value="${today}" required>
-            </div>
-            <div class="form-group">
-                <label>标题 *</label>
-                <input type="text" id="checkupTitle" placeholder="如：6月龄健康体检" required>
-            </div>
-            <div class="form-group">
-                <label>类型</label>
-                <select id="checkupType">
-                    <option value="routine">常规体检</option>
-                    <option value="vaccine">疫苗接种</option>
-                    <option value="dental">口腔检查</option>
-                    <option value="eye">视力检查</option>
-                    <option value="blood">血常规</option>
-                    <option value="other">其他</option>
-                </select>
-            </div>
-            <div class="form-group-row">
-                <div class="form-group">
-                    <label>身高 (cm)</label>
-                    <input type="number" step="0.1" id="checkupHeight" placeholder="可选">
-                </div>
-                <div class="form-group">
-                    <label>体重 (kg)</label>
-                    <input type="number" step="0.01" id="checkupWeight" placeholder="可选">
-                </div>
-            </div>
-            <div class="form-group-row">
-                <div class="form-group">
-                    <label>头围 (cm)</label>
-                    <input type="number" step="0.1" id="checkupHead" placeholder="可选">
-                </div>
-                <div class="form-group">
-                    <label>BMI</label>
-                    <input type="number" step="0.1" id="checkupBmi" placeholder="自动计算">
-                </div>
-            </div>
-            <div class="form-group-row">
-                <div class="form-group">
-                    <label>医院</label>
-                    <input type="text" id="checkupHospital" placeholder="可选">
-                </div>
-                <div class="form-group">
-                    <label>医生</label>
-                    <input type="text" id="checkupDoctor" placeholder="可选">
-                </div>
-            </div>
-            <div class="form-group">
-                <label>诊断结果</label>
-                <textarea id="checkupDiagnosis" rows="2" placeholder="可选"></textarea>
-            </div>
-            <div class="form-group">
-                <label>医嘱建议</label>
-                <textarea id="checkupAdvice" rows="2" placeholder="可选"></textarea>
-            </div>
-            <div class="form-group">
-                <label>下次就诊日期</label>
-                <input type="date" id="checkupNext" placeholder="可选">
-            </div>
-            <div class="form-group">
-                <label>备注</label>
-                <input type="text" id="checkupNote" placeholder="可选">
-            </div>
-            ${authorSelectHtml('checkupAuthor')}
-            <div class="form-actions">
-                <button type="button" class="btn btn-cancel" id="cancelCheckupForm">取消</button>
-                <button type="submit" class="btn btn-primary">保存</button>
-            </div>
-        </form>
-    `;
-    const checkupBody = document.getElementById('checkupModalBody');
-    if (checkupBody) checkupBody.innerHTML = html;
-    showModal('checkupModal');
-
-    document.getElementById('cancelCheckupForm')?.addEventListener('click', () => hideModal('checkupModal'));
-    document.getElementById('checkupForm')?.addEventListener('submit', function(e) {
-        e.preventDefault();
-        const heightVal = document.getElementById('checkupHeight')?.value || null;
-        const weightVal = document.getElementById('checkupWeight')?.value || null;
-        let bmiVal = document.getElementById('checkupBmi')?.value || null;
-        // 自动计算 BMI
-        if (!bmiVal && heightVal && weightVal) {
-            try {
-                const h = parseFloat(heightVal) / 100;
-                bmiVal = (parseFloat(weightVal) / (h * h)).toFixed(1);
-            } catch(e) {}
-        }
-        const data = {
-            record_date: document.getElementById('checkupDate')?.value || '',
-            record_type: document.getElementById('checkupType')?.value || 'routine',
-            title: document.getElementById('checkupTitle')?.value || '',
-            height: heightVal,
-            weight: weightVal,
-            head_circumference: document.getElementById('checkupHead')?.value || null,
-            bmi: bmiVal,
-            hospital: document.getElementById('checkupHospital')?.value || '',
-            doctor: document.getElementById('checkupDoctor')?.value || '',
-            diagnosis: document.getElementById('checkupDiagnosis')?.value || '',
-            advice: document.getElementById('checkupAdvice')?.value || '',
-            next_visit_date: document.getElementById('checkupNext')?.value || '',
-            note: document.getElementById('checkupNote')?.value || '',
-            author: readAuthor('checkupAuthor')
-        };
-        api(`/api/health/records/${App.currentBaby}`, {
-            method: 'POST',
-            body: JSON.stringify(data)
-        }).then(res => {
-            if (res.success) {
-                hideModal('checkupModal');
-                showToast.success('体检记录已保存');
-                loadCheckupRecords();
-            } else {
-                showToast.error(res.message || '保存失败');
-            }
-        }).catch(() => {
-            showToast.error('网络错误，请重试');
-        });
-    });
-}
+// 说明：这里原来有一个 showCheckupModal()，它把表单渲染进 #checkupModalBody，
+// 再调 showModal 打开 'checkupModal'，而这两个元素在 index.html 里从来没有 —— 结果
+// 「健康档案 › 体检 › ＋ 添加体检」点了完全没反应。真正的实现是下面的
+// showCheckupForm(record)：写进通用弹窗 #checkupFormModal，提交走 submitCheckupRecord()。
+// 入口已改为 (() => showCheckupForm())，死代码随之删除。
 
 // ==================== 辅食添加记录 ====================
 
@@ -13901,6 +15443,34 @@ function initSolidFoodPage() {
     loadSolidFoodStats();
 }
 
+/** 食材观察状态（辅食观察闭环的前端）：观察中 / 已安全 / 已过敏 三态。
+ *  状态由后端 solid-food/overview 实时派生（不落第二份状态表），这里只排版。
+ *  失败静默降级为隐藏区块 —— 观察状态是增强信息，不该挡住辅食列表。 */
+function loadFoodWatch() {
+    const box = document.getElementById('foodWatchBox');
+    if (!box) return;
+    if (!App.currentBaby) { box.style.display = 'none'; return; }
+    api(`/api/babies/${App.currentBaby}/solid-food/overview`).then(res => {
+        if (!res || !res.success) { box.style.display = 'none'; return; }
+        const foods = (res.data && res.data.foods) || [];
+        const observeDays = (res.data && res.data.observe_days) || 3;
+        if (!foods.length) { box.style.display = 'none'; return; }
+        const statusText = (f) => {
+            if (f.status === 'testing') return `观察中 · 还剩 ${f.days_left} 天`;
+            if (f.status === 'allergy') return '已过敏 · 暂停添加';
+            return `已安全（观察 ${observeDays} 天无不良反应）`;
+        };
+        box.innerHTML = `
+            <div class="food-watch-title">食材观察状态 <small>（新食材观察 ${observeDays} 天，无不良反应自动确认安全）</small></div>
+            <div class="food-watch-list">${foods.map(f => `
+                <span class="food-watch-chip food-watch-${escapeHtml(f.status)}">
+                    ${escapeHtml(f.food_name)} · ${statusText(f)}
+                </span>
+            `).join('')}</div>`;
+        box.style.display = '';
+    }).catch(() => { box.style.display = 'none'; });
+}
+
 function loadSolidFoodRecords(category) {
     if (!App.currentBaby) return;
     api(`/api/babies/${App.currentBaby}/solid-food`).then(res => {
@@ -13916,7 +15486,7 @@ function loadSolidFoodRecords(category) {
             return;
         }
         const catMap = { vegetable: '', fruit: '', meat: '', grain: '', dairy: '', other: '' };
-        const reactionMap = { none: ' 无反应', mild: '[!] 轻微反应', severe: ' 严重反应' };
+        const reactionMap = { none: '无反应', mild: '轻微反应', severe: '严重反应' };
         container.innerHTML = records.map(r => `
             <div class="sf-item ${r.reaction !== 'none' ? 'has-reaction' : ''}">
                 <button class="sf-delete" onclick="editSolidFood(${r.id})" title="编辑">✎</button>
@@ -14143,7 +15713,9 @@ function deleteSolidFood(id) {
             showToast.success('已删除');
             loadSolidFoodRecords();
             loadSolidFoodStats();
-        }
+        } else {
+    showToast.error(res.message || '删除失败，请稍后重试');
+}
     });
 }
 
@@ -14177,15 +15749,20 @@ function loadLeapRecords() {
                 const record = records.find(r => r.leap_number === p.leap_number);
                 const status = record ? (record.is_completed ? 'completed' : 'ongoing') : 'upcoming';
                 const statusText = record ? (record.is_completed ? '已完成' : '进行中') : '即将到来';
+                // description 形如「感官变化 - 对光线和声音更敏感」，拆成标题 + 说明
+                const descParts = String(p.description || '').split(/\s+-\s+/);
+                const leapTitle = descParts.shift() || '';
+                const leapSub = descParts.join(' · ');
                 return `
                     <div class="leap-item ${status}">
                         <div class="leap-number">第${p.leap_number}次</div>
                         <div class="leap-info">
-                            <div class="leap-desc">${p.description}</div>
+                            <div class="leap-desc">${escapeHtml(leapTitle)}</div>
+                            ${leapSub ? `<div class="leap-sub">${escapeHtml(leapSub)}</div>` : ''}
                             <div class="leap-dates">${p.start_date} ~ ${p.end_date}</div>
                         </div>
                         <div class="leap-status">${statusText}</div>
-                        ${record ? `<button class="leap-delete" onclick="deleteLeap(${record.id})">X</button>` : ''}
+                        ${record ? `<button class="leap-delete" onclick="deleteLeap(${record.id})" title="删除">✕</button>` : ''}
                     </div>
                 `;
             }).join('');
@@ -14274,7 +15851,9 @@ function deleteLeap(id) {
         if (res.success) {
             showToast.success('已删除');
             loadLeapRecords();
-        }
+        } else {
+    showToast.error(res.message || '删除失败，请稍后重试');
+}
     });
 }
 
@@ -14290,6 +15869,8 @@ function initFontanellePage() {
 
 function loadFontanelleRecords() {
     if (!App.currentBaby) return;
+    const chartBox = document.getElementById('fontanelleChartBox');
+    if (chartBox) chartBox.style.display = 'none';
     api(`/api/babies/${App.currentBaby}/fontanelle`).then(res => {
         if (!res.success) return;
         const container = document.getElementById('fontanelleList');
@@ -14299,16 +15880,17 @@ function loadFontanelleRecords() {
             return;
         }
         container.innerHTML = res.data.map(r => {
-            const antStatus = { open: '未闭', closing: '闭合中', closed: '已闭合' };
-            const postStatus = { open: '未闭', closing: '闭合中', closed: '已闭合' };
+            // normal 是后端/历史数据里真实存在的枚举值，漏了就会把英文原样漏到界面上
+            const antStatus = { normal: '正常', open: '未闭', closing: '闭合中', closed: '已闭合' };
+            const postStatus = { normal: '正常', open: '未闭', closing: '闭合中', closed: '已闭合' };
             return `
                 <div class="fontanelle-item">
-                    <button class="fontanelle-delete" onclick="deleteFontanelle(${r.id})">X</button>
+                    <button class="fontanelle-delete" onclick="deleteFontanelle(${r.id})" title="删除">✕</button>
                     <div class="fontanelle-date">${escapeHtml(r.check_date)}</div>
                     <div class="fontanelle-values">
-                        ${r.anterior_size ? `<span class="fontanelle-size">前囟: ${escapeHtml(String(r.anterior_size))}cm</span>` : ''}
-                        <span class="fontanelle-status anterior-${r.anterior_status}">前: ${antStatus[r.anterior_status] || r.anterior_status}</span>
-                        <span class="fontanelle-status posterior-${r.posterior_status}">后: ${postStatus[r.posterior_status] || r.posterior_status}</span>
+                        ${r.anterior_size ? `<span class="fontanelle-size">前囟 ${escapeHtml(String(r.anterior_size))} cm</span>` : ''}
+                        <span class="fontanelle-status anterior-${r.anterior_status}">${antStatus[r.anterior_status] || r.anterior_status}</span>
+                        <span class="fontanelle-status posterior-${r.posterior_status}">后囟 ${postStatus[r.posterior_status] || r.posterior_status}</span>
                     </div>
                     ${r.note ? `<div class="fontanelle-note">${escapeHtml(r.note)}</div>` : ''}
                 </div>
@@ -14323,6 +15905,7 @@ function loadFontanelleRecords() {
 function drawFontanelleChart(records) {
     const canvas = document.getElementById('fontanelleChart');
     if (!canvas) return;
+    const box = document.getElementById('fontanelleChartBox');
 
     // 过滤有前囟大小数据的记录
     const dataPoints = records
@@ -14330,10 +15913,12 @@ function drawFontanelleChart(records) {
         .sort((a, b) => new Date(a.check_date) - new Date(b.check_date));
 
     if (dataPoints.length === 0) {
+        if (box) box.style.display = 'none';
         canvas.style.display = 'none';
         return;
     }
 
+    if (box) box.style.display = '';
     canvas.style.display = 'block';
     const ctx = canvas.getContext('2d');
     const dpr = window.devicePixelRatio || 1;
@@ -14350,13 +15935,16 @@ function drawFontanelleChart(records) {
     const chartW = width - padding.left - padding.right;
     const chartH = height - padding.top - padding.bottom;
 
-    // 计算范围
+    // 计算范围：基线固定 0，上限按 0.5cm 取整，刻度才落在 0/0.5/1.0/1.5 这种整数上
     const sizes = dataPoints.map(r => parseFloat(r.anterior_size));
-    const maxSize = Math.max(...sizes, 3);
-    const minSize = Math.min(...sizes, 0);
+    const rawSize = Math.max(...sizes, 1);
+    const maxSize = Math.ceil(rawSize / 0.5) * 0.5;
+    const minSize = 0;
+    const tickStep = maxSize <= 2 ? 0.5 : 1;
+    const tickCount = Math.max(1, Math.round(maxSize / tickStep));
 
     // 绘制坐标轴
-    ctx.strokeStyle = '#E0E0E0';
+    ctx.strokeStyle = nxGridColor();
     ctx.lineWidth = 1;
     ctx.beginPath();
     ctx.moveTo(padding.left, padding.top);
@@ -14365,23 +15953,25 @@ function drawFontanelleChart(records) {
     ctx.stroke();
 
     // Y轴标签
-    ctx.fillStyle = '#999';
+    ctx.fillStyle = nxTickColor();
     ctx.font = '11px sans-serif';
     ctx.textAlign = 'right';
-    for (let i = 0; i <= 4; i++) {
-        const val = minSize + (maxSize - minSize) * (i / 4);
-        const y = height - padding.bottom - chartH * (i / 4);
-        ctx.fillText(val.toFixed(1), padding.left - 5, y + 4);
-        ctx.strokeStyle = '#F0F0F0';
-        ctx.beginPath();
-        ctx.moveTo(padding.left, y);
-        ctx.lineTo(width - padding.right, y);
-        ctx.stroke();
+    for (let i = 0; i <= tickCount; i++) {
+        const val = minSize + tickStep * i;
+        const y = height - padding.bottom - chartH * (i / tickCount);
+        ctx.fillText(val.toFixed(1), padding.left - 6, y + 4);
+        if (i > 0) {
+            ctx.strokeStyle = '#F3ECE7';
+            ctx.beginPath();
+            ctx.moveTo(padding.left, y);
+            ctx.lineTo(width - padding.right, y);
+            ctx.stroke();
+        }
     }
 
     // 绘制数据线
     if (dataPoints.length > 1) {
-        ctx.strokeStyle = '#0288D1';
+        ctx.strokeStyle = '#C2451D';
         ctx.lineWidth = 2;
         ctx.beginPath();
         dataPoints.forEach((r, i) => {
@@ -14398,19 +15988,20 @@ function drawFontanelleChart(records) {
         const x = padding.left + (chartW * i / Math.max(dataPoints.length - 1, 1));
         const y = height - padding.bottom - chartH * ((r.anterior_size - minSize) / (maxSize - minSize || 1));
 
-        ctx.fillStyle = '#0288D1';
+        ctx.fillStyle = '#C2451D';
         ctx.beginPath();
-        ctx.arc(x, y, 5, 0, Math.PI * 2);
+        ctx.arc(x, y, 4, 0, Math.PI * 2);
         ctx.fill();
 
-        // 数值标签
-        ctx.fillStyle = '#333';
+        // 数值标签（首尾点往内收，别压到 Y 轴刻度和右侧边缘）
+        ctx.fillStyle = nxMainTextColor();
         ctx.font = '10px sans-serif';
-        ctx.textAlign = 'center';
+        ctx.textAlign = i === 0 ? 'left' : (i === dataPoints.length - 1 ? 'right' : 'center');
         ctx.fillText(r.anterior_size + 'cm', x, y - 10);
 
         // X轴日期
-        ctx.fillStyle = '#999';
+        ctx.fillStyle = nxTickColor();
+        ctx.textAlign = 'center';
         ctx.fillText(r.check_date.slice(5), x, height - padding.bottom + 15);
     });
 }
@@ -14492,7 +16083,9 @@ function deleteFontanelle(id) {
         if (res.success) {
             showToast.success('已删除');
             loadFontanelleRecords();
-        }
+        } else {
+    showToast.error(res.message || '删除失败，请稍后重试');
+}
     });
 }
 
@@ -14681,20 +16274,26 @@ function drawFeedingPattern(data) {
 
     const maxCount = Math.max(...data.map(d => d.count), 1);
 
+    // Y 轴刻度取整：直接 maxCount/4 会得到 1.0/0.8/0.5/0.3/0.0 这种非等差数列
+    const countStep = [0.5, 1, 2, 5, 10, 20].find(s => maxCount / s <= 4) || Math.ceil(maxCount / 4);
+    const countTop = countStep * Math.ceil(maxCount / countStep);
+    const countTicks = Math.max(1, Math.round(countTop / countStep));
+
     // Y轴
-    ctx.strokeStyle = '#eee';
+    ctx.strokeStyle = nxGridColor();
     ctx.lineWidth = 1;
-    for (let i = 0; i <= 4; i++) {
-        const y = padding.top + (chartH / 4) * i;
+    for (let i = 0; i <= countTicks; i++) {
+        const y = padding.top + (chartH / countTicks) * i;
         ctx.beginPath();
         ctx.moveTo(padding.left, y);
         ctx.lineTo(W - padding.right, y);
         ctx.stroke();
 
-        ctx.fillStyle = '#b2bec3';
+        ctx.fillStyle = nxTickColor();
         ctx.font = '10px sans-serif';
         ctx.textAlign = 'right';
-        ctx.fillText((maxCount * (4 - i) / 4).toFixed(1), padding.left - 5, y + 3);
+        const v = countTop - countStep * i;
+        ctx.fillText(Number.isInteger(v) ? String(v) : v.toFixed(1), padding.left - 5, y + 3);
     }
 
     // 柱状图
@@ -14703,12 +16302,12 @@ function drawFeedingPattern(data) {
 
     data.forEach((d, i) => {
         const x = padding.left + gap * i + (gap - barWidth) / 2;
-        const barH = (d.count / maxCount) * chartH;
+        const barH = (d.count / countTop) * chartH;
         const y = padding.top + chartH - barH;
 
         const grad = ctx.createLinearGradient(0, y, 0, y + barH);
-        grad.addColorStop(0, '#e85a8f');
-        grad.addColorStop(1, '#ffafcc');
+        grad.addColorStop(0, '#C2451D');
+        grad.addColorStop(1, '#F2C4B2');
         ctx.fillStyle = grad;
         ctx.fillRect(x, y, barWidth, barH);
     });
@@ -14716,19 +16315,19 @@ function drawFeedingPattern(data) {
     // X轴标签
     for (let h = 0; h < 24; h += 3) {
         const x = padding.left + gap * h + gap / 2;
-        ctx.fillStyle = '#636e72';
+        ctx.fillStyle = nxTickColor();
         ctx.font = '10px sans-serif';
         ctx.textAlign = 'center';
         ctx.fillText(h + ':00', x, H - padding.bottom + 14);
     }
 
     // 图例
-    ctx.fillStyle = '#e85a8f';
+    ctx.fillStyle = '#C2451D';
     ctx.fillRect(padding.left, 10, 12, 12);
-    ctx.fillStyle = '#636e72';
+    ctx.fillStyle = nxMainTextColor();
     ctx.font = '11px sans-serif';
     ctx.textAlign = 'left';
-    ctx.fillText('平均喂奶次数', padding.left + 16, 20);
+    ctx.fillText(tt('平均喂奶次数'), padding.left + 16, 20);
 }
 
 function drawSleepPattern(data) {
@@ -14745,19 +16344,24 @@ function drawSleepPattern(data) {
 
     const maxTotal = Math.max(...data.map(d => d.total / 60), 1);
 
+    // 同上：小时刻度也要落在整数上
+    const hourStep = [1, 2, 3, 4, 6, 8, 12].find(s => maxTotal / s <= 4) || Math.ceil(maxTotal / 4);
+    const hourTop = hourStep * Math.ceil(maxTotal / hourStep);
+    const hourTicks = Math.max(1, Math.round(hourTop / hourStep));
+
     // Y轴
-    ctx.strokeStyle = '#eee';
-    for (let i = 0; i <= 4; i++) {
-        const y = padding.top + (chartH / 4) * i;
+    ctx.strokeStyle = nxGridColor();
+    for (let i = 0; i <= hourTicks; i++) {
+        const y = padding.top + (chartH / hourTicks) * i;
         ctx.beginPath();
         ctx.moveTo(padding.left, y);
         ctx.lineTo(W - padding.right, y);
         ctx.stroke();
 
-        ctx.fillStyle = '#b2bec3';
+        ctx.fillStyle = nxTickColor();
         ctx.font = '10px sans-serif';
         ctx.textAlign = 'right';
-        ctx.fillText((maxTotal * (4 - i) / 4).toFixed(1) + 'h', padding.left - 5, y + 3);
+        ctx.fillText((hourTop - hourStep * i) + 'h', padding.left - 5, y + 3);
     }
 
     // 柱状图（堆叠）
@@ -14766,15 +16370,15 @@ function drawSleepPattern(data) {
 
     data.forEach((d, i) => {
         const x = padding.left + gap * i + (gap - barWidth) / 2;
-        const nightH = (d.night / 60 / maxTotal) * chartH;
-        const napH = (d.nap / 60 / maxTotal) * chartH;
+        const nightH = (d.night / 60 / hourTop) * chartH;
+        const napH = (d.nap / 60 / hourTop) * chartH;
         const yBase = padding.top + chartH;
 
         // 夜间（下方）
         if (nightH > 0) {
             const nightGrad = ctx.createLinearGradient(0, yBase - nightH, 0, yBase);
-            nightGrad.addColorStop(0, '#6c5ce7');
-            nightGrad.addColorStop(1, '#a29bfe');
+            nightGrad.addColorStop(0, '#5B4B8A');
+            nightGrad.addColorStop(1, '#9C8CC9');
             ctx.fillStyle = nightGrad;
             ctx.fillRect(x, yBase - nightH, barWidth, nightH);
         }
@@ -14782,8 +16386,8 @@ function drawSleepPattern(data) {
         // 小憩（上方）
         if (napH > 0) {
             const napGrad = ctx.createLinearGradient(0, yBase - nightH - napH, 0, yBase - nightH);
-            napGrad.addColorStop(0, '#fdcb6e');
-            napGrad.addColorStop(1, '#ffeaa7');
+            napGrad.addColorStop(0, '#D79A3F');
+            napGrad.addColorStop(1, '#F3D6A4');
             ctx.fillStyle = napGrad;
             ctx.fillRect(x, yBase - nightH - napH, barWidth, napH);
         }
@@ -14792,23 +16396,23 @@ function drawSleepPattern(data) {
     // X轴标签
     for (let h = 0; h < 24; h += 3) {
         const x = padding.left + gap * h + gap / 2;
-        ctx.fillStyle = '#636e72';
+        ctx.fillStyle = nxTickColor();
         ctx.font = '10px sans-serif';
         ctx.textAlign = 'center';
         ctx.fillText(h + ':00', x, H - padding.bottom + 14);
     }
 
     // 图例
-    ctx.fillStyle = '#6c5ce7';
+    ctx.fillStyle = '#5B4B8A';
     ctx.fillRect(padding.left, 10, 12, 12);
-    ctx.fillStyle = '#636e72';
+    ctx.fillStyle = nxMainTextColor();
     ctx.font = '11px sans-serif';
     ctx.textAlign = 'left';
-    ctx.fillText('夜间', padding.left + 16, 20);
-    ctx.fillStyle = '#fdcb6e';
+    ctx.fillText(tt('夜间'), padding.left + 16, 20);
+    ctx.fillStyle = '#D79A3F';
     ctx.fillRect(padding.left + 55, 10, 12, 12);
-    ctx.fillStyle = '#636e72';
-    ctx.fillText('小憩', padding.left + 71, 20);
+    ctx.fillStyle = nxMainTextColor();
+    ctx.fillText(tt('小憩'), padding.left + 71, 20);
 }
 
 function openBatchModal() {
@@ -15034,6 +16638,9 @@ function safeCall(fn, name) {
 function mainInit() {
     safeCall(initBabySelector, 'initBabySelector');
     safeCall(buildHubPages, 'buildHubPages');
+    safeCall(buildSidebar, 'buildSidebar');
+    safeCall(initSidebar, 'initSidebar');
+    safeCall(() => updateNavChrome(App.currentPage || 'dashboard'), 'updateNavChrome');
     safeCall(initNavigation, 'initNavigation');
     safeCall(initBottomTabs, 'initBottomTabs');
     safeCall(initQuickActions, 'initQuickActions');
@@ -15050,7 +16657,9 @@ function mainInit() {
     safeCall(initYearlyReport, 'initYearlyReport');
     safeCall(initAboutActions, 'initAboutActions');
     safeCall(initGrowthTabs, 'initGrowthTabs');
+    safeCall(initTimerDigits, 'initTimerDigits');
     safeCall(initTimerBar, 'initTimerBar');
+    safeCall(startLiveAgo, 'startLiveAgo');
     safeCall(initPhotoModal, 'initPhotoModal');
     safeCall(initVaccineModal, 'initVaccineModal');
     safeCall(initVaccinesPage, 'initVaccinesPage');
@@ -15102,6 +16711,7 @@ function mainInit() {
             // 登录遮罩禁止点背景关闭：必须先登录才能进入，关闭会导致无法操作
             if (this.id === 'authOverlay') return;
             if (e.target === this) {
+                if (!guardModalTimerDismiss(this.id)) return;
                 this.classList.remove('show');
             }
         });
@@ -15147,8 +16757,29 @@ function initBmiPage() {
     // BMI 录入入口已收进「记录 → 身高体重」，成长栏不再提供录制按钮
 }
 
+function openGrowthRecordFromBmi() {
+    // BMI 是身高的派生指标，录入统一走「记录 → 身高体重」，避免再复制一套表单。
+    switchPage('growth');
+    showRecordModal('growth');
+}
+
 function loadBmiData() {
     if (!App.currentBaby) return;
+    // 没有 BMI 数据时不画空图：旧版会留一张 200px 高的空白卡片，
+    // 手机上看像页面断了一截。等真有数据再显示图表容器。
+    const bmiChartBox = document.querySelector('#page-bmi .bmi-chart-container');
+    const bmiSummary = document.getElementById('bmiSummary');
+    if (bmiChartBox) bmiChartBox.style.display = 'none';
+    const showEmpty = (title, desc) => {
+        if (bmiSummary) bmiSummary.style.display = 'none';
+        document.getElementById('bmiHistoryList').innerHTML = `
+            <div class="bmi-empty">
+                <span class="bmi-empty-icon" aria-hidden="true"><svg class="ic-svg" viewBox="0 0 24 24"><use href="#icon-chart"/></svg></span>
+                <strong class="bmi-empty-title">${title}</strong>
+                <span class="bmi-empty-desc">${desc}</span>
+                <button type="button" class="btn btn-primary btn-sm" onclick="openGrowthRecordFromBmi()">＋ 记录身高体重</button>
+            </div>`;
+    };
     fetch(`${App.apiBase}/api/babies/${App.currentBaby}/growth`)
         .then(r => r.json())
         .then(res => {
@@ -15157,16 +16788,17 @@ function loadBmiData() {
                 document.getElementById('bmiPercentile').textContent = '--';
                 document.getElementById('bmiStatusBadge').textContent = '--';
                 document.getElementById('bmiStatusBadge').className = 'bmi-status-badge';
-                document.getElementById('bmiHistoryList').innerHTML = '<p class="empty-tip">暂无BMI记录</p>';
+                showEmpty('还没有 BMI 数据', 'BMI 会随身高、体重自动计算。先记录一次测量，这里就会显示曲线和百分位。');
                 return;
             }
 
             // 筛选有BMI或身高体重的记录
             const bmiRecords = res.data.filter(r => r.bmi || (r.height && r.weight));
             if (!bmiRecords.length) {
-                document.getElementById('bmiHistoryList').innerHTML = '<p class="empty-tip">请先在「记录 → 身高体重」添加数据</p>';
+                showEmpty('还缺身高或体重', 'BMI 需要同时有身高和体重，补全最近一次测量后即可查看。');
                 return;
             }
+            if (bmiSummary) bmiSummary.style.display = '';
 
             // 计算每条记录的BMI
             const records = bmiRecords.map(r => {
@@ -15214,6 +16846,7 @@ function loadBmiData() {
             }
 
             // 绘制图表
+            if (bmiChartBox) bmiChartBox.style.display = '';
             drawBmiChart(records);
 
             // 更新历史列表
@@ -15261,43 +16894,57 @@ function drawBmiChart(records) {
     const canvas = document.getElementById('bmiChart');
     if (!canvas) return;
     const ctx = canvas.getContext('2d');
-    const width = canvas.width;
-    const height = canvas.height;
+
+    // DOM 里的 canvas 是 350×200，被 CSS 拉满到 1000 宽，字号和线宽跟着放大 2.8 倍
+    // （刻度字看着比正文还大）。改成按实际显示尺寸 × dpr 重设画布。
+    const dpr = window.devicePixelRatio || 1;
+    const rect = canvas.getBoundingClientRect();
+    const width = Math.max(320, Math.round(rect.width));
+    const height = 260;
+    canvas.width = width * dpr;
+    canvas.height = height * dpr;
+    canvas.style.height = height + 'px';
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
     ctx.clearRect(0, 0, width, height);
 
     if (records.length < 1) return;
 
-    // 准备数据
+    // 准备数据：上下各留 0.5，再按 0.5/1 取整，刻度落在 0.5 的整数倍上
     const sorted = [...records].sort((a, b) => new Date(a.record_date) - new Date(b.record_date));
-    const minBmi = Math.min(...sorted.map(r => r.bmi)) - 1;
-    const maxBmi = Math.max(...sorted.map(r => r.bmi)) + 1;
+    const rawMin = Math.min(...sorted.map(r => parseFloat(r.bmi))) - 0.6;
+    const rawMax = Math.max(...sorted.map(r => parseFloat(r.bmi))) + 0.6;
+    const span = rawMax - rawMin || 1;
+    const bmiStep = [0.5, 1, 2].find(s => span / s <= 4) || Math.ceil(span / 4);
+    const minBmi = Math.floor(rawMin / bmiStep) * bmiStep;
+    const maxBmi = Math.ceil(rawMax / bmiStep) * bmiStep;
     const bmiRange = maxBmi - minBmi || 1;
+    const bmiTicks = Math.max(1, Math.round(bmiRange / bmiStep));
 
-    const padding = { top: 20, right: 20, bottom: 30, left: 40 };
+    const padding = { top: 20, right: 20, bottom: 30, left: 44 };
     const chartW = width - padding.left - padding.right;
     const chartH = height - padding.top - padding.bottom;
 
     // 绘制网格
-    ctx.strokeStyle = '#e0e0e0';
-    ctx.lineWidth = 0.5;
-    for (let i = 0; i <= 4; i++) {
-        const y = padding.top + (chartH / 4) * i;
+    ctx.strokeStyle = nxGridColor();
+    ctx.lineWidth = 1;
+    for (let i = 0; i <= bmiTicks; i++) {
+        const y = padding.top + (chartH / bmiTicks) * i;
         ctx.beginPath();
         ctx.moveTo(padding.left, y);
         ctx.lineTo(width - padding.right, y);
         ctx.stroke();
 
         // Y轴标签
-        const val = maxBmi - (bmiRange / 4) * i;
-        ctx.fillStyle = '#999';
+        const val = maxBmi - (bmiRange / bmiTicks) * i;
+        ctx.fillStyle = nxTickColor();
         ctx.font = '10px sans-serif';
         ctx.textAlign = 'right';
-        ctx.fillText(val.toFixed(1), padding.left - 5, y + 3);
+        ctx.fillText(val.toFixed(1), padding.left - 6, y + 3);
     }
 
     // 绘制曲线
-    ctx.strokeStyle = '#42A5F5';
+    ctx.strokeStyle = '#C2451D';
     ctx.lineWidth = 2;
     ctx.beginPath();
 
@@ -15313,7 +16960,7 @@ function drawBmiChart(records) {
     sorted.forEach((r, i) => {
         const x = padding.left + (i / Math.max(sorted.length - 1, 1)) * chartW;
         const y = padding.top + ((maxBmi - r.bmi) / bmiRange) * chartH;
-        ctx.fillStyle = '#42A5F5';
+        ctx.fillStyle = '#C2451D';
         ctx.beginPath();
         ctx.arc(x, y, 4, 0, Math.PI * 2);
         ctx.fill();
@@ -15324,13 +16971,17 @@ function drawBmiChart(records) {
     });
 
     // X轴标签
-    ctx.fillStyle = '#999';
-    ctx.font = '9px sans-serif';
+    ctx.fillStyle = nxTickColor();
+    ctx.font = '10px sans-serif';
     ctx.textAlign = 'center';
     const step = Math.max(1, Math.floor(sorted.length / 5));
+    // 末点标签常和前一个整步标签贴在一起（11-03 / 12-03 叠字），距离太近就跳过
+    let lastLabelX = -999;
     sorted.forEach((r, i) => {
         if (i % step === 0 || i === sorted.length - 1) {
             const x = padding.left + (i / Math.max(sorted.length - 1, 1)) * chartW;
+            if (x - lastLabelX < 42) return;
+            lastLabelX = x;
             ctx.fillText(r.record_date.slice(5), x, height - 5);
         }
     });
@@ -15857,7 +17508,12 @@ function generateIntegrationToken() {
 function revokeIntegrationToken() {
     if (!confirm('确定吊销集成 Token？Home Assistant 等将无法访问。')) return;
     api('/api/settings/integration-token', { method: 'DELETE' }).then(res => {
-        showToast.success(res && res.message || '已吊销');
+        // 以前不看 res.success：吊销失败也弹「已吊销」，用户以为 Home Assistant 的钥匙已经作废
+        if (!res.success) {
+            showToast.error(res.message || '吊销失败，请稍后重试');
+            return;
+        }
+        showToast.success(res.message || '已吊销');
         loadIntegrationTokenStatus();
     }).catch(() => showToast.error('吊销失败'));
 }
@@ -15911,9 +17567,16 @@ function loadBackupList() {
         }
         listEl.innerHTML = res.data.map(b => {
             const isAuto = b.filename && b.filename.startsWith('auto_backup_');
-            return `<div class="backup-item${isAuto ? ' backup-item-auto' : ''}">
+            // 健康徽标：列表就告诉家长「这份还能不能恢复」，不用等到恢复那天才发现。
+            // 旧版备份（no_manifest）能读但无清单可比，给中性黄色而不是红色。
+            const h = b.health || {};
+            const badge = h.status === 'ok' ? '<span class="backup-health ok">✓ 可用</span>'
+                : h.status === 'no_manifest' ? '<span class="backup-health old">旧版</span>'
+                : h.status ? `<span class="backup-health bad">✗ ${escapeHtml((h.message || '已损坏').slice(0, 18))}</span>`
+                : '';
+            return `<div class="backup-item${isAuto ? ' backup-item-auto' : ''}${h.ok === false ? ' backup-item-bad' : ''}">
                 <div class="backup-item-info">
-                    <div class="backup-item-name">${escapeHtml(b.filename)}${isAuto ? ' <span class="backup-auto-badge">自动</span>' : ''}</div>
+                    <div class="backup-item-name">${escapeHtml(b.filename)}${isAuto ? ' <span class="backup-auto-badge">自动</span>' : ''} ${badge}</div>
                     <div class="backup-item-meta">${escapeHtml(b.created_at)} · ${escapeHtml(b.size_human)}</div>
                 </div>
                 <div class="backup-item-actions">
@@ -16083,7 +17746,16 @@ function triggerAutoBackup() {
     fetch(`${App.apiBase}/api/storage/auto-backup/trigger`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({}) })
     .then(r => r.json())
     .then(res => {
-        if (res.success) { showDataTip('自动备份任务已启动，稍候会在列表中显示', 'success'); }
+        if (res.success) {
+            showDataTip('自动备份任务已启动，稍候会在列表中显示', 'success');
+            // 备份在后台线程执行：稍等片刻自动刷新状态与列表，不用用户手动刷新
+            const refresh = () => {
+                if (typeof loadAutoBackupConfig === 'function') loadAutoBackupConfig();
+                if (typeof loadStorageOverview === 'function') loadStorageOverview(false);
+            };
+            setTimeout(refresh, 1500);
+            setTimeout(refresh, 5000);
+        }
         else showDataTip('启动失败: ' + (res.message || '未知错误'), 'error');
     })
     .catch(err => showDataTip('启动失败: ' + err.message, 'error'));
@@ -16099,7 +17771,11 @@ function saveAutoBackupConfig() {
     })
     .then(r => r.json())
     .then(res => {
-        if (res.success) { showDataTip('自动备份配置已保存', 'success'); loadAutoBackupConfig(); }
+        if (res.success) {
+            const ok = res.saved !== false;
+            showDataTip(ok ? '自动备份配置已保存' : (res.message || '配置已生效，但写入数据库失败（重启后会丢失）'), ok ? 'success' : 'error');
+            loadAutoBackupConfig();
+        }
         else showDataTip('保存失败: ' + (res.message || ''), 'error');
     })
     .catch(err => showDataTip('保存失败: ' + err.message, 'error'));
@@ -16126,10 +17802,17 @@ function loadAutoBackupConfig() {
         }
         if (statusEl) {
             if (data.enabled) {
-                statusEl.textContent = `已启用 · 间隔 ${data.interval_hours}h · 保留 ${data.keep_count} 个` +
-                    (data.last_run ? ' · 上次 ' + data.last_run : '') + (data.last_status === 'error' ? ' · 最近失败' : '') +
+                let statusText = `已启用 · 间隔 ${data.interval_hours}h · 保留 ${data.keep_count} 个` +
+                    (data.last_run ? ' · 上次 ' + data.last_run : '') +
                     (data.next_run ? ' · 下次 ' + data.next_run : '');
-                statusEl.className = 'auto-backup-status status-on';
+                const failed = data.last_status === 'error';
+                if (failed) {
+                    // 失败原因直接展示（之前只写「最近失败」，用户不知道坏在哪、还以为在正常备份）
+                    const reason = String(data.last_message || '未知错误').replace(/^自动备份失败[:：]\s*/, '');
+                    statusText += ` · 最近一次失败：${reason}`;
+                }
+                statusEl.textContent = statusText;
+                statusEl.className = 'auto-backup-status ' + (failed ? 'status-error' : 'status-on');
             } else {
                 statusEl.textContent = '未启用';
                 statusEl.className = 'auto-backup-status';
@@ -16305,37 +17988,74 @@ function initDarkMode() {
 }
 
 // ==================== 睡眠预测 ====================
+/** 预测卡最后一次成功的响应 + 宝宝（预测的钟点也要跟着现在走，同 C9） */
+let sleepPredictionData = null;
+let sleepPredictionBaby = null;
+
 function loadSleepPrediction() {
     if (!App.currentBaby) return;
-    const content = document.getElementById('sleepPredictionContent');
+    // 写入独立的「下次睡眠预测」卡片：以前和「睡眠分析」(loadSleepAnalysis /
+    // renderSleepScreening) 共用 #sleepPredictionContent，两个请求并发返回时
+    // 后到的会把先到的整块内容覆盖掉（预测卡消失或质量分布/筛查卡被清空）。
+    const content = document.getElementById('sleepPredictionResult');
     if (!content) return;
 
+    const baby = App.currentBaby;
     content.innerHTML = '<p class="prediction-loading">分析中...</p>';
 
-    fetch(`${App.apiBase}/api/babies/${App.currentBaby}/sleep-prediction`)
-        .then(r => r.json())
+    // 走统一的 api()：自动拼网关前缀、带超时与 503 重试（裸 fetch 在子路径网关下会 404）
+    api(`/api/babies/${baby}/sleep-prediction`)
         .then(res => {
-            if (res.success && res.data) {
-                const d = res.data;
-                content.innerHTML = `
+            if (App.currentBaby !== baby) return;   // 切了宝宝，晚到的结果不许盖上去
+            if (res && res.success && res.data) {
+                sleepPredictionData = res.data;
+                sleepPredictionBaby = baby;
+                renderSleepPrediction();
+            } else {
+                sleepPredictionData = null;
+                sleepPredictionBaby = null;
+                content.innerHTML = `<p class="prediction-note">${escapeHtml((res && res.message) || '暂无足够数据进行预测')}</p>`;
+            }
+        })
+        .catch(err => {
+            sleepPredictionData = null;
+            sleepPredictionBaby = null;
+            console.error('加载睡眠预测失败:', err);
+            content.innerHTML = '<p class="prediction-note">加载失败，请重试</p>';
+        });
+}
+
+/** 画预测卡。钟点由接口给，但「还有多久 / 过了多久」必须按当前时钟现算：
+ *  预测卡挂在页面上不动，过了 20:30 还写着「20:30」会让人白等到下一个高峰。 */
+function renderSleepPrediction() {
+    const content = document.getElementById('sleepPredictionResult');
+    const d = sleepPredictionData;
+    if (!content || !d) return;
+
+    const dateStr = d.next_sleep_date || getToday();
+    const at = parseDateSafe(`${dateStr} ${d.next_sleep_time || ''}:00`);
+    let when = escapeHtml(String(d.next_sleep_time || '--'));
+    let eta = '';
+    const minutes = minutesSinceTime(`${dateStr} ${d.next_sleep_time || ''}:00`);
+    if (at && minutes != null) {
+        if (formatDate(at) !== getToday()) {
+            when = `${at.getMonth() + 1}月${at.getDate()}日 ${when}`;
+        }
+        eta = (minutes > 0) ? `已过 ${minutes} 分钟` : `还有约 ${-minutes} 分钟`;
+    }
+
+    content.innerHTML = `
                     <div class="prediction-main">
-                        <span class="prediction-time">${d.next_sleep_time}</span>
+                        <span class="prediction-time">${when}</span>
                         <span class="prediction-confidence">可信度 ${d.confidence}%</span>
                     </div>
                     <div class="prediction-detail">
                         <span>平均间隔: ${d.avg_interval_hours}h</span>
                         <span>平均时长: ${d.avg_duration_minutes}min</span>
+                        ${eta ? `<span>${escapeHtml(eta)}</span>` : ''}
                     </div>
-                    <div class="prediction-note">${d.pattern_note}</div>
+                    <div class="prediction-note">${escapeHtml(d.pattern_note || '')}</div>
                 `;
-            } else {
-                content.innerHTML = `<p class="prediction-note">${escapeHtml(res.message || '暂无足够数据进行预测')}</p>`;
-            }
-        })
-        .catch(err => {
-            console.error('加载睡眠预测失败:', err);
-            content.innerHTML = '<p class="prediction-note">加载失败，请重试</p>';
-        });
 }
 
 // ==================== 安抚音效播放器 ====================
@@ -16352,6 +18072,8 @@ let soundsTimerEndAt = 0;        // 定时结束的墙钟时刻（毫秒），�
 let soundsTimerInterval = null;  // 定时器 interval
 let isPaused = false;            // 是否暂停
 let stopSoundTimeout = null;     // 淡出停止的待执行 timeout
+let currentMusicEl = null;       // 当前播放的本地音乐 <audio> 元素（与合成音效互斥）
+let currentMusicKey = null;      // 当前音乐文件名，用于判断重复点击
 
 /**
  * 初始化音频上下文（单例，整个应用生命周期只创建一次）
@@ -16396,11 +18118,29 @@ function saveSoundPrefs(patch) {
 }
 
 function initSoundsPage() {
-    // 绑定音效卡片点击
-    document.querySelectorAll('.sound-card').forEach(card => {
+    // 绑定音效卡片点击（音乐卡片共用 sound-card 样式，须排除，避免误播白噪音）
+    document.querySelectorAll('.sound-card:not(.music-card)').forEach(card => {
         card.addEventListener('click', function() {
             const soundType = this.dataset.sound;
             handleSoundPlay(soundType, this);
+        });
+    });
+
+    // 绑定本地育儿音乐卡片（CC0 音频，随包分发）
+    document.querySelectorAll('.music-card').forEach(card => {
+        card.addEventListener('click', function() {
+            handleMusicPlay(this.dataset.music, this);
+        });
+    });
+
+    // 音乐分类筛选
+    document.querySelectorAll('.music-filter-btn').forEach(btn => {
+        btn.addEventListener('click', function() {
+            const cat = this.dataset.musicFilter;
+            document.querySelectorAll('.music-filter-btn').forEach(b => b.classList.toggle('active', b === this));
+            document.querySelectorAll('.music-card').forEach(c => {
+                c.hidden = cat !== 'all' && c.dataset.category !== cat;
+            });
         });
     });
 
@@ -16420,12 +18160,14 @@ function initSoundsPage() {
     document.getElementById('playerStop')?.addEventListener('click', stopSound);
     document.getElementById('playerPause')?.addEventListener('click', togglePauseSound);
     document.getElementById('playerVolume')?.addEventListener('input', function() {
+        const vol = Math.min(1, Math.max(0, Number(this.value) / 100));
         if (masterGainNode && audioCtx) {
             // 用 setTargetAtTime 平滑过渡，避免拖动滑杆时的音量跳变/爆音
             const now = audioCtx.currentTime;
             masterGainNode.gain.cancelScheduledValues(now);
-            masterGainNode.gain.setTargetAtTime(this.value / 100, now, 0.05);
+            masterGainNode.gain.setTargetAtTime(vol, now, 0.05);
         }
+        if (currentMusicEl) currentMusicEl.volume = vol;
         saveSoundPrefs({ volume: this.value });
     });
 
@@ -16489,6 +18231,72 @@ function handleSoundPlay(soundType, card) {
     if (pauseBtn) pauseBtn.textContent = '[暂停]';
 
     // 设置定时器
+    const timerValue = parseInt(document.getElementById('soundsTimer')?.value || 0);
+    if (timerValue > 0) {
+        soundsTimerSeconds = timerValue * 60;
+        startSoundsTimer();
+    }
+}
+
+function handleMusicPlay(fileName, card) {
+    if (!fileName || !card) return;
+    // 点正在播放的同一首则停止
+    if (currentMusicKey === fileName && currentMusicEl) {
+        stopSound();
+        return;
+    }
+
+    // 与合成音效互斥，并清理旧播放器状态
+    stopSound();
+
+    const volumeEl = document.getElementById('playerVolume');
+    const volume = volumeEl ? Math.min(1, Math.max(0, Number(volumeEl.value) / 100)) : 0.5;
+    // 必须用绝对前缀：fnOS 应用入口是 /app/babycare-fpk（**没有尾斜杠**），
+    // 相对路径 'audio/x.mp3' 会按当前文档目录解析成 /app/audio/x.mp3，
+    // 既不是 /audio/ 也不带应用前缀 ⇒ 撞登录拦截 401，12 首全部「播放失败」。
+    // 与 index.html 里 css/js 的写法保持一致，统一走 window.GATEWAY_PREFIX。
+    const audio = new Audio((window.GATEWAY_PREFIX || '') + '/audio/' + encodeURIComponent(fileName));
+    audio.loop = true;
+    audio.volume = volume;
+    audio.preload = 'none';
+    currentMusicEl = audio;
+    currentMusicKey = fileName;
+    currentCard = card;
+    isPaused = false;
+
+    audio.addEventListener('error', function() {
+        if (currentMusicEl !== audio) return;
+        const status = card.querySelector('.sound-status');
+        if (status) status.textContent = '加载失败';
+        const timerEl = document.getElementById('playerTimer');
+        if (timerEl) {
+            timerEl._tmText = null;
+            timerEl.textContent = '音频加载失败，请重试';
+        }
+    });
+
+    const playPromise = audio.play();
+    if (playPromise && typeof playPromise.catch === 'function') {
+        playPromise.catch(function() {
+            if (currentMusicEl !== audio) return;
+            const status = card.querySelector('.sound-status');
+            if (status) status.textContent = '播放失败';
+        });
+    }
+
+    // 与合成音效共用底部播放器（定时关闭 / 音量 / 暂停 / 停止）
+    const iconEl = document.getElementById('playerIcon');
+    const nameEl = document.getElementById('playerName');
+    const playerEl = document.getElementById('soundsPlayer');
+    if (iconEl) iconEl.textContent = card.querySelector('.sound-icon')?.textContent || '♪';
+    if (nameEl) nameEl.textContent = card.querySelector('.sound-name')?.textContent || fileName;
+    if (playerEl) playerEl.style.display = 'flex';
+    card.classList.add('playing');
+    const statusEl = card.querySelector('.sound-status');
+    if (statusEl) statusEl.textContent = '播放中';
+    const pauseBtn = document.getElementById('playerPause');
+    if (pauseBtn) pauseBtn.textContent = '[暂停]';
+
     const timerValue = parseInt(document.getElementById('soundsTimer')?.value || 0);
     if (timerValue > 0) {
         soundsTimerSeconds = timerValue * 60;
@@ -16922,6 +18730,17 @@ function stopSound() {
         stopSoundTimeout = null;
     }
 
+    // 停止本地音乐（与合成音效共用同一定时器与播放器）
+    if (currentMusicEl) {
+        try {
+            currentMusicEl.pause();
+            currentMusicEl.removeAttribute('src');
+            currentMusicEl.load();
+        } catch (e) {}
+        currentMusicEl = null;
+        currentMusicKey = null;
+    }
+
     const node = currentSoundNode;
     const gain = currentGainNode;
     const card = currentCard;
@@ -16974,6 +18793,25 @@ function stopSound() {
 }
 
 function togglePauseSound() {
+    // 本地音乐分支
+    if (currentMusicEl) {
+        if (isPaused) {
+            const p = currentMusicEl.play();
+            if (p && typeof p.catch === 'function') p.catch(() => {});
+            isPaused = false;
+        } else {
+            currentMusicEl.pause();
+            isPaused = true;
+        }
+        const pauseBtn = document.getElementById('playerPause');
+        if (pauseBtn) pauseBtn.textContent = isPaused ? '[继续]' : '[暂停]';
+        if (currentCard) {
+            const status = currentCard.querySelector('.sound-status');
+            if (status) status.textContent = isPaused ? '已暂停' : '播放中';
+        }
+        return;
+    }
+
     if (!audioCtx || !currentSoundType) return;
 
     if (isPaused) {
@@ -17023,11 +18861,11 @@ function updatePlayerTimer() {
     const timerEl = document.getElementById('playerTimer');
     if (!timerEl) return;
     if (soundsTimerSeconds <= 0) {
-        timerEl.textContent = '剩余: ∞';
+        setTimerText(timerEl, '剩余: ∞');
     } else {
         const min = Math.floor(soundsTimerSeconds / 60);
         const sec = soundsTimerSeconds % 60;
-        timerEl.textContent = `剩余: ${min.toString().padStart(2, '0')}:${sec.toString().padStart(2, '0')}`;
+        setTimerText(timerEl, `剩余: ${min.toString().padStart(2, '0')}:${sec.toString().padStart(2, '0')}`);
     }
 }
 
@@ -17044,6 +18882,15 @@ function cleanupAudioResources() {
     if (soundsTimerInterval) {
         clearInterval(soundsTimerInterval);
         soundsTimerInterval = null;
+    }
+    // 停止本地音乐
+    if (currentMusicEl) {
+        try {
+            currentMusicEl.pause();
+            currentMusicEl.removeAttribute('src');
+        } catch (e) {}
+        currentMusicEl = null;
+        currentMusicKey = null;
     }
     // 停止当前音效
     if (currentSoundNode) {
@@ -17163,7 +19010,7 @@ function renderCookingModeView(container, steps) {
                 <div class="cooking-step-text">${escapeHtml(step)}</div>
             </div>
             <div class="cooking-timer-bar">
-                <span id="cookingTimerDisplay">${formatTime(shownSeconds)}</span>
+                <span id="cookingTimerDisplay">${timerTextHtml(formatTime(shownSeconds))}</span>
                 <button class="btn btn-sm btn-secondary" onclick="toggleCookingTimer()" id="cookingTimerBtn">${state.timer ? '暂停计时' : '开始计时'}</button>
             </div>
             <div class="cooking-mode-nav">
@@ -17210,7 +19057,7 @@ function syncCookingTimer() {
     if (!state.timer) return;
     state.seconds = wallClockSeconds(state.anchor);
     const display = document.getElementById('cookingTimerDisplay');
-    if (display) display.textContent = formatTime(state.seconds);
+    if (display) setTimerText(display, formatTime(state.seconds));
 }
 
 function toggleCookingTimer() {
@@ -17325,9 +19172,14 @@ function renderRecipeList(recipes) {
         const cook = parseFloat(r.cook_time) || 0;
         const totalTime = prep + cook;
         const difficultyClass = r.difficulty === '中等' ? 'medium' : r.difficulty === '困难' ? 'hard' : 'easy';
+        // 过敏警示：宝宝已过敏的食材出现在这道食谱的配料里（推荐接口派生）。
+        // 「藏起来」不如「红字提醒」——家长需要知道哪些要避开，而不是食谱凭空消失。
+        const warn = Array.isArray(r.allergy_hits) && r.allergy_hits.length
+            ? `<div class="recipe-allergy-warn">⚠ 含宝宝过敏食材：${r.allergy_hits.map(h => escapeHtml(h)).join('、')}</div>`
+            : '';
         return `
         <div class="recipe-card" onclick="showRecipeDetail(${r.id})">
-            <div class="recipe-icon ${r.icon ? 'recipe-icon-text' : 'recipe-icon-' + (r.category || 'default')}">${r.icon || getCategoryIcon(r.category)}</div>
+            <div class="recipe-icon recipe-icon-${r.category || 'default'}">${getCategoryIcon(r.category)}</div>
             <div class="recipe-info">
                 <div class="recipe-title">${escapeHtml(r.title)}</div>
                 <div class="recipe-meta">
@@ -17336,6 +19188,7 @@ function renderRecipeList(recipes) {
                     ${r.servings ? `<span>${escapeHtml(r.servings)}人份</span>` : ''}
                 </div>
                 ${r.nutrition ? `<div class="recipe-nutrition">${escapeHtml(r.nutrition)}</div>` : ''}
+                ${warn}
             </div>
             ${r.difficulty ? `<div class="recipe-difficulty difficulty-${difficultyClass}">${escapeHtml(r.difficulty)}</div>` : ''}
         </div>
@@ -17376,7 +19229,7 @@ function renderRecipeModal(recipe) {
 
     container.innerHTML = `
         <div class="recipe-detail-header">
-            <div class="recipe-detail-icon ${recipe.icon ? 'recipe-icon-text' : 'recipe-icon-' + (recipe.category || 'default')}">${recipe.icon || getCategoryIcon(recipe.category)}</div>
+            <div class="recipe-detail-icon recipe-icon-${recipe.category || 'default'}">${getCategoryIcon(recipe.category)}</div>
             <div class="recipe-detail-title">${escapeHtml(recipe.title)}</div>
         </div>
         <div class="recipe-detail-meta">
@@ -17433,6 +19286,7 @@ function toggleStep(index) {
 }
 
 function closeRecipeModal() {
+    if (!guardModalTimerDismiss('recipeModal')) return;
     hideModal('recipeModal');
     currentRecipeId = null;
     currentRecipeData = null;
@@ -17608,15 +19462,15 @@ function debounce(fn, delay) {
 // 新增分类时这里加一项，HTML 不用改（按钮由 /api/activities/categories 动态渲染）。
 // ⚠ 别再加 emoji 到这里 —— 卡片本身已有 icon 字段，分类按钮再带 emoji 会显得重复。
 const ACTIVITY_CAT_LABELS = {
-    physical: { label: '体能', icon: 'icon-activity' },
-    motor: { label: '精细动作', icon: 'icon-hand' },
-    cognitive: { label: '认知', icon: 'icon-eye' },
-    social: { label: '社交', icon: 'icon-users' },
-    language: { label: '语言', icon: 'icon-message' },
-    sensory: { label: '感官', icon: 'icon-wave' },
-    nature: { label: '自然', icon: 'icon-leaf' },
-    creative: { label: '艺术创作', icon: 'icon-palette' },
-    music: { label: '音乐', icon: 'icon-music' },
+    physical: { label: '体能' },
+    motor: { label: '精细动作' },
+    cognitive: { label: '认知' },
+    social: { label: '社交' },
+    language: { label: '语言' },
+    sensory: { label: '感官' },
+    nature: { label: '自然' },
+    creative: { label: '艺术创作' },
+    music: { label: '音乐' },
 };
 
 function activityCatLabel(key) {
@@ -17808,7 +19662,7 @@ function showActivityStatsModal() {
                     </div>
                 </div>
             `;
-            document.body.appendChild(modal);
+            mountModal(modal);
         }
     }).catch(err => {
         console.error('加载活动统计失败:', err);
@@ -17859,7 +19713,7 @@ function showActivityFavoritesModal() {
                     </div>
                 </div>
             `;
-            document.body.appendChild(modal);
+            mountModal(modal);
         }
     }).catch(err => {
         console.error('加载收藏失败:', err);
@@ -17922,7 +19776,7 @@ function showParentGuideModal() {
                     </div>
                 </div>
             `;
-            document.body.appendChild(modal);
+            mountModal(modal);
         }
     }).catch(err => {
         console.error('加载家长指导失败:', err);
@@ -18213,7 +20067,7 @@ function showCompleteActivityModal(activityId) {
             </div>
         </div>
     `;
-    document.body.appendChild(modal);
+    mountModal(modal);
 
     // 绑定心情选择
     modal.querySelectorAll('.mood-btn').forEach(btn => {
@@ -18285,7 +20139,7 @@ function showActivityLogsModal(activityId, logs) {
                                 <div class="activity-log-item">
                                     <div class="log-header">
                                         <span class="log-mood">${moodEmoji[log.mood] || '😊'}</span>
-                                        <span class="log-date">${date.toLocaleDateString('zh-CN')} ${formatClock(log.completed_at)}</span>
+                                        <span class="log-date">${date.toLocaleDateString(localeTag())} ${formatClock(log.completed_at)}</span>
                                         <span class="log-duration">${log.duration_minutes}分钟</span>
                                     </div>
                                     ${log.note ? `<div class="log-note">${escapeHtml(log.note)}</div>` : ''}
@@ -18297,7 +20151,7 @@ function showActivityLogsModal(activityId, logs) {
             </div>
         </div>
     `;
-    document.body.appendChild(modal);
+    mountModal(modal);
 }
 
 function closeActivityLogsModal() {
@@ -18318,7 +20172,8 @@ function closeActivityModal() {
 // 门禁：check_frontend_api_exists.py
 
 function initTeethPage() {
-    document.getElementById('addTeethBtn')?.addEventListener('click', showAddTeethModal);
+    const addBtn = document.getElementById('addTeethBtn');
+    if (addBtn) addBtn.onclick = () => showAddTeethModal();
     renderTeethChart();
 }
 
@@ -18351,32 +20206,72 @@ function toggleTooth(code, name) {
             }
         });
     } else {
-        const today = getToday();
-        const date = prompt(`输入 ${name}(${code}) 的出牙日期`, today);
-        if (!date) return;
-        api(`/api/babies/${App.currentBaby}/teething`, {
-            method: 'POST',
-            body: JSON.stringify({
-                tooth_code: code,
-                tooth_name: name,
-                erupt_date: date,
-                note: ''
-            })
-        }).then(res => {
-            if (res.success) {
-                showToast.success('出牙记录已添加');
-                // 回读列表拿真实 id：以前本地 push 一个 Date.now() 当 id，
-                // 再点删除就会拿这个假 id 去打接口（必然删不掉）。
-                loadTeethRecords();
-            } else {
-                showToast.error(res.message || '添加失败');
-            }
-        });
+        showAddTeethModal(code, name);
     }
 }
 
-function showAddTeethModal() {
-    document.querySelector('.teeth-chart-container')?.scrollIntoView({ behavior: 'smooth' });
+function showAddTeethModal(preCode, preName) {
+    const erupted = new Set((App.teethRecords || []).map(r => r.tooth_code));
+    const allTeeth = Object.values(TEETH_DATA).flat();
+    const options = allTeeth.map(t => {
+        const selected = (preCode ? t.code === preCode : !erupted.has(t.code)) ? ' selected' : '';
+        const disabled = erupted.has(t.code) ? ' disabled' : '';
+        const suffix = erupted.has(t.code) ? ' · 已记录' : '';
+        return `<option value="${t.code}"${selected}${disabled}>${t.name}（${t.code}）${suffix}</option>`;
+    }).join('');
+    showModal(`
+        <div class="modal-header">
+            <h2>记录出牙</h2>
+            <button class="modal-close" onclick="closeModal()">×</button>
+        </div>
+        <div class="modal-body">
+            <div class="form-group">
+                <label>牙位</label>
+                <select id="teethRecordCode">${options}</select>
+            </div>
+            <div class="form-group">
+                <label>出牙日期</label>
+                <input type="date" id="teethRecordDate" value="${getToday()}">
+            </div>
+            <div class="form-group">
+                <label>备注</label>
+                <input type="text" id="teethRecordNote" maxlength="60" placeholder="可选，如：下门牙先冒头">
+            </div>
+        </div>
+        <div class="modal-footer">
+            <button class="btn btn-secondary" onclick="closeModal()">取消</button>
+            <button class="btn btn-primary" onclick="submitTeethRecord()">保存</button>
+        </div>
+    `);
+    if (preCode) {
+        const sel = document.getElementById('teethRecordCode');
+        if (sel) sel.value = preCode;
+    }
+}
+
+function submitTeethRecord() {
+    const code = document.getElementById('teethRecordCode')?.value;
+    const date = document.getElementById('teethRecordDate')?.value;
+    const note = document.getElementById('teethRecordNote')?.value || '';
+    const tooth = Object.values(TEETH_DATA).flat().find(t => t.code === code);
+    if (!code || !tooth) { showToast.warning('请选择牙位'); return; }
+    if (!date) { showToast.warning('请选择出牙日期'); return; }
+    if ((App.teethRecords || []).some(r => r.tooth_code === code)) {
+        showToast.warning('这颗牙已经记录过了');
+        return;
+    }
+    api(`/api/babies/${App.currentBaby}/teething`, {
+        method: 'POST',
+        body: JSON.stringify({ tooth_code: code, tooth_name: tooth.name, erupt_date: date, note })
+    }).then(res => {
+        if (res.success) {
+            closeModal();
+            showToast.success('出牙记录已添加');
+            loadTeethRecords();
+        } else {
+            showToast.error(res.message || '添加失败');
+        }
+    });
 }
 
 function loadTeethRecords() {
@@ -18560,7 +20455,9 @@ function submitHealthRecord() {
         if (res.success) {
             hideModal('healthModal');
             loadHealthRecords();
-        }
+        } else {
+    showToast.error(res.message || '保存失败，请稍后重试');
+}
     });
 }
 
@@ -18570,7 +20467,9 @@ function deleteHealthRecord(id) {
         if (res.success) {
             const activeCat = document.querySelector('.health-cat-btn.active')?.dataset.cat || 'all';
             loadHealthRecords(activeCat);
-        }
+        } else {
+    showToast.error(res.message || '删除失败，请稍后重试');
+}
     });
 }
 
@@ -18760,7 +20659,12 @@ function loadOverview() {
                 }
                 if (s.latest_record_date) recentItems.push({ type: '体检', title: `最新身高 ${s.latest_height || '-'}cm / 体重 ${s.latest_weight || '-'}kg`, date: s.latest_record_date });
                 if (s.latest_vaccine_date) recentItems.push({ type: '疫苗', title: s.latest_vaccine_name || '疫苗接种记录', date: s.latest_vaccine_date });
-                if (s.latest_asq_date) recentItems.push({ type: 'ASQ筛查', title: `结果: ${s.latest_asq_result || '-'}`, date: s.latest_asq_date });
+                if (s.latest_asq_date) {
+                    // 后端存英文枚举，界面不能直接漏 normal / referral
+                    const asqMap = { normal: '正常', referral: '建议就医', monitor: '需关注', borderline: '临界' };
+                    const asqTxt = asqMap[s.latest_asq_result] || (s.latest_asq_result ? '已记录' : '-');
+                    recentItems.push({ type: 'ASQ筛查', title: `结果：${asqTxt}`, date: s.latest_asq_date });
+                }
                 if (s.allergy_count > 0) recentItems.push({ type: '过敏', title: `${s.allergy_count} 项过敏史仍在关注`, date: '' });
                 if (s.screening_abnormal > 0) recentItems.push({ type: '筛查异常', title: `${s.screening_abnormal}项异常需关注`, date: '' });
                 if (s.pending_reminders > 0) recentItems.push({ type: '待办', title: `${s.pending_reminders} 条健康提醒未完成`, date: '' });
@@ -18796,7 +20700,7 @@ function renderUpcomingVaccines(list) {
         const date = escapeHtml(String(v.scheduled_date || ''));
         const name = escapeHtml(String(v.vaccine_name || '疫苗'));
         const dose = v.dose_number ? ` 第${escapeHtml(String(v.dose_number))}剂` : '';
-        return `<button type="button" class="health-upcoming-item" onclick="switchHealthTab('vaccine')">
+        return `<button type="button" class="health-upcoming-item" onclick="activateHealthTab('vaccine')">
             <span class="health-upcoming-date">${date}</span>
             <span class="health-upcoming-name">${name}${dose}</span>
         </button>`;
@@ -19028,7 +20932,7 @@ function submitCheckupRecord() {
     };
 
     if (!data.record_date || !data.title) {
-        alert('请填写日期和标题');
+        showToast.error('请填写日期和标题');
         return;
     }
 
@@ -19048,7 +20952,7 @@ function submitCheckupRecord() {
             loadCheckupRecords();
             loadOverview();
         } else {
-            alert(res.message || '保存失败');
+            showToast.error(res.message || '保存失败');
         }
     });
 }
@@ -19059,6 +20963,7 @@ function editCheckupRecord(id) {
         // 获取完整详情（含 indicators）
         api(`/api/health/records/detail/${id}`).then(res => {
             if (res.success) showCheckupForm(res.record);
+            else showToast.error(res.message || '打开这条体检记录失败，请稍后重试');
         });
     }
 }
@@ -19203,7 +21108,7 @@ function renderGrowthChart(metric, data) {
         ctx.fillStyle = '#999';
         ctx.font = '14px sans-serif';
         ctx.textAlign = 'center';
-        ctx.fillText('暂无数据，添加体检记录后可查看生长曲线', width / 2, height / 2);
+        ctx.fillText(tt('暂无数据，添加体检记录后可查看生长曲线'), width / 2, height / 2);
         return;
     }
 
@@ -19221,7 +21126,7 @@ function renderGrowthChart(metric, data) {
     ctx.fillStyle = '#333';
     ctx.font = 'bold 14px sans-serif';
     ctx.textAlign = 'center';
-    ctx.fillText(`${metricLabels[metric] || metric} 生长曲线`, width / 2, 20);
+    ctx.fillText(tt(`${metricLabels[metric] || metric} 生长曲线`), width / 2, 20);
 
     // 绘制网格
     ctx.strokeStyle = '#eee';
@@ -19481,7 +21386,7 @@ function submitReminder() {
     };
 
     if (!data.title || !data.due_date) {
-        alert('请填写标题和到期日期');
+        showToast.error('请填写标题和到期日期');
         return;
     }
 
@@ -19501,7 +21406,7 @@ function submitReminder() {
             loadReminders();
             loadOverview();
         } else {
-            alert(res.message || '保存失败');
+            showToast.error(res.message || '保存失败');
         }
     });
 }
@@ -19517,7 +21422,9 @@ function deleteReminder(id) {
         if (res.success) {
             loadReminders();
             loadOverview();
-        }
+        } else {
+    showToast.error(res.message || '删除失败，请稍后重试');
+}
     });
 }
 
@@ -19527,6 +21434,7 @@ function toggleReminderComplete(id, completed) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ is_completed: completed })
     }).then(res => {
+        if (!res.success) { showToast.error(res.message || '更新提醒状态失败，请稍后重试'); return; }
         if (res.success) {
             loadReminders();
             loadOverview();
@@ -19712,7 +21620,7 @@ function submitVaccineViaCheckupModal() {
         reaction_severity: document.getElementById('formVaccineReactionSeverity')?.value || 'none',
         note: document.getElementById('formVaccineNote')?.value?.trim() || '',
     };
-    if (!data.vaccine_name) { alert('请填写疫苗名称'); return; }
+    if (!data.vaccine_name) { showToast.error('请填写疫苗名称'); return; }
     const url = temporaryVaccineEditId ? `/api/health/vaccines/detail/${temporaryVaccineEditId}` : `/api/health/vaccines/${App.currentBaby}`;
     api(url, { method: temporaryVaccineEditId ? 'PUT' : 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data) }).then(res => {
         if (res.success) {
@@ -19721,7 +21629,9 @@ function submitVaccineViaCheckupModal() {
             loadVaccineRecords();
             document.querySelector('#checkupFormModal .modal-header h2').textContent = '添加体检记录';
             document.querySelector('#checkupFormModal .modal-footer .btn-primary').onclick = submitCheckupRecord;
-        }
+        } else {
+    showToast.error(res.message || '保存失败，请稍后重试');
+}
     });
 }
 
@@ -19735,7 +21645,8 @@ document.addEventListener('click', function(e) {
 function quickAddVaccine(name, dose, scheduledDate, vaccineType) {
     const today = getToday();
     const data = { vaccine_name: name, dose_number: dose, vaccine_type: vaccineType, status: 'completed', scheduled_date: scheduledDate || today, actual_date: today };
-    api(`/api/health/vaccines/${App.currentBaby}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data) }).then(res => { if (res.success) { loadVaccineRecords(); loadVaccineSchedule(); } });
+    api(`/api/health/vaccines/${App.currentBaby}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data) }).then(res => {
+        if (!res.success) { showToast.error(res.message || '补记疫苗失败，请稍后重试'); return; } if (res.success) { loadVaccineRecords(); loadVaccineSchedule(); } });
 }
 
 function editVaccineRecord(id) {
@@ -19746,7 +21657,9 @@ function editVaccineRecord(id) {
 function deleteVaccineRecord(id) {
     if (!confirm('确定删除这条疫苗记录吗？')) return;
     api(`/api/health/vaccines/detail/${id}`, { method: 'DELETE' }).then(res => {
-        if (res.success) { loadVaccineRecords(); loadOverview(); }
+        if (res.success) { loadVaccineRecords(); loadOverview(); } else {
+    showToast.error(res.message || '删除失败，请稍后重试');
+}
     });
 }
 
@@ -19785,7 +21698,7 @@ function loadMilestones() {
 function initMilestones() {
     if (!confirm('将自动生成 43 条标准发育里程碑（大运动、精细运动、语言、认知、社交、自理），是否继续？')) return;
     api(`/api/health/milestones/template/${App.currentBaby}`, { method: 'POST' }).then(res => {
-        if (res.success) { alert(res.message); loadMilestones(); loadOverview(); } else { alert(res.message || '初始化失败'); }
+        if (res.success) { showToast.success(res.message || '已初始化'); loadMilestones(); loadOverview(); } else { showToast.error(res.message || '初始化失败'); }
     });
 }
 
@@ -19833,7 +21746,8 @@ function renderMilestoneList(milestones) {
 
 function achieveMilestone(id) {
     const today = getToday();
-    api(`/api/health/milestones/detail/${id}`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ status: 'achieved', achieved_date: today }) }).then(res => { if (res.success) { loadMilestones(); loadOverview(); } });
+    api(`/api/health/milestones/detail/${id}`, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ status: 'achieved', achieved_date: today }) }).then(res => {
+        if (!res.success) { showToast.error(res.message || '标记里程碑达成失败，请稍后重试'); return; } if (res.success) { loadMilestones(); loadOverview(); } });
 }
 
 function showMilestoneForm(milestone = null) {
@@ -19866,10 +21780,12 @@ function submitMilestoneViaCheckupModal() {
         achieved_date: document.getElementById('formMilestoneDate')?.value || null,
         note: document.getElementById('formMilestoneNote')?.value?.trim() || '',
     };
-    if (!data.milestone_name) { alert('请填写里程碑名称'); return; }
+    if (!data.milestone_name) { showToast.error('请填写里程碑名称'); return; }
     const url = temporaryMilestoneEditId ? `/api/health/milestones/detail/${temporaryMilestoneEditId}` : `/api/health/milestones/${App.currentBaby}`;
     api(url, { method: temporaryMilestoneEditId ? 'PUT' : 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data) }).then(res => {
-        if (res.success) { hideModal('checkupFormModal'); temporaryMilestoneEditId = null; loadMilestones(); document.querySelector('#checkupFormModal .modal-header h2').textContent = '添加体检记录'; document.querySelector('#checkupFormModal .modal-footer .btn-primary').onclick = submitCheckupRecord; }
+        if (res.success) { hideModal('checkupFormModal'); temporaryMilestoneEditId = null; loadMilestones(); document.querySelector('#checkupFormModal .modal-header h2').textContent = '添加体检记录'; document.querySelector('#checkupFormModal .modal-footer .btn-primary').onclick = submitCheckupRecord; } else {
+    showToast.error(res.message || '保存失败，请稍后重试');
+}
     });
 }
 
@@ -19881,7 +21797,9 @@ function editMilestone(id) {
 function deleteMilestone(id) {
     if (!confirm('确定删除这条里程碑记录吗？')) return;
     api(`/api/health/milestones/detail/${id}`, { method: 'DELETE' }).then(res => {
-        if (res.success) { loadMilestones(); loadOverview(); }
+        if (res.success) { loadMilestones(); loadOverview(); } else {
+    showToast.error(res.message || '删除失败，请稍后重试');
+}
     });
 }
 
@@ -20054,10 +21972,12 @@ function submitScreeningViaCheckupModal() {
         next_screening_date: document.getElementById('formScreeningNext')?.value || null,
         note: document.getElementById('formScreeningNote')?.value?.trim() || '',
     };
-    if (!data.screening_type || !data.screening_date) { alert('请填写筛查类型和日期'); return; }
+    if (!data.screening_type || !data.screening_date) { showToast.error('请填写筛查类型和日期'); return; }
     const url = temporaryScreeningEditId ? `/api/health/screenings/detail/${temporaryScreeningEditId}` : `/api/health/screenings/${App.currentBaby}`;
     api(url, { method: temporaryScreeningEditId ? 'PUT' : 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data) }).then(res => {
-        if (res.success) { hideModal('checkupFormModal'); temporaryScreeningEditId = null; loadScreenings(); document.querySelector('#checkupFormModal .modal-header h2').textContent = '添加体检记录'; document.querySelector('#checkupFormModal .modal-footer .btn-primary').onclick = submitCheckupRecord; }
+        if (res.success) { hideModal('checkupFormModal'); temporaryScreeningEditId = null; loadScreenings(); document.querySelector('#checkupFormModal .modal-header h2').textContent = '添加体检记录'; document.querySelector('#checkupFormModal .modal-footer .btn-primary').onclick = submitCheckupRecord; } else {
+    showToast.error(res.message || '保存失败，请稍后重试');
+}
     });
 }
 
@@ -20069,7 +21989,9 @@ function editScreening(id) {
 function deleteScreening(id) {
     if (!confirm('确定删除这条筛查记录吗？')) return;
     api(`/api/health/screenings/detail/${id}`, { method: 'DELETE' }).then(res => {
-        if (res.success) { loadScreenings(); loadOverview(); }
+        if (res.success) { loadScreenings(); loadOverview(); } else {
+    showToast.error(res.message || '删除失败，请稍后重试');
+}
     });
 }
 
@@ -20184,10 +22106,12 @@ function submitAllergyViaCheckupModal() {
         management: document.getElementById('formAllergyMgmt')?.value?.trim() || '',
         note: document.getElementById('formAllergyNote')?.value?.trim() || '',
     };
-    if (!data.allergen_name) { alert('请填写过敏原名称'); return; }
+    if (!data.allergen_name) { showToast.error('请填写过敏原名称'); return; }
     const url = temporaryAllergyEditId ? `/api/health/allergies/detail/${temporaryAllergyEditId}` : `/api/health/allergies/${App.currentBaby}`;
     api(url, { method: temporaryAllergyEditId ? 'PUT' : 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data) }).then(res => {
-        if (res.success) { hideModal('checkupFormModal'); temporaryAllergyEditId = null; loadAllergies(); loadOverview(); document.querySelector('#checkupFormModal .modal-header h2').textContent = '添加体检记录'; document.querySelector('#checkupFormModal .modal-footer .btn-primary').onclick = submitCheckupRecord; }
+        if (res.success) { hideModal('checkupFormModal'); temporaryAllergyEditId = null; loadAllergies(); loadOverview(); document.querySelector('#checkupFormModal .modal-header h2').textContent = '添加体检记录'; document.querySelector('#checkupFormModal .modal-footer .btn-primary').onclick = submitCheckupRecord; } else {
+    showToast.error(res.message || '保存失败，请稍后重试');
+}
     });
 }
 
@@ -20199,7 +22123,9 @@ function editAllergy(id) {
 function deleteAllergy(id) {
     if (!confirm('确定删除这条过敏记录吗？')) return;
     api(`/api/health/allergies/detail/${id}`, { method: 'DELETE' }).then(res => {
-        if (res.success) { loadAllergies(); loadOverview(); }
+        if (res.success) { loadAllergies(); loadOverview(); } else {
+    showToast.error(res.message || '删除失败，请稍后重试');
+}
     });
 }
 
@@ -20253,7 +22179,8 @@ function renderFeedingSummary(summaries) {
 function autoGenerateFeeding() {
     if (!confirm('将根据最近6个月的喂养记录自动生成月度摘要，是否继续？')) return;
     api(`/api/health/feeding_summary/generate/${App.currentBaby}`, { method: 'POST' }).then(res => {
-        if (res.success) { alert(res.message); loadFeedingSummary(); loadOverview(); }
+        if (!res.success) { showToast.error(res.message || '生成喂养摘要失败，请稍后重试'); return; }
+        if (res.success) { showToast.success(res.message || '已记录'); loadFeedingSummary(); loadOverview(); }
     });
 }
 
@@ -20298,10 +22225,12 @@ function submitFeedingViaCheckupModal() {
         concerns: document.getElementById('formFeedingConcerns')?.value?.trim() || '',
         note: document.getElementById('formFeedingNote')?.value?.trim() || '',
     };
-    if (!data.record_month) { alert('请选择月份'); return; }
+    if (!data.record_month) { showToast.error('请选择月份'); return; }
     const url = temporaryFeedingEditId ? `/api/health/feeding_summary/detail/${temporaryFeedingEditId}` : `/api/health/feeding_summary/${App.currentBaby}`;
     api(url, { method: temporaryFeedingEditId ? 'PUT' : 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data) }).then(res => {
-        if (res.success) { hideModal('checkupFormModal'); temporaryFeedingEditId = null; loadFeedingSummary(); document.querySelector('#checkupFormModal .modal-header h2').textContent = '添加体检记录'; document.querySelector('#checkupFormModal .modal-footer .btn-primary').onclick = submitCheckupRecord; }
+        if (res.success) { hideModal('checkupFormModal'); temporaryFeedingEditId = null; loadFeedingSummary(); document.querySelector('#checkupFormModal .modal-header h2').textContent = '添加体检记录'; document.querySelector('#checkupFormModal .modal-footer .btn-primary').onclick = submitCheckupRecord; } else {
+    showToast.error(res.message || '保存失败，请稍后重试');
+}
     });
 }
 
@@ -20313,7 +22242,9 @@ function editFeedingSummary(id) {
 function deleteFeedingSummary(id) {
     if (!confirm('确定删除这条喂养摘要吗？')) return;
     api(`/api/health/feeding_summary/detail/${id}`, { method: 'DELETE' }).then(res => {
-        if (res.success) { loadFeedingSummary(); loadOverview(); }
+        if (res.success) { loadFeedingSummary(); loadOverview(); } else {
+    showToast.error(res.message || '删除失败，请稍后重试');
+}
     });
 }
 
@@ -20328,16 +22259,72 @@ function initReportsPage() {
             loadReportData(btn.dataset.tab);
         });
     });
+    // 区间天数切换（7 / 30 / 90）：改完就地重拉当前 tab，不用来回切页
+    document.querySelectorAll('.report-day').forEach(btn => {
+        btn.addEventListener('click', () => {
+            const days = parseInt(btn.dataset.days, 10);
+            if (!days) return;
+            App.reportDays = days;
+            saveReportDays(days);
+            syncReportDayButtons(days);
+            loadReportData(App.reportTab || 'sleep');
+        });
+    });
+    if (!App.reportDays) App.reportDays = rememberReportDays();
+    syncReportDayButtons(App.reportDays);
+}
+
+/** 记住上次选的区间天数（7 / 30 / 90）。
+ *
+ *  每次进报表页都退回 30 天，用户想看的 7 天/90 天得反复点 —— 而报表页是
+ *  「打开就看一眼」的场景。只认这三个值：本地缓存被手改成 45 会让区间行
+ *  没有任何按钮选中、也无法通过点击改回来。
+ */
+const REPORT_DAYS_KEY = 'babycare.reportDays';
+const REPORT_DAYS_CHOICES = [7, 30, 90];
+
+function rememberReportDays() {
+    let saved = 0;
+    try {
+        saved = parseInt(localStorage.getItem(REPORT_DAYS_KEY) || '', 10);
+    } catch (e) {
+        saved = 0;   // 隐私模式/配额满时 localStorage 会抛，不能因此挡住报表
+    }
+    return REPORT_DAYS_CHOICES.includes(saved) ? saved : 30;
+}
+
+function saveReportDays(days) {
+    if (!REPORT_DAYS_CHOICES.includes(days)) return;
+    try {
+        localStorage.setItem(REPORT_DAYS_KEY, String(days));
+    } catch (e) { /* 存不下就只在本次会话生效，不影响功能 */ }
+}
+
+/** 区间天数按钮的选中态（唯一入口，避免各处自己改 class 改漏）。 */
+function syncReportDayButtons(days) {
+    const n = days || 30;
+    document.querySelectorAll('.report-day').forEach(b => {
+        const on = parseInt(b.dataset.days, 10) === n;
+        b.classList.toggle('active', on);
+        b.setAttribute('aria-pressed', on ? 'true' : 'false');
+    });
 }
 
 function loadReportData(tab) {
     if (!App.currentBaby) return;
-    
-    // 计算最近30天的数据
-    const days = 30;
+    App.reportTab = tab;
+
+    // 成长看的是「全部记录」的曲线，按天切区间没意义：把区间行整行收起来，
+    // 否则会留着上一次的「统计区间 …（30 天）」误导人。
+    const rangeBar = document.getElementById('reportRangeBar');
+    if (rangeBar) rangeBar.style.display = (tab === 'growth') ? 'none' : '';
+
+    // 区间天数：默认最近 30 天（闭区间：今天 + 往前 29 天 = 30 天，
+    // 写成 -30 会得到 31 天，卡片写「30 天」而区间写「31 天」自相矛盾）
+    const days = App.reportDays || 30;
     const endDate = new Date();
     const startDate = new Date();
-    startDate.setDate(startDate.getDate() - days);
+    startDate.setDate(startDate.getDate() - (days - 1));
     const startStr = formatDate(startDate);
     const endStr = formatDate(endDate);
 
@@ -20347,7 +22334,9 @@ function loadReportData(tab) {
     renderSummaryCards([]);
     renderStats([]);
     clearReportChart();
-    
+    _reportWindow = { start: startStr, end: endStr, days: days };
+    setReportRange(null);
+
     switch (tab) {
         case 'sleep':
             loadSleepReport(startStr, endStr);
@@ -20367,49 +22356,118 @@ function loadReportData(tab) {
     }
 }
 
+/**
+ * 报表区间文案：以服务端返回的 start/end 为准（默认最近 30 天）。
+ * 接口没给（该 tab 在区间内零记录时就是这种情况）就回落到「本次请求的窗口」——
+ * 否则用户切到「睡眠 / 30 天」只看到一排 7/30/90，不知道这 30 天是哪 30 天。
+ */
+let _reportWindow = null;
+
+function setReportRange(data) {
+    const el = document.getElementById('reportRange');
+    if (!el) return;
+    const win = _reportWindow || {};
+    const start = (data && data.start) || win.start || '';
+    const end = (data && data.end) || win.end || '';
+    const days = (data && (data.days || data.window_days)) || win.days || '';
+    if (!start || !end) { el.textContent = ''; return; }
+    el.textContent = `统计区间 ${start} ~ ${end}` + (days ? `（${days} 天）` : '');
+}
+
+/** 秒 → 「1 小时 20 分」。母乳时长按秒存，直接印秒数没人看得懂。 */
+function fmtBreastDuration(seconds) {
+    const total = Math.max(0, Math.round(Number(seconds) || 0));
+    const minutes = Math.round(total / 60);
+    if (minutes < 60) return minutes + ' 分钟';
+    const h = Math.floor(minutes / 60);
+    const rest = minutes % 60;
+    return rest ? `${h} 小时 ${rest} 分` : `${h} 小时`;
+}
+
+/** 报表里的英文枚举 → 中文（旧数据存过英文，别把 yellow 直接印给家长） */
+const REPORT_DIAPER_COLOR = { black: '黑色', brown: '棕色', green: '绿色', yellow: '黄色', other: '其他' };
+const REPORT_STOOL_EN = { soft: '软条', medium: '中', hard: '干硬', loose: '稀水', little: '少', much: '多', watery: '稀水', pasty: '糊状' };
+
+function reportDistText(dist, labelMap) {
+    const entries = Object.entries(dist || {});
+    if (!entries.length) return '未记录';
+    return entries.sort((a, b) => b[1] - a[1])
+        .map(([k, v]) => `${(labelMap && labelMap[k]) || k} ${v}次`)
+        .join(' · ');
+}
+
+/** 起止日期（含头含尾）→ 天数。空态文案和区间标签都靠它，别再写死「30 天」。 */
+function reportWindowDays(startStr, endStr) {
+    const s = new Date(String(startStr || '') + 'T00:00:00');
+    const e = new Date(String(endStr || '') + 'T00:00:00');
+    if (isNaN(s.getTime()) || isNaN(e.getTime())) return 30;
+    return Math.max(1, Math.round((e - s) / 86400000) + 1);
+}
+
+/** 把「有记录才出现」的稀疏 daily_stats 补成区间内定长序列，柱子才对得上日历。 */
+function fillDailyGaps(sparse, startStr, endStr) {
+    const map = {};
+    (sparse || []).forEach(x => { if (x && x.date) map[x.date] = x; });
+    const out = [];
+    const cursor = new Date(startStr + 'T00:00:00');
+    const end = new Date(endStr + 'T00:00:00');
+    if (isNaN(cursor.getTime()) || isNaN(end.getTime())) return sparse || [];
+    while (cursor <= end) {
+        const key = formatDate(cursor);
+        out.push(map[key] || { date: key, total: 0 });
+        cursor.setDate(cursor.getDate() + 1);
+    }
+    return out;
+}
+
 function loadSleepReport(startStr, endStr) {
-    api(`/api/babies/${App.currentBaby}/sleep?start=${startStr}&end=${endStr}`).then(res => {
+    api(`/api/babies/${App.currentBaby}/sleep/report?start=${startStr}&end=${endStr}`).then(res => {
         if (!res.success) {
             renderReportError(res.message);
             return;
         }
-        const records = res.data || [];
-        
-        if (records.length === 0) {
-            renderReportEmpty(`最近 30 天没有睡眠记录`);
+        const d = res.data || {};
+        setReportRange(d);
+        if (!d.sessions) {
+            renderReportEmpty('这段时间没有有效睡眠记录');
             return;
         }
 
-        // 只统计有效时长。⚠ duration_minutes 可能是负数（结束早于开始的脏数据），
-        // 混进统计会得到「总睡眠 -20h」这种结论。直接滤掉，别算进平均。
-        const durations = records
-            .map(r => Number(r.duration_minutes) || 0)
-            .filter(d => d > 0);
-        const validRecords = records.filter(r => (Number(r.duration_minutes) || 0) > 0);
-        
-        const totalSleep = durations.reduce((sum, d) => sum + d, 0);
-        const avgSleep = durations.length > 0 ? totalSleep / durations.length : 0;
-        const totalHours = (totalSleep / 60).toFixed(1);
-        
+        const hours = m => (Number(m) / 60).toFixed(1) + 'h';
         renderSummaryCards([
-            { value: totalHours + 'h', label: '总睡眠时长' },
-            { value: avgSleep.toFixed(0) + 'm', label: '平均每次睡眠' },
-            { value: records.length + '次', label: '睡眠次数' },
+            { value: hours(d.total_minutes), label: '总睡眠' },
+            { value: hours(d.avg_minutes_per_day), label: '日均睡眠' },
+            { value: d.avg_session_minutes + 'm', label: '平均每次' },
+            { value: d.sessions + '次', label: `睡眠次数（${d.days_counted} 天）` },
         ]);
 
-        // 绘制趋势图
-        drawSleepTrendChart(records, startStr, endStr);
-        
-        // ⚠ Math.min 的兜底值不能是 0：Math.min(...正数, 0) 恒等于 0，
-        // 「最短睡眠」就永远显示 0 分钟了（看着像 bug，其实是真错）。
-        // 用 Infinity 兜底，空数组单独判掉。
+        drawReportBarChart(d.daily, {
+            title: '每日睡眠时长（小时）',
+            value: x => x.minutes,
+            scale: 60,
+            color: '#C2451D',
+            formatTick: v => (Math.round(v * 10) / 10) + 'h',
+        });
+
+        const ch = d.change || {};
+        const prev = d.previous || {};
+        const cmp = ch.avg_minutes_per_day_pct == null
+            ? '上期无记录'
+            : `${ch.avg_minutes_per_day_pct > 0 ? '↑' : ch.avg_minutes_per_day_pct < 0 ? '↓' : '持平'}`
+                + `${ch.avg_minutes_per_day_pct === 0 ? '' : Math.abs(ch.avg_minutes_per_day_pct) + '%'}`
+                + `（上期日均 ${hours(prev.avg_minutes_per_day)}）`;
+
         renderStats([
-{ label: '最长睡眠', value: durations.length ? Math.max(...durations) + ' 分钟' : '-' },
-{ label: '最短睡眠', value: durations.length ? Math.min(...durations) + ' 分钟' : '-' },
-{ label: '夜醒次数', value: '暂无数据' },
+            { label: '睡眠次数', value: d.sessions + ' 次' },
+            { label: '最长睡眠', value: d.longest_minutes != null ? d.longest_minutes + ' 分钟' : '-' },
+            { label: '最短睡眠', value: d.shortest_minutes != null ? d.shortest_minutes + ' 分钟' : '-' },
+            { label: '夜间 / 小憩', value: `${hours(d.night_minutes)} / ${hours(d.nap_minutes)}` },
+            { label: '有记录天数', value: d.days_counted + ' 天' },
+            { label: '环比上期', value: cmp },
         ]);
-        if (validRecords.length < records.length) {
-            showToast(`${records.length - validRecords.length} 条记录时长异常，未计入统计`);
+        // 负数/0 时长的脏数据不进统计，但必须说出来（否则家长以为记录丢了）
+        if (d.invalid_sessions > 0) {
+            showToast(`${d.invalid_sessions} 条睡眠时长异常，未计入统计`);
         }
     }).catch(err => {
         renderReportError('睡眠报表加载失败');
@@ -20418,38 +22476,66 @@ function loadSleepReport(startStr, endStr) {
 }
 
 function loadFeedingReport(startStr, endStr) {
-    api(`/api/babies/${App.currentBaby}/feedings?start=${startStr}&end=${endStr}`).then(res => {
+    api(`/api/babies/${App.currentBaby}/feeding/report?start=${startStr}&end=${endStr}`).then(res => {
         if (!res.success) {
             renderReportError(res.message);
             return;
         }
-        const records = res.data || [];
-        
-        if (records.length === 0) {
-            renderReportEmpty('最近 30 天没有喂养记录');
+        const d = res.data || {};
+        setReportRange(d);
+        if (!d.count) {
+            renderReportEmpty('这段时间没有喂养记录');
             return;
         }
-        
-        // ⚠ 分类字段是 feeding_type，不是 type。用 r.type 过滤恒为 0 次，
-        // 界面上「母乳次数 0 次」看起来像真结论，其实是没读到字段。
-        const breastCount = records.filter(r => r.feeding_type === 'breast').length;
-        const bottleCount = records.filter(r => r.feeding_type === 'bottle').length;
-        const solidsCount = records.filter(r => r.feeding_type === 'solids').length;
-        const totalAmount = records.reduce((sum, r) => sum + (Number(r.amount) || 0), 0);
-        
+
+        const byType = d.by_type || {};
+        const cnt = t => Number((byType[t] || {}).count || 0);
+
         renderSummaryCards([
-            { value: records.length + '次', label: '喂养次数' },
-            { value: totalAmount + 'ml', label: '总喂养量' },
-            { value: breastCount + '次', label: '母乳次数' },
+            { value: d.count + '次', label: '喂养次数' },
+            { value: d.milk_ml + 'ml', label: '奶量合计' },
+            { value: d.avg_ml_per_day + 'ml', label: '日均奶量' },
+            { value: d.days_counted + '天', label: '有记录' },
         ]);
 
-        drawFeedingTrendChart(records, startStr, endStr);
-        
+        // 奶量按 ml 画；只吃辅食、没有奶量的宝宝退化成克数图 ——
+        // 克和毫升画在同一根柱子上就是量纲污染，图上还看不出来。
+        // 两种量都没有（真机上的真实数据就是这样：只记了两次母乳亲喂、没填 ml/g）
+        // 就换成「喂养次数」：否则会画出一张全 0 的「每日辅食量（g）」，
+        // 卡片写着「奶量合计 0ml」、图标题却在说辅食克数，用户只会以为统计坏了。
+        const hasMilk = Number(d.milk_ml) > 0;
+        const hasSolid = Number(d.solid_g) > 0;
+        drawReportBarChart(d.daily, hasMilk
+            ? { title: '每日奶量（ml）', value: x => x.milk_ml, color: '#2F8F6B', formatTick: v => String(Math.round(v)) }
+            : hasSolid
+                ? { title: '每日辅食量（g）', value: x => x.solid_g, color: '#C08A2E', formatTick: v => String(Math.round(v)) }
+                : { title: '每日喂养次数', value: x => x.count, color: '#2F8F6B', integer: true, formatTick: v => String(Math.round(v)) });
+
+        const ch = d.change || {};
+        const prev = d.previous || {};
+        const cmp = ch.milk_ml_pct == null
+            ? (Number(prev.milk_ml) > 0 ? '上期无奶量记录' : '上期无记录')
+            : `${ch.milk_ml_pct > 0 ? '↑' : ch.milk_ml_pct < 0 ? '↓' : '持平'}`
+                + `${ch.milk_ml_pct === 0 ? '' : Math.abs(ch.milk_ml_pct) + '%'}`
+                + `（上期 ${prev.milk_ml}ml）`;
+
+        // 后端两个环比都算好了（milk_ml_pct / count_pct）：只显示奶量，
+        // 次数那条就白算了 —— 而且只吃辅食、没填 ml 的宝宝永远只看到「上期无奶量记录」。
+        const cmpCount = ch.count_pct == null
+            ? (Number(prev.count) > 0 ? '上期数据不足' : '上期无记录')
+            : `${ch.count_pct > 0 ? '↑' : ch.count_pct < 0 ? '↓' : '持平'}`
+                + `${ch.count_pct === 0 ? '' : Math.abs(ch.count_pct) + '%'}`
+                + `（上期 ${prev.count} 次）`;
+
         renderStats([
-            { label: '母乳次数', value: breastCount + ' 次' },
-            { label: '配方奶次数', value: bottleCount + ' 次' },
-            { label: '辅食次数', value: solidsCount + ' 次' },
-            { label: '平均每次', value: records.length > 0 ? Math.round(totalAmount / records.length) + ' ml' : '0 ml' },
+            { label: '日均', value: `${d.avg_count_per_day} 次 · ${d.avg_ml_per_day} ml（有记录 ${d.days_counted} 天）` },
+            { label: '母乳亲喂', value: `${cnt('breast')} 次` + (d.breast_seconds ? ` · ${fmtBreastDuration(d.breast_seconds)}` : '') },
+            { label: '瓶喂', value: `配方奶 ${cnt('bottle')} 次 · 瓶喂母乳 ${cnt('bottle_breast')} 次 · 混合 ${cnt('mixed')} 次` },
+            { label: '辅食', value: `${cnt('solid')} 次` + (Number(d.solid_g) > 0 ? ` · ${d.solid_g} g` : '') },
+            { label: '平均每次奶量', value: d.avg_bottle_ml == null ? '未填奶量' : d.avg_bottle_ml + ' ml' },
+            { label: '平均间隔', value: d.avg_interval_minutes ? d.avg_interval_minutes + ' 分钟' : '记录不足' },
+            { label: '环比上期', value: cmp },
+            { label: '次数环比', value: cmpCount },
         ]);
     }).catch(err => {
         renderReportError('喂养报表加载失败');
@@ -20458,66 +22544,53 @@ function loadFeedingReport(startStr, endStr) {
 }
 
 function loadDiaperReport(startStr, endStr) {
-    api(`/api/babies/${App.currentBaby}/diapers?start=${startStr}&end=${endStr}`).then(res => {
+    // ⚠ 走 /diaper/report 聚合接口，不再拉 /diapers 明细自己数：
+    // 列表接口默认 500 条、上限 2000，30 天高频宝宝会被截断；
+    // 而且那边日均分母是「有记录天数」，跟这里自己写的 records.length/30 是两套口径。
+    api(`/api/babies/${App.currentBaby}/diaper/report?start=${startStr}&end=${endStr}`).then(res => {
         if (!res.success) {
             renderReportError(res.message);
             return;
         }
-        const records = res.data || [];
-        
-        if (records.length === 0) {
-            renderReportEmpty('最近 30 天没有换尿布记录');
+        const d = res.data || {};
+        setReportRange(d);
+        if (!d.total_changes) {
+            renderReportEmpty('这段时间没有换尿布记录');
             return;
         }
-        
-        // ⚠ 字段是 change_time / diaper_type，不是 time / type。
-        // 用错字段时 new Date(undefined) 是 NaN，排序不变、平均间隔算出 NaN 分钟。
-        const wetCount = records.filter(r => r.diaper_type === 'wet' || r.diaper_type === 'both').length;
-        const dirtyCount = records.filter(r => r.diaper_type === 'dirty' || r.diaper_type === 'both').length;
-
-        // 大便性状分布（纸质记录本新增）：家长记稀水/糊状/软条/干硬就是为了看趋势，
-        // 报表里不汇总等于白记。只统计填了性状的（其余是没记或非大便）。
-        const textureCount = {};
-        records.forEach(r => {
-            if (r.stool_texture) textureCount[r.stool_texture] = (textureCount[r.stool_texture] || 0) + 1;
-        });
-        const textureText = Object.keys(textureCount).length
-            ? Object.entries(textureCount).sort((a, b) => b[1] - a[1])
-                .map(([k, v]) => `${k} ${v}次`).join(' · ')
-            : '未记录';
 
         renderSummaryCards([
-            { value: records.length + '次', label: '更换次数' },
-            { value: wetCount + '次', label: '小便' },
-            { value: dirtyCount + '次', label: '大便' },
+            { value: d.total_changes + '次', label: '更换次数' },
+            { value: d.avg_per_day + '次', label: '日均更换' },
+            { value: (d.wet_count + d.both_count) + '次', label: '小便' },
+            { value: (d.dirty_count + d.both_count) + '次', label: '大便' },
         ]);
 
-        drawDiaperTrendChart(records, startStr, endStr);
-        
-        // 计算平均间隔
-        const times = records
-            .map(r => new Date(String(r.change_time || '').replace(' ', 'T')).getTime())
-            .filter(t => !isNaN(t))
-            .sort((a, b) => a - b);
-        if (times.length > 1) {
-            let totalInterval = 0;
-            for (let i = 1; i < times.length; i++) {
-                totalInterval += (times[i] - times[i-1]) / (1000 * 60);
-            }
-            const avgInterval = totalInterval / (times.length - 1);
-            renderStats([
-                { label: '平均间隔', value: avgInterval.toFixed(0) + ' 分钟' },
-                { label: '每天平均', value: (records.length / 30).toFixed(1) + ' 次' },
-                { label: '大便性状', value: textureText },
-            ]);
-        } else {
-            // ⚠ 只有 0~1 条时 renderStats 压根不会被调，页面上留着上一个 tab 的数字
-            renderStats([
-                { label: '平均间隔', value: '记录不足，无法计算' },
-                { label: '每天平均', value: (records.length / 30).toFixed(1) + ' 次' },
-                { label: '大便性状', value: textureText },
-            ]);
-        }
+        drawReportBarChart(fillDailyGaps(d.daily_stats, d.start || startStr, d.end || endStr), {
+            title: '每日更换次数',
+            value: x => x.total,
+            color: '#C08A2E',
+            integer: true,
+            formatTick: v => String(Math.round(v)),
+        });
+
+        const ch = d.change || {};
+        const prev = d.previous || {};
+        const cmp = ch.avg_per_day_pct == null
+            ? (Number(prev.total_changes) > 0 ? '上期无日均（数据不足）' : '上期无记录')
+            : `${ch.avg_per_day_pct > 0 ? '↑' : ch.avg_per_day_pct < 0 ? '↓' : '持平'}`
+                + `${ch.avg_per_day_pct === 0 ? '' : Math.abs(ch.avg_per_day_pct) + '%'}`
+                + `（上期日均 ${prev.avg_per_day} 次）`;
+
+        renderStats([
+            { label: '大便', value: (d.dirty_count + d.both_count) + ' 次' },
+            { label: '大便性状', value: reportDistText(d.stool_texture_distribution, REPORT_STOOL_EN) },
+            { label: '大便量', value: reportDistText(d.stool_amount_distribution, REPORT_STOOL_EN) },
+            { label: '大便颜色', value: reportDistText(d.color_distribution, REPORT_DIAPER_COLOR) },
+            { label: '皮肤发红', value: d.skin_issues ? d.skin_issues + ' 次' : '未记录' },
+            { label: '有记录天数', value: d.days_counted + ' 天' },
+            { label: '环比上期', value: cmp },
+        ]);
     }).catch(err => {
         renderReportError('尿布报表加载失败');
         console.error('加载尿布报表失败:', err);
@@ -20570,8 +22643,11 @@ function loadCareReport(startStr, endStr) {
             return;
         }
         const records = res.data || [];
+        // 照护 tab 是自算窗口（不靠后端返回区间），先按请求窗口写入页头，
+        // 否则切到这一页时「统计区间」还留着上一个 tab 的字节 —— 空态文案也会跟着写死成 30 天。
+        setReportRange({ start: startStr, end: endStr, days: reportWindowDays(startStr, endStr) });
         if (records.length === 0) {
-            renderReportEmpty('最近 30 天没有照护 / 早教记录');
+            renderReportEmpty(`最近 ${reportWindowDays(startStr, endStr)} 天没有照护 / 早教记录`);
             return;
         }
 
@@ -20639,6 +22715,14 @@ function loadCareReport(startStr, endStr) {
 
         drawCareTrendChart(records, earlySet);
 
+        // 最近一次照护：报表只给「多少天有记录」，家长最常问的是「上次洗澡是什么时候」。
+        // care_events 的时间列是 start_time；统一成 'YYYY-MM-DD HH:MM' 再比字符串。
+        const lastCare = records.reduce((acc, r) => {
+            const t = String(r.start_time || '').replace('T', ' ');
+            return t > acc ? t : acc;
+        }, '');
+        const lastCareText = lastCare ? lastCare.slice(0, 16) : '未记录';
+
         renderStats([
             { label: '早教总次数', value: earlyRecords.length + ' 次' },
             { label: '最常做', value: topEarly },
@@ -20646,6 +22730,7 @@ function loadCareReport(startStr, endStr) {
             { label: '还没做过', value: neverText },
             { label: '补剂种类', value: subText },
             { label: '日常照护', value: dailyText },
+            { label: '最近一次', value: lastCareText },
         ]);
 
         // 已翻页取全；只有撞到兜底上限才会 truncate，这时候必须说出来。
@@ -20736,6 +22821,20 @@ function renderReportEmpty(msg) {
     renderSummaryCards([]);
     renderStats([]);
     renderListError(document.getElementById('reportSummaryCards'), msg || '暂无数据');
+    clearReportChart();
+    toggleReportBlocks(false);
+}
+
+/**
+ * 空态 / 失败时把「图卡」和「明细卡」一起收起。
+ * 只擦 canvas 会留下一个空白的「趋势」白卡和一条空明细卡，真机上看着就像页面没加载完。
+ */
+function toggleReportBlocks(show) {
+    const canvas = document.getElementById('reportChart');
+    const chartBox = canvas && canvas.closest ? canvas.closest('.report-chart-container') : null;
+    if (chartBox) chartBox.style.display = show ? '' : 'none';
+    const stats = document.getElementById('reportStats');
+    if (stats) stats.style.display = show ? '' : 'none';
 }
 
 /**
@@ -20748,10 +22847,15 @@ function renderReportError(msg) {
     renderListError(document.getElementById('reportSummaryCards'),
         (msg ? msg + '，' : '') + '加载失败，请重试');
     clearReportChart();
+    toggleReportBlocks(false);
 }
 
 /** 擦掉报表趋势图。切 tab / 空态 / 失败都要调，否则上一张图会留在页面上冒充当前结论。 */
 function clearReportChart() {
+    // 标题也要一起复位：真机实测切到「排泄（无记录）」时，图被擦了、标题还留着
+    // 上一个 tab 的「每日辅食量（g）」，看起来就像排泄页在画辅食。
+    const titleEl = document.getElementById('reportChartTitle');
+    if (titleEl) titleEl.textContent = '趋势';
     const canvas = document.getElementById('reportChart');
     if (!canvas) return;
     const ctx = canvas.getContext('2d');
@@ -20762,6 +22866,8 @@ function clearReportChart() {
 function renderStats(stats) {
     const container = document.getElementById('reportStats');
     if (!container) return;
+    // 有数据时把空态收起的图卡/明细卡放回来（同一页切 tab 时状态要能恢复）
+    toggleReportBlocks(true);
     container.innerHTML = stats.map(s => `
         <div class="report-stat-item">
             <span class="report-stat-label">${s.label}</span>
@@ -20770,8 +22876,16 @@ function renderStats(stats) {
     `).join('');
 }
 
-// 绘制睡眠趋势图
-function drawSleepTrendChart(records, startStr, endStr) {
+/**
+ * 报表页通用柱状图：直接吃服务端返回的 daily 序列，不在前端二次聚合。
+ *
+ * daily 是「区间内每天一项」的定长序列，所以柱子的横向位置就是日历位置，
+ * 没有记录的那天是 0 —— 断档一眼能看出来，而不是被挤成「相邻两天」。
+ * opts: { title, value(d), color, scale, formatTick }
+ *   · scale 用来把原始值换成展示单位（如分钟 → 小时），刻度按展示单位取整；
+ *   · 刻度用 1/2/5×10ⁿ 档，避免 0/1.7/3.4/5.1 这种「像坏了」的坐标。
+ */
+function drawReportBarChart(daily, opts) {
     const canvas = document.getElementById('reportChart');
     if (!canvas) return;
     const ctx = canvas.getContext('2d');
@@ -20782,45 +22896,38 @@ function drawSleepTrendChart(records, startStr, endStr) {
     ctx.scale(dpr, dpr);
     const width = rect.width;
     const height = 250;
-
     ctx.clearRect(0, 0, width, height);
-    
+
+    const cfg = opts || {};
     const titleEl = document.getElementById('reportChartTitle');
-    if (titleEl) titleEl.textContent = '睡眠时长趋势';
+    if (titleEl) titleEl.textContent = cfg.title || '趋势';
 
-    const padding = { top: 20, right: 20, bottom: 40, left: 50 };
-    const chartW = width - padding.left - padding.right;
-    const chartH = height - padding.top - padding.bottom;
-
-    // 按日期分组
-    // ⚠ 字段名必须对上真实列：sleep_records 是 start_time / duration_minutes，
-    // 没有 start_date / duration。用 r.duration || 0 的话每天都是 0，
-    // 趋势图会画成一条贴底的平线，却顶着「睡眠时长趋势」的标题。
-    const dailyData = {};
-    records.forEach(r => {
-        const date = recordDateKey(r);
-        if (!date) return;
-        const minutes = Number(r.duration_minutes) || 0;
-        // 负数（结束早于开始的脏数据）不画成向下的柱，先滤掉
-        dailyData[date] = (dailyData[date] || 0) + (minutes > 0 ? minutes : 0);
-    });
-
-    const dates = Object.keys(dailyData).sort();
-    if (dates.length === 0 || dates.every(d => !dailyData[d])) {
-        // ⚠ 不只是「没记录」：有记录但时长全是 0/负数时也一样。
-        // 只判 length === 0 的话，有数据的页面会画出一条贴底平线冒充趋势。
+    const items = (daily || []).map(x => ({ date: String(x.date || ''), v: Number(cfg.value(x)) || 0 }));
+    const total = items.reduce((sum, x) => sum + x.v, 0);
+    if (!items.length || total <= 0) {
         ctx.fillStyle = '#999';
         ctx.font = '14px sans-serif';
         ctx.textAlign = 'center';
-        ctx.fillText('暂无数据', width/2, height/2);
+        ctx.fillText(tt('暂无数据'), width / 2, height / 2);
         return;
     }
 
-    const values = dates.map(d => dailyData[d]);
-    const maxVal = Math.max(...values, 1);
+    const padding = { top: 20, right: 14, bottom: 34, left: 46 };
+    const chartW = width - padding.left - padding.right;
+    const chartH = height - padding.top - padding.bottom;
 
-    // 绘制坐标轴
-    ctx.strokeStyle = '#E0E0E0';
+    const scale = Number(cfg.scale) || 1;
+    const rawMax = Math.max(...items.map(x => x.v), 1);
+    // 次数类图（喂养次数/更换次数）必须落在整数刻度上：最大值是 1 或 2 时，
+    // 按 1/2/2.5/3/4/5 那套取 0.25 步长，再被四舍五入就成了「1,1,1,0,0」——
+    // 图上像坏了，实际是刻度精度不够。
+    const step = cfg.integer
+        ? niceReportIntStep(rawMax / scale / 4)
+        : niceReportStep(rawMax / scale / 4);
+    const axisShownMax = step * 4;
+    const axisMax = axisShownMax * scale;
+
+    ctx.strokeStyle = nxGridColor();
     ctx.lineWidth = 1;
     ctx.beginPath();
     ctx.moveTo(padding.left, padding.top);
@@ -20828,186 +22935,70 @@ function drawSleepTrendChart(records, startStr, endStr) {
     ctx.lineTo(width - padding.right, height - padding.bottom);
     ctx.stroke();
 
-    // Y轴标签
-    ctx.fillStyle = '#999';
+    ctx.fillStyle = nxTickColor();
     ctx.font = '11px sans-serif';
     ctx.textAlign = 'right';
     for (let i = 0; i <= 4; i++) {
-        const val = maxVal * (i / 4);
+        const shownVal = axisShownMax * (i / 4);
         const y = height - padding.bottom - chartH * (i / 4);
-        ctx.fillText(val.toFixed(0) + 'm', padding.left - 5, y + 4);
+        if (i > 0) {
+            ctx.strokeStyle = nxGridColor();
+            ctx.beginPath();
+            ctx.moveTo(padding.left, y);
+            ctx.lineTo(width - padding.right, y);
+            ctx.stroke();
+        }
+        ctx.fillStyle = nxTickColor();
+        ctx.fillText(cfg.formatTick
+            ? cfg.formatTick(shownVal)
+            : (step % 1 === 0 ? String(Math.round(shownVal)) : String(Math.round(shownVal * 10) / 10)),
+            padding.left - 6, y + 4);
     }
 
-    // 绘制柱状图
-    const barWidth = Math.min(20, chartW / dates.length - 2);
-    dates.forEach((date, i) => {
-        const x = padding.left + (chartW * i / dates.length) + (chartW / dates.length - barWidth) / 2;
-        const barH = chartH * (dailyData[date] / maxVal);
+    const slot = chartW / items.length;
+    const barW = Math.max(2, Math.min(18, slot * 0.68));
+    const labelEvery = Math.max(1, Math.ceil(items.length / 6));
+    items.forEach((item, i) => {
+        const barH = chartH * (item.v / axisMax);
+        const x = padding.left + slot * i + (slot - barW) / 2;
         const y = height - padding.bottom - barH;
-        
-        // 渐变色
-        const gradient = ctx.createLinearGradient(x, y, x, height - padding.bottom);
-        gradient.addColorStop(0, '#42A5F5');
-        gradient.addColorStop(1, '#90CAF9');
-        ctx.fillStyle = gradient;
-        ctx.fillRect(x, y, barWidth, barH);
-
-        // X轴标签（只显示部分）
-        if (dates.length <= 15 || i % Math.ceil(dates.length/10) === 0) {
+        if (barH > 0) {
+            ctx.fillStyle = cfg.color || '#2F8F6B';
+            ctx.fillRect(x, y, barW, barH);
+        }
+        if (i % labelEvery === 0 || i === items.length - 1) {
             ctx.fillStyle = '#666';
             ctx.font = '10px sans-serif';
             ctx.textAlign = 'center';
-            ctx.fillText(date.slice(5), x + barWidth/2, height - padding.bottom + 15);
+            ctx.fillText(item.date.slice(5), x + barW / 2, height - padding.bottom + 15);
         }
     });
 }
 
-// 绘制喂养趋势图
-function drawFeedingTrendChart(records, startStr, endStr) {
-    const canvas = document.getElementById('reportChart');
-    if (!canvas) return;
-    const ctx = canvas.getContext('2d');
-    const dpr = window.devicePixelRatio || 1;
-    const rect = canvas.getBoundingClientRect();
-    canvas.width = rect.width * dpr;
-    canvas.height = 250 * dpr;
-    ctx.scale(dpr, dpr);
-    const width = rect.width;
-    const height = 250;
-
-    ctx.clearRect(0, 0, width, height);
-    
-    const titleEl = document.getElementById('reportChartTitle');
-    if (titleEl) titleEl.textContent = '喂养量趋势';
-
-    const padding = { top: 20, right: 20, bottom: 40, left: 50 };
-    const chartW = width - padding.left - padding.right;
-    const chartH = height - padding.top - padding.bottom;
-
-    // 按日期分组
-    const dailyData = {};
-    records.forEach(r => {
-        // ⚠ feeding_records 的时间列是 start_time，没有 start_date / time
-        const date = recordDateKey(r);
-        if (!date) return;
-        dailyData[date] = (dailyData[date] || 0) + (Number(r.amount) || 0);
-    });
-
-    const dates = Object.keys(dailyData).sort();
-    if (dates.length === 0) return;
-
-    const values = dates.map(d => dailyData[d]);
-    const maxVal = Math.max(...values, 1);
-
-    // 绘制折线图
-    ctx.strokeStyle = '#E0E0E0';
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    ctx.moveTo(padding.left, padding.top);
-    ctx.lineTo(padding.left, height - padding.bottom);
-    ctx.lineTo(width - padding.right, height - padding.bottom);
-    ctx.stroke();
-
-    // Y轴标签
-    ctx.fillStyle = '#999';
-    ctx.font = '11px sans-serif';
-    ctx.textAlign = 'right';
-    for (let i = 0; i <= 4; i++) {
-        const val = maxVal * (i / 4);
-        const y = height - padding.bottom - chartH * (i / 4);
-        ctx.fillText(val.toFixed(0), padding.left - 5, y + 4);
-    }
-
-    // 绘制折线
-    ctx.strokeStyle = '#66BB6A';
-    ctx.lineWidth = 2;
-    ctx.beginPath();
-    dates.forEach((date, i) => {
-        const x = padding.left + (chartW * i / Math.max(dates.length - 1, 1));
-        const y = height - padding.bottom - chartH * (dailyData[date] / maxVal);
-        if (i === 0) ctx.moveTo(x, y);
-        else ctx.lineTo(x, y);
-    });
-    ctx.stroke();
-
-    // 绘制数据点
-    dates.forEach((date, i) => {
-        const x = padding.left + (chartW * i / Math.max(dates.length - 1, 1));
-        const y = height - padding.bottom - chartH * (dailyData[date] / maxVal);
-        ctx.fillStyle = '#66BB6A';
-        ctx.beginPath();
-        ctx.arc(x, y, 4, 0, Math.PI * 2);
-        ctx.fill();
-    });
+/** 取整刻度步长：1 / 2 / 2.5 / 3 / 4 / 5 / 10 × 10ⁿ。
+ *  只用 1/2/5 的话，最大值 2.75 会被抬到 5（坐标顶到 2 倍，柱子只剩半屏高）；
+ *  多给 2.5/3/4 三档，柱子高度与真实值的比例更接近。 */
+function niceReportStep(raw) {
+    const v = Math.max(Number(raw) || 0, 0.1);
+    const mag = Math.pow(10, Math.floor(Math.log10(v)));
+    const norm = v / mag;
+    const mult = [1, 2, 2.5, 3, 4, 5, 10].find(m => norm <= m) || 10;
+    return mult * mag;
 }
 
-// 绘制排泄趋势图
-function drawDiaperTrendChart(records, startStr, endStr) {
-    const canvas = document.getElementById('reportChart');
-    if (!canvas) return;
-    const ctx = canvas.getContext('2d');
-    const dpr = window.devicePixelRatio || 1;
-    const rect = canvas.getBoundingClientRect();
-    canvas.width = rect.width * dpr;
-    canvas.height = 250 * dpr;
-    ctx.scale(dpr, dpr);
-    const width = rect.width;
-    const height = 250;
-
-    ctx.clearRect(0, 0, width, height);
-    
-    const titleEl = document.getElementById('reportChartTitle');
-    if (titleEl) titleEl.textContent = '每日排泄次数';
-
-    const padding = { top: 20, right: 20, bottom: 40, left: 50 };
-    const chartW = width - padding.left - padding.right;
-    const chartH = height - padding.top - padding.bottom;
-
-    const dailyData = {};
-    records.forEach(r => {
-        // ⚠ diaper_records 的时间列是 change_time，没有 time / start_date。
-        // 原先写 r.time?.split(...) 时 dailyData 恒空，函数第二行就 return 了——
-        // 「每日排泄次数」这张图从来没画出来过，但页面看不出任何异常。
-        const date = recordDateKey(r);
-        if (!date) return;
-        dailyData[date] = (dailyData[date] || 0) + 1;
-    });
-
-    const dates = Object.keys(dailyData).sort();
-    if (dates.length === 0) return;
-
-    const values = dates.map(d => dailyData[d]);
-    const maxVal = Math.max(...values, 1);
-
-    // 绘制坐标轴
-    ctx.strokeStyle = '#E0E0E0';
-    ctx.lineWidth = 1;
-    ctx.beginPath();
-    ctx.moveTo(padding.left, padding.top);
-    ctx.lineTo(padding.left, height - padding.bottom);
-    ctx.lineTo(width - padding.right, height - padding.bottom);
-    ctx.stroke();
-
-    // Y轴标签
-    ctx.fillStyle = '#999';
-    ctx.font = '11px sans-serif';
-    ctx.textAlign = 'right';
-    for (let i = 0; i <= 4; i++) {
-        const val = Math.ceil(maxVal * (i / 4));
-        const y = height - padding.bottom - chartH * (i / 4);
-        ctx.fillText(val.toString(), padding.left - 5, y + 4);
-    }
-
-    // 绘制柱状图
-    const barWidth = Math.min(15, chartW / dates.length - 2);
-    dates.forEach((date, i) => {
-        const x = padding.left + (chartW * i / dates.length) + (chartW / dates.length - barWidth) / 2;
-        const barH = chartH * (dailyData[date] / maxVal);
-        const y = height - padding.bottom - barH;
-        
-        ctx.fillStyle = '#FFA726';
-        ctx.fillRect(x, y, barWidth, barH);
-    });
+/** 次数类只取整数步长（1/2/3/4/5/10/20/25/30/50…），下限 1：
+ *  避免 0.25 这类刻度被取整成「1,1,1,0,0」这种重复数字。 */
+function niceReportIntStep(raw) {
+    const target = Math.max(Number(raw) || 0, 1);
+    const mags = [0.1, 1, 10, 100, 1000, 10000];
+    const cands = [];
+    mags.forEach(mag => [1, 2, 2.5, 3, 4, 5, 10].forEach(mult => {
+        const s = mult * mag;
+        if (s % 1 === 0) cands.push(s);
+    }));
+    cands.sort((a, b) => a - b);
+    const hit = cands.find(s => s >= target && s >= 1);
+    return hit || Math.max(1, Math.ceil(target));
 }
 
 /**
@@ -21035,6 +23026,11 @@ function drawCareTrendChart(records, earlySet) {
     const chartW = width - padding.left - padding.right;
     const chartH = height - padding.top - padding.bottom;
 
+    // 本函数会被门禁单独抽出来跑，不加载全局取色器，所以取色在函数内自备
+    let careDark = false;
+    try { careDark = document.documentElement.getAttribute('data-theme') === 'dark'; } catch (e) { careDark = false; }
+    const gridColor = careDark ? '#3B332F' : '#EBE4DF';
+
     // care_events 的时间列是 start_time，recordDateKey 已覆盖
     const earlyByDay = {};
     const dailyByDay = {};
@@ -21057,7 +23053,7 @@ function drawCareTrendChart(records, earlySet) {
     const axisMax = step * 4;
 
     // 坐标轴
-    ctx.strokeStyle = '#E0E0E0';
+    ctx.strokeStyle = gridColor;
     ctx.lineWidth = 1;
     ctx.beginPath();
     ctx.moveTo(padding.left, padding.top);
@@ -21083,17 +23079,29 @@ function drawCareTrendChart(records, earlySet) {
         const dailyH = chartH * ((dailyByDay[date] || 0) / axisMax);
         const earlyH = chartH * ((earlyByDay[date] || 0) / axisMax);
         if (dailyH > 0) {
-            ctx.fillStyle = '#66BB6A';
+            ctx.fillStyle = '#2F8F6B';
             ctx.fillRect(x, baseY - dailyH, barWidth, dailyH);
         }
         if (earlyH > 0) {
-            ctx.fillStyle = '#FFA726';
+            ctx.fillStyle = '#C08A2E';
             ctx.fillRect(x, baseY - dailyH - earlyH, barWidth, earlyH);
         }
     });
 
+    // X 轴日期：30 根柱子不标日期，家长没法知道「哪天的绿色少」（其他 tab 都有日期）。
+    const labelEvery = Math.max(1, Math.ceil(dates.length / 6));
+    dates.forEach((date, i) => {
+        if (i % labelEvery === 0 || i === dates.length - 1) {
+            ctx.fillStyle = '#666';
+            ctx.font = '10px sans-serif';
+            ctx.textAlign = 'center';
+            ctx.fillText(String(date).slice(5), padding.left + slot * i + slot / 2,
+                height - padding.bottom + 15);
+        }
+    });
+
     // 图例（画在画布上：报表页只有一个 title 元素，没有 DOM 图例位）
-    const legend = [['#66BB6A', '日常照护'], ['#FFA726', '早教打卡']];
+    const legend = [['#2F8F6B', '日常照护'], ['#C08A2E', '早教打卡']];
     let lx = padding.left;
     ctx.font = '11px sans-serif';
     ctx.textAlign = 'left';
@@ -21124,31 +23132,63 @@ function drawGrowthTrendChart(records) {
     const titleEl = document.getElementById('reportChartTitle');
     if (titleEl) titleEl.textContent = '身高体重趋势';
 
-    const padding = { top: 20, right: 30, bottom: 40, left: 50 };
+    // 顶部给图例留一条带：图例原先画在右上角，正好压住最后一次测量的折线。
+    const padding = { top: 40, right: 44, bottom: 42, left: 44 };
     const chartW = width - padding.left - padding.right;
     const chartH = height - padding.top - padding.bottom;
 
     // 按日期排序（旧到新）
     const sorted = [...records].sort((a, b) => new Date(a.record_date) - new Date(b.record_date));
-    
-    const heights = sorted.map(r => r.height).filter(Boolean);
-    const weights = sorted.map(r => r.weight).filter(Boolean);
-    
-    if (heights.length < 2 && weights.length < 2) {
+
+    const heights = sorted.map(r => Number(r.height)).filter(v => v > 0);
+    const weights = sorted.map(r => Number(r.weight)).filter(v => v > 0);
+
+    if (heights.length + weights.length < 2) {
         ctx.fillStyle = '#999';
         ctx.font = '14px sans-serif';
         ctx.textAlign = 'center';
-        ctx.fillText('需要至少2条记录才能显示趋势', width/2, height/2);
+        ctx.fillText(tt('需要至少 2 条记录才能显示趋势'), width / 2, height / 2);
         return;
     }
 
-    const maxH = Math.max(...heights, 1);
-    const minH = Math.min(...heights, 0);
-    const maxW = Math.max(...weights, 1);
-    const minW = Math.min(...weights, 0);
+    // ⚠ 身高(cm) 和体重(kg) 量纲不同，必须各用一套纵轴范围。
+    //   以前两条线都拿自己的 min/max 拉满整个图高 —— 两条线必然重合在一条斜线上，
+    //   看着像「只有一条线」，也读不出 68cm 和 7.6kg 到底涨了多少。
+    const hRange = growthAxisRange(heights);
+    const wRange = growthAxisRange(weights);
+    const xOf = i => padding.left + (sorted.length === 1 ? chartW / 2
+        : chartW * i / (sorted.length - 1));
+    const yOf = (v, range) => height - padding.bottom
+        - chartH * ((v - range.min) / (range.max - range.min || 1));
 
-    // 绘制坐标轴
-    ctx.strokeStyle = '#E0E0E0';
+    // 横向网格 + 左轴身高(cm) + 右轴体重(kg)，颜色跟各自的线一致
+    ctx.font = '11px sans-serif';
+    for (let i = 0; i <= 4; i++) {
+        const y = height - padding.bottom - chartH * (i / 4);
+        if (i > 0) {
+            ctx.strokeStyle = nxGridColor();
+            ctx.lineWidth = 1;
+            ctx.beginPath();
+            ctx.moveTo(padding.left, y);
+            ctx.lineTo(width - padding.right, y);
+            ctx.stroke();
+        }
+        if (heights.length) {
+            ctx.fillStyle = '#C2451D';
+            ctx.textAlign = 'right';
+            ctx.fillText(fmtGrowthTick(hRange.min + (hRange.max - hRange.min) * (i / 4)),
+                padding.left - 6, y + 4);
+        }
+        if (weights.length) {
+            ctx.fillStyle = '#2F8F6B';
+            ctx.textAlign = 'left';
+            ctx.fillText(fmtGrowthTick(wRange.min + (wRange.max - wRange.min) * (i / 4)),
+                width - padding.right + 6, y + 4);
+        }
+    }
+
+    // 坐标轴
+    ctx.strokeStyle = nxGridColor();
     ctx.lineWidth = 1;
     ctx.beginPath();
     ctx.moveTo(padding.left, padding.top);
@@ -21156,47 +23196,81 @@ function drawGrowthTrendChart(records) {
     ctx.lineTo(width - padding.right, height - padding.bottom);
     ctx.stroke();
 
-    // 身高线（蓝色）
-    if (heights.length >= 2) {
-        ctx.strokeStyle = '#42A5F5';
+    // 折线 + 数据点；缺值处断开（把空档连成直线等于编数据）
+    // 体重那条用虚线：身高 62→68cm 与体重 6.8→7.6kg 归一化后常常贴在一起，
+    // 只靠颜色区分，色弱或深色主题下还是会看成「一条线」，线型是最稳的第二重区分。
+    const drawSeries = (key, range, color, dash) => {
+        ctx.save();
+        ctx.setLineDash(dash || []);
+        ctx.strokeStyle = color;
         ctx.lineWidth = 2;
         ctx.beginPath();
+        let started = false;
         sorted.forEach((r, i) => {
-            if (!r.height) return;
-            const x = padding.left + (chartW * i / Math.max(sorted.length - 1, 1));
-            const y = height - padding.bottom - chartH * ((r.height - minH) / (maxH - minH || 1));
-            if (i === 0) ctx.moveTo(x, y);
-            else ctx.lineTo(x, y);
+            const v = Number(r[key]);
+            if (!(v > 0)) { started = false; return; }
+            const x = xOf(i);
+            const y = yOf(v, range);
+            if (started) ctx.lineTo(x, y);
+            else { ctx.moveTo(x, y); started = true; }
         });
         ctx.stroke();
-    }
-
-    // 体重线（绿色）
-    if (weights.length >= 2) {
-        ctx.strokeStyle = '#66BB6A';
-        ctx.lineWidth = 2;
-        ctx.beginPath();
+        ctx.restore();
+        ctx.fillStyle = color;
         sorted.forEach((r, i) => {
-            if (!r.weight) return;
-            const x = padding.left + (chartW * i / Math.max(sorted.length - 1, 1));
-            const y = height - padding.bottom - chartH * ((r.weight - minW) / (maxW - minW || 1));
-            if (i === 0) ctx.moveTo(x, y);
-            else ctx.lineTo(x, y);
+            const v = Number(r[key]);
+            if (!(v > 0)) return;
+            ctx.beginPath();
+            ctx.arc(xOf(i), yOf(v, range), 2.6, 0, Math.PI * 2);
+            ctx.fill();
         });
-        ctx.stroke();
-    }
+    };
+    if (heights.length) drawSeries('height', hRange, '#C2451D');
+    if (weights.length) drawSeries('weight', wRange, '#2F8F6B', [5, 4]);
 
-    // 图例
-    ctx.font = '12px sans-serif';
-    ctx.fillStyle = '#42A5F5';
-    ctx.fillRect(width - 80, 10, 12, 12);
-    ctx.fillStyle = '#333';
+    // X 轴日期：只画点不标日期，家长看不出「哪次量的是几号」
+    const labelEvery = Math.max(1, Math.ceil(sorted.length / 5));
+    sorted.forEach((r, i) => {
+        if (i % labelEvery !== 0 && i !== sorted.length - 1) return;
+        ctx.fillStyle = '#666';
+        ctx.font = '10px sans-serif';
+        ctx.textAlign = 'center';
+        ctx.fillText(String(r.record_date || '').slice(5), xOf(i), height - padding.bottom + 15);
+    });
+
+    // 图例（画在画布上：报表页只有一个 title 元素，没有 DOM 图例位）
+    const legend = [];
+    if (heights.length) legend.push(['#C2451D', '身高 (cm)']);
+    // 体重那条是虚线：两条线归一化后常常贴在一起，图例不写「虚线」就只剩颜色可辨
+    if (weights.length) legend.push(['#2F8F6B', '体重 (kg) 虚线']);
+    let lx = padding.left;
+    ctx.font = '11px sans-serif';
     ctx.textAlign = 'left';
-    ctx.fillText('身高', width - 62, 20);
-    ctx.fillStyle = '#66BB6A';
-    ctx.fillRect(width - 80, 28, 12, 12);
-    ctx.fillStyle = '#333';
-    ctx.fillText('体重', width - 62, 38);
+    legend.forEach(([color, text]) => {
+        ctx.fillStyle = color;
+        ctx.fillRect(lx, padding.top - 22, 10, 10);
+        ctx.fillStyle = '#666';
+        ctx.fillText(text, lx + 14, padding.top - 13);
+        lx += 14 + ctx.measureText(text).width + 16;
+    });
+}
+
+/** 生长曲线单条线的纵轴范围：上下各留约 15% 余量（最小跨度 0.6），
+ *  否则相邻两次只差 0.3cm 时线会贴边或压成一条水平线。 */
+function growthAxisRange(values) {
+    const vs = (values || []).map(Number).filter(v => isFinite(v) && v > 0);
+    if (!vs.length) return { min: 0, max: 1 };
+    let lo = Math.min(...vs);
+    let hi = Math.max(...vs);
+    const pad = Math.max((hi - lo) * 0.15, hi * 0.02, 0.3);
+    lo = Math.max(0, lo - pad);
+    hi = hi + pad;
+    return { min: lo, max: hi };
+}
+
+/** 生长曲线刻度：cm 通常 60 上下、kg 通常个位数，各自保留合适位数。 */
+function fmtGrowthTick(v) {
+    return Math.abs(v) >= 10 ? String(Math.round(v)) : String(Math.round(v * 10) / 10);
 }
 
 // ==================== 趴睡训练 ====================
@@ -21204,6 +23278,12 @@ let tummyTimerInterval = null;
 let tummyTimerSeconds = 0;
 let tummyTimerRunning = false;
 let tummyTimerAnchor = 0;
+/** 这次计时属于哪个宝宝：开始那一刻快照。
+ *  以前保存时才读 App.currentBaby —— 计时中切了宝宝，这 20 分钟的趴睡会记到另一个孩子头上，
+ *  而且记录里看不出来（时间、时长都对，就是人错了）。 */
+let tummyTimerBaby = null;
+/** 防止连点「保存」在请求未返回前打出两条一样的记录 */
+let tummySubmitting = false;
 
 function initTummytimePage() {
     document.getElementById('startTummyBtn')?.addEventListener('click', () => {
@@ -21215,8 +23295,10 @@ function initTummytimePage() {
     document.getElementById('tummyPlayBtn')?.addEventListener('click', startTummyTimer);
     document.getElementById('tummyPauseBtn')?.addEventListener('click', pauseTummyTimer);
     document.getElementById('tummyStopBtn')?.addEventListener('click', stopTummyTimer);
-    document.getElementById('setTummyGoalBtn')?.addEventListener('click', showTummytimeGoalDialog);
-    // 记录列表的日期档位（只筛列表，统计/目标/图表仍按全量算）
+    // 真机反馈：「计时器也没法清零」——以前只有「保存」会把数字归零，误点开始之后
+    // 只能先存一条废记录再删掉。清零是独立按钮，不落库。
+    document.getElementById('tummyResetBtn')?.addEventListener('click', resetTummyTimer);
+    document.getElementById('setTummyGoalBtn')?.addEventListener('click', showTummytimeGoalDialog);    // 记录列表的日期档位（只筛列表，统计/目标/图表仍按全量算）
     const tabs = document.getElementById('tummytimeRangeTabs');
     if (tabs && !tabs._bound) {
         tabs._bound = true;
@@ -21231,6 +23313,8 @@ function initTummytimePage() {
     }
     // 加载目标设置
     loadTummytimeGoal();
+    // 按钮初始态：暂停/保存/清零要等真的开始计时才亮
+    updateTummyControls();
 }
 
 /** 正在编辑的趴睡记录（null = 新增）。后端 PUT 一直没人用 —— 以前记错只能删了重录。 */
@@ -21248,14 +23332,32 @@ function filterTummytimeByRange(records) {
     return records.filter(r => (r.start_time || '') >= fromTs);
 }
 
+/** 弹窗里那行「按本次时长自动点亮」的提示：随手改时长就跟着变，省得家长以为忘了勾成就 */
+function updateTummytimeAutoMilestone() {
+    const el = document.getElementById('tummytimeAutoMilestone');
+    if (!el) return;
+    const input = document.getElementById('tummytimeDuration');
+    const mins = parseFloat((input && input.value) || '') || 0;
+    const sec = Math.round(mins * 60);
+    const hit = TUMMY_DURATION_MILESTONES.filter(d => sec >= d.seconds).map(d => d.label);
+    el.textContent = sec <= 0
+        ? '保持类成就按本次时长自动点亮，不用手选'
+        : (hit.length
+            ? `按本次 ${mins} 分钟，自动点亮：${hit.join(' · ')}`
+            : `按本次 ${mins} 分钟，还不到 30 秒，保持类成就不会点亮`);
+}
+
 function showTummytimeModal() {
     // 重置表单
     editingTummytimeId = null;
     editingTummytimeOriginal = null;
+    tummySubmitting = false;        // 弹窗重新打开：上一次卡在途的提交态作废
+    setTummytimeSaving(false);
     setText('tummytimeModalTitle', '添加趴睡训练记录');
     document.getElementById('tummytimeDuration').value = '';
     document.getElementById('tummytimeNote').value = '';
     document.getElementById('tummytimeMilestone').value = '';
+    updateTummytimeAutoMilestone();
     // 设置默认开始时间为当前时间
     const now = new Date();
     const local = new Date(now.getTime() - now.getTimezoneOffset() * 60000).toISOString().slice(0, 16);
@@ -21272,6 +23374,11 @@ function submitTummytimeRecord() {
 
     if (!startTime) { showToast.error('请选择开始时间'); return; }
     if (duration <= 0) { showToast.error('请输入训练时长'); return; }
+    // 连点「保存」：请求还没回来就点第二下，后端会老老实实存两条一模一样的记录
+    // （真机上双击很常见，列表里就出现两条「今天 14:15 时长 5 分钟」）
+    if (tummySubmitting) return;
+    tummySubmitting = true;
+    setTummytimeSaving(true);
 
     const data = {
         start_time: startTime.replace('T', ' ') + ':00',
@@ -21282,9 +23389,15 @@ function submitTummytimeRecord() {
 
     // ⚠️ 编辑时必须把原来的 end_time 一起回传：后端 _parse_tummytime_payload 收不到
     //    end_time 就置空，等于**每次编辑都会抹掉计时器记录的开始/结束时间**。
+    //    例外：用户把时长改成了和起止时间对不上的数字 —— 这时再留着 end_time，
+    //    记录就自相矛盾（开始 14:15、结束 14:20，却写着 10 分钟），成就按时长派生、
+    //    统计按 duration_minutes 算，两边会打架。这种情况按「手动记录」存，end_time 清掉。
     const editing = editingTummytimeId;
     if (editing && editingTummytimeOriginal) {
-        data.end_time = editingTummytimeOriginal.end_time || '';
+        const orig = editingTummytimeOriginal;
+        const origMinutes = orig.duration_minutes || orig.duration || 0;
+        const keepEnd = orig.end_time && Math.abs(Number(origMinutes) - Number(duration)) < 0.0001;
+        data.end_time = keepEnd ? (orig.end_time || '') : '';
     }
     const url = editing
         ? `/api/babies/${App.currentBaby}/tummytime/${editing}`
@@ -21305,7 +23418,19 @@ function submitTummytimeRecord() {
         }
     }).catch(err => {
         showToast.error('保存失败: ' + err.message);
+    }).then(() => {
+        // 无论成功失败都要放开，否则一次网络抖动之后「保存」就再也点不动了
+        tummySubmitting = false;
+        setTummytimeSaving(false);
     });
+}
+
+/** 保存中的按钮态：连点既不该重复入库，也不该让用户以为没点上 */
+function setTummytimeSaving(saving) {
+    const btn = document.querySelector('#tummytimeModal .modal-footer .btn-primary');
+    if (!btn) return;
+    btn.disabled = !!saving;
+    btn.textContent = saving ? '保存中…' : '保存';
 }
 
 /** 编辑趴睡训练记录：回填表单后复用同一个弹窗提交（与换尿布的 editDiaper 同一套范式） */
@@ -21320,8 +23445,13 @@ function editTummytimeRecord(id) {
         document.getElementById('tummytimeStart').value =
             (r.start_time || '').slice(0, 16).replace(' ', 'T');
         document.getElementById('tummytimeDuration').value = r.duration_minutes || '';
-        document.getElementById('tummytimeMilestone').value = r.milestone || '';
+        // 旧记录里可能存着手填的「保持N分钟」：下拉里已经没有这些项，值会落空，
+        // 保存时自然清掉脏字段；成就与列表都改按时长派生，不会跟着丢掉。
+        const msVal = String(r.milestone || '');
+        document.getElementById('tummytimeMilestone').value =
+            TUMMY_OBSERVE_MILESTONES.indexOf(msVal) >= 0 ? msVal : '';
         document.getElementById('tummytimeNote').value = r.note || '';
+        updateTummytimeAutoMilestone();
         showModal('tummytimeModal');
     }).catch(err => showToast.error('加载失败: ' + err.message));
 }
@@ -21335,6 +23465,8 @@ function syncTummyTimer() {
 function startTummyTimer() {
     if (tummyTimerRunning) return;
     tummyTimerRunning = true;
+    // 从 0 开始才重新绑定宝宝；暂停后「继续」沿用开始那一刻的（中途切宝宝也不改归属）
+    if (tummyTimerSeconds === 0 || !tummyTimerBaby) tummyTimerBaby = App.currentBaby;
     // 暂停后继续：以已累计秒数为起点反推墙钟锚点，暂停期间不计时
     tummyTimerAnchor = wallClockAnchor(tummyTimerSeconds);
     registerWallTimer('tummy', syncTummyTimer);
@@ -21348,43 +23480,74 @@ function pauseTummyTimer() {
     syncTummyTimer();
     tummyTimerRunning = false;
     if (tummyTimerInterval) { clearInterval(tummyTimerInterval); tummyTimerInterval = null; }
+    updateTummyControls();
 }
 
 function stopTummyTimer() {
     syncTummyTimer();
-    if (tummyTimerSeconds > 0) {
-        // 保存记录
-        if (App.currentBaby) {
-            const endTime = new Date();
-            const startTime = new Date(endTime.getTime() - tummyTimerSeconds * 1000);
-            // ⚠️ 以前是 Math.floor(秒/60)：练了 45 秒会存成 **0 分钟**。
-            //    而这个阶段的建议时长本来就是「每次 1-2 分钟」，新生儿往往只有几十秒 ——
-            //    存成 0 之后，今日时长、目标进度、图表全是 0，可「连续天数」却 +1，
-            //    页面自己前后矛盾，用户会以为根本没记上。
-            //    现在四舍五入，且只要练过就至少记 1 分钟；
-            //    真实起止时间一并存进 start_time / end_time，精确时长仍可还原。
-            const minutes = Math.max(1, Math.round(tummyTimerSeconds / 60));
-            api(`/api/babies/${App.currentBaby}/tummytime`, {
-                method: 'POST',
-                body: JSON.stringify({
-                    start_time: toLocalStr(startTime).slice(0, 19).replace('T', ' '),
-                    end_time: toLocalStr(endTime).slice(0, 19).replace('T', ' '),
-                    duration: minutes,
-                    note: ''
-                })
-            }).then(res => {
-                if (res.success) {
-                    showToast(`趴睡训练已记录 ${minutes} 分钟`);
-                    loadTummytimeRecords();
-                }
-            });
-        }
+    // 0 秒点「保存」：以前静默什么都不做，用户以为按钮坏了（真机反馈里就有人反复点）；
+    // 现在明确提示，并且绝不落一条 0 分钟记录。
+    if (!(tummyTimerSeconds > 0)) {
+        tummyTimerRunning = false;
+        if (tummyTimerInterval) { clearInterval(tummyTimerInterval); tummyTimerInterval = null; }
+        tummyTimerSeconds = 0;
+        tummyTimerAnchor = 0;
+        updateTummyTimerDisplay();
+        showToast('还没有计时，先点「开始」');
+        return;
+    }
+    // 保存记录
+    const saveBaby = tummyTimerBaby || App.currentBaby;
+    if (saveBaby) {
+        const secondsToKeep = tummyTimerSeconds;
+        const endTime = new Date();
+        const startTime = new Date(endTime.getTime() - tummyTimerSeconds * 1000);
+        // ⚠️ 以前是 Math.floor(秒/60)：练了 45 秒会存成 **0 分钟**。
+        //    而这个阶段的建议时长本来就是「每次 1-2 分钟」，新生儿往往只有几十秒 ——
+        //    存成 0 之后，今日时长、目标进度、图表全是 0，可「连续天数」却 +1，
+        //    页面自己前后矛盾，用户会以为根本没记上。
+        //    现在四舍五入，且只要练过就至少记 1 分钟；
+        //    真实起止时间一并存进 start_time / end_time，精确时长仍可还原。
+        const minutes = Math.max(1, Math.round(tummyTimerSeconds / 60));
+        const switched = String(saveBaby) !== String(App.currentBaby);
+        // 失败时把「秒数 + 归属」一起还回去：只还秒数不还归属的话，用户重试时
+        // 若中途又切过宝宝，这条记录还是会落到新宝宝名下
+        const restoreOnFail = (msg) => {
+            showToast.error(msg);
+            tummyTimerSeconds = secondsToKeep;
+            tummyTimerAnchor = wallClockAnchor(tummyTimerSeconds);
+            tummyTimerBaby = saveBaby;
+            updateTummyTimerDisplay();
+        };
+        api(`/api/babies/${saveBaby}/tummytime`, {
+            method: 'POST',
+            body: JSON.stringify({
+                start_time: toLocalStr(startTime).slice(0, 19).replace('T', ' '),
+                end_time: toLocalStr(endTime).slice(0, 19).replace('T', ' '),
+                duration: minutes,
+                note: ''
+            })
+        }).then(res => {
+            if (res.success) {
+                // 提示里带上归属：切过宝宝时用户能知道这条记在谁名下
+                showToast(switched
+                    ? `趴睡训练已记录 ${minutes} 分钟（记在切换前的宝宝名下）`
+                    : `趴睡训练已记录 ${minutes} 分钟`);
+                loadTummytimeRecords();
+            } else {
+                // 以前失败是**完全静默**的：秒数已经清零、列表也没多一条，用户以为记上了
+                restoreOnFail(res.message || '保存失败，计时已保留，可直接重试');
+            }
+        }).catch(err => {
+            restoreOnFail('保存失败: ' + (err && err.message ? err.message : '网络异常'));
+        });
     }
     tummyTimerRunning = false;
     clearInterval(tummyTimerInterval);
     tummyTimerInterval = null;
     tummyTimerSeconds = 0;
     tummyTimerAnchor = 0;
+    tummyTimerBaby = null;
     updateTummyTimerDisplay();
 }
 
@@ -21393,8 +23556,42 @@ function updateTummyTimerDisplay() {
     if (display) {
         const min = Math.floor(tummyTimerSeconds / 60);
         const sec = tummyTimerSeconds % 60;
-        display.textContent = `${min.toString().padStart(2, "0")}:${sec.toString().padStart(2, "0")}`;
+        setTimerText(display, `${min.toString().padStart(2, "0")}:${sec.toString().padStart(2, "0")}`);
     }
+    updateTummyControls();
+}
+
+/** 三个按钮跟着状态亮灭：真机上「开始」和「暂停」以前永远是亮的，
+ *  用户不知道自己点的是开始还是暂停（反馈原话「抬起来了就点，放下去了暂停」）。 */
+function updateTummyControls() {
+    const play = document.getElementById('tummyPlayBtn');
+    const pause = document.getElementById('tummyPauseBtn');
+    const stop = document.getElementById('tummyStopBtn');
+    const reset = document.getElementById('tummyResetBtn');
+    if (play) {
+        play.disabled = tummyTimerRunning;
+        play.textContent = tummyTimerSeconds > 0 && !tummyTimerRunning ? '▶ 继续' : '▶ 开始';
+    }
+    if (pause) pause.disabled = !tummyTimerRunning || tummyTimerSeconds === 0;
+    if (stop) stop.disabled = tummyTimerSeconds === 0;
+    if (reset) reset.disabled = tummyTimerSeconds === 0 && !tummyTimerRunning;
+}
+
+/** 清零：只清显示与累计，不落库（真机反馈「计时器没法清零」的正解）。
+ *  本来就有秒数时问一句，避免误触把练了半天的计时抹掉。 */
+function resetTummyTimer() {
+    syncTummyTimer();
+    if (tummyTimerSeconds > 0) {
+        const label = `${Math.floor(tummyTimerSeconds / 60)} 分 ${tummyTimerSeconds % 60} 秒`;
+        if (!confirm(`清零会丢弃当前计时（${label}），不会保存记录。确定清零吗？`)) return;
+    }
+    tummyTimerRunning = false;
+    if (tummyTimerInterval) { clearInterval(tummyTimerInterval); tummyTimerInterval = null; }
+    tummyTimerSeconds = 0;
+    tummyTimerAnchor = 0;
+    tummyTimerBaby = null;
+    updateTummyTimerDisplay();
+    showToast('计时已清零');
 }
 
 function loadTummytimeRecords() {
@@ -21411,6 +23608,43 @@ function loadTummytimeRecords() {
     }).catch(err => console.error('加载趴睡训练记录失败:', err));
 }
 
+// 「保持 N 分钟」这类成就 = 纯时长事实，只能由记录时长推导，不允许手填。
+// 手填会让数据和成就自相矛盾：一条「时长 2 分钟」的记录勾了「保持5分钟」，
+// 成就格就凭这一条点亮 5 分钟（虚报），而统计里的今日时长又是 2 分钟。
+const TUMMY_DURATION_MILESTONES = [
+    { key: '保持30秒', label: '保持30秒', seconds: 30 },
+    { key: '保持1分钟', label: '保持1分钟', seconds: 60 },
+    { key: '保持3分钟', label: '保持3分钟', seconds: 180 },
+    { key: '保持5分钟', label: '保持5分钟', seconds: 300 },
+];
+const TUMMY_OBSERVE_MILESTONES = ['首次抬头', '伸手够物', '翻身尝试', '独自支撑'];
+
+/** 一条记录的真实秒数：优先用起止时间（计时器记录准到秒），否则按时长分钟折算 */
+function tummyRecordSeconds(r) {
+    if (!r) return 0;
+    if (r.start_time && r.end_time) {
+        const s = parseDateSafe(r.start_time);
+        const e = parseDateSafe(r.end_time);
+        if (s && e) {
+            const d = Math.round((e - s) / 1000);
+            if (d > 0) return d;
+        }
+    }
+    return Math.max(0, Math.round((Number(r.duration_minutes || r.duration) || 0) * 60));
+}
+
+/** 这条记录该显示的成就文案：观察类（人填、认字段）+ 时长类（按时长派生，不认字段） */
+function tummyRecordMilestoneLabels(r) {
+    const out = [];
+    const m = String((r && r.milestone) || '').trim();
+    if (m && TUMMY_OBSERVE_MILESTONES.indexOf(m) >= 0) out.push(m);
+    const sec = tummyRecordSeconds(r);
+    let top = '';
+    TUMMY_DURATION_MILESTONES.forEach(d => { if (sec >= d.seconds) top = d.label; });
+    if (top) out.push(top);
+    return out;
+}
+
 function renderTummytimeList(records) {
     const container = document.getElementById('tummytimeList');
     if (!container) return;
@@ -21425,23 +23659,39 @@ function renderTummytimeList(records) {
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" width="20" height="20"><circle cx="12" cy="12" r="10"/><path d="M12 6v6l4 2"/></svg>
             </div>
             <div class="tummytime-item-info">
-                <div class="tummytime-item-date">${escapeHtml(formatRecordTime(r.start_time))}</div>
+                <div class="tummytime-item-date">${escapeHtml(formatRecordTime(r.start_time))}${r.end_time ? '<span class="tummytime-item-tag">计时器</span>' : ' <span class="tummytime-item-tag tummytime-item-tag--manual">手动</span>'}</div>
                 <div class="tummytime-item-duration">时长: ${escapeHtml(String(r.duration_minutes || r.duration || 0))} 分钟</div>
-                ${r.milestone ? `<div class="tummytime-item-milestone">${escapeHtml(r.milestone)}</div>` : ''}
+                ${tummyRecordMilestoneLabels(r).map(t => `<div class="tummytime-item-milestone">${escapeHtml(t)}</div>`).join('')}
                 ${r.note ? `<div class="tummytime-item-note">${escapeHtml(r.note)}</div>` : ''}
             </div>
             <div class="tummytime-item-actions">
-                <button class="tummytime-edit" onclick="editTummytimeRecord(${r.id})" title="编辑">✎</button>
-                <button class="tummytime-delete" onclick="deleteTummytimeRecord(${r.id})" title="删除">✕</button>
+                <button type="button" class="tummytime-edit" onclick="editTummytimeRecord(${r.id})" title="编辑这条记录" aria-label="编辑这条记录">✎</button>
+                <button type="button" class="tummytime-delete" onclick="deleteTummytimeRecord(${r.id})" title="删除这条记录" aria-label="删除这条记录">✕</button>
             </div>
         </div>
     `).join('');
 }
 
+/** 正在删除中的记录 id：防止同一个 ✕ 被连点 */
+const tummyDeletingIds = new Set();
+
 function deleteTummytimeRecord(id) {
     if (!confirm('确定要删除这条趴睡训练记录吗？')) return;
+    if (tummyDeletingIds.has(id)) return;      // 连点两下 ✕ 会发两次 DELETE，第二次必然 404
+    tummyDeletingIds.add(id);
     api(`/api/babies/${App.currentBaby}/tummytime/${id}`, { method: 'DELETE' }).then(res => {
-        if (res.success) loadTummytimeRecords();
+        tummyDeletingIds.delete(id);
+        if (res.success) {
+            showToast.success('已删除');
+            // 目标进度 / 成就 / 图表都挂在列表重载里，删完必须一起重算
+            loadTummytimeRecords();
+        } else {
+            // 以前失败完全没有反馈：用户点了 ✕、点了确定，页面一点变化都没有
+            showToast.error(res.message || '删除失败，请稍后重试');
+        }
+    }).catch(err => {
+        tummyDeletingIds.delete(id);
+        showToast.error('删除失败: ' + (err && err.message ? err.message : '网络异常'));
     });
 }
 
@@ -21451,21 +23701,36 @@ function loadTummytimeGoal() {
     // 从localStorage加载目标，默认10分钟
     const goalKey = `tummytime_goal_${App.currentBaby}`;
     const goal = parseInt(localStorage.getItem(goalKey)) || 10;
-    document.getElementById('tummytimeGoalDisplay').textContent = goal + ' 分钟';
+    const el = document.getElementById('tummytimeGoalDisplay');
+    if (el) el.textContent = goal + ' 分钟';   // 结构变了也不该在取目标时抛错
     return goal;
 }
 
 function showTummytimeGoalDialog() {
-    const currentGoal = loadTummytimeGoal();
-    const newGoal = prompt('设置每日训练目标（分钟）:', currentGoal);
-    if (newGoal !== null && !isNaN(newGoal) && parseInt(newGoal) > 0) {
-        const goalKey = `tummytime_goal_${App.currentBaby}`;
-        localStorage.setItem(goalKey, parseInt(newGoal));
-        loadTummytimeGoal();
-        // 刷新统计和目标进度
-        if (App.tummytimeRecords) {
-            updateTummytimeGoalProgress(App.tummytimeRecords);
-        }
+    // 以前是原生 prompt()：0.0.9 已经把出牙日期这类原生输入框换成站内弹窗，这里漏了。
+    // 平板/手机调起系统输入框会把整页顶起，取消之后焦点也丢了。
+    const input = document.getElementById('tummytimeGoalInput');
+    if (input) input.value = String(loadTummytimeGoal());
+    showModal('tummytimeGoalModal');
+    // 只选中数字，不强弹软键盘（小屏上 autoFocus 会把键盘直接顶起来）
+    setTimeout(() => { if (input) input.select(); }, 200);
+}
+
+function saveTummytimeGoal() {
+    const input = document.getElementById('tummytimeGoalInput');
+    const raw = input ? String(input.value || '').trim() : '';
+    const goal = parseInt(raw, 10);
+    if (!raw || !Number.isFinite(goal) || goal < 1 || goal > 120) {
+        showToast.error('目标请填 1–120 之间的整数分钟');
+        return;
+    }
+    localStorage.setItem(`tummytime_goal_${App.currentBaby}`, goal);
+    loadTummytimeGoal();
+    hideModal('tummytimeGoalModal');
+    showToast.success(`每日目标已设为 ${goal} 分钟`);
+    // 刷新统计和目标进度
+    if (App.tummytimeRecords) {
+        updateTummytimeGoalProgress(App.tummytimeRecords);
     }
 }
 
@@ -21512,7 +23777,15 @@ function drawTummytimeChart(records) {
             .reduce((sum, r) => sum + (r.duration_minutes || r.duration || 0), 0);
     });
 
-    const maxVal = Math.max(...dayData, 10);
+    // Y 轴刻度要取整：以前是 maxVal/4 直接四舍五入，maxVal=30 时算出
+    // 「30/23/15/8/0」这种非等差数列，看着像刻度错乱。改成先选 5/10/15…
+    // 的整数步长，再把上限向上取整到步长的整数倍。
+    const rawMax = Math.max(...dayData, 10);
+    const stepCandidates = [5, 10, 15, 20, 30, 45, 60, 90, 120];
+    const step = stepCandidates.find(s => rawMax / s <= 4) || Math.ceil(rawMax / 4);
+    const maxVal = step * Math.ceil(rawMax / step);
+    const tickCount = Math.max(1, Math.round(maxVal / step));
+
     const padding = { top: 20, right: 20, bottom: 30, left: 35 };
     const chartW = w - padding.left - padding.right;
     const chartH = h - padding.top - padding.bottom;
@@ -21520,19 +23793,19 @@ function drawTummytimeChart(records) {
     const gap = chartW / 7;
 
     // 绘制网格线
-    ctx.strokeStyle = '#e5e7eb';
+    ctx.strokeStyle = nxGridColor();
     ctx.lineWidth = 1;
-    for (let i = 0; i <= 4; i++) {
-        const y = padding.top + (chartH / 4) * i;
+    for (let i = 0; i <= tickCount; i++) {
+        const y = padding.top + (chartH / tickCount) * i;
         ctx.beginPath();
         ctx.moveTo(padding.left, y);
         ctx.lineTo(w - padding.right, y);
         ctx.stroke();
         // Y轴标签
-        ctx.fillStyle = '#6b7280';
+        ctx.fillStyle = nxTickColor();
         ctx.font = '11px sans-serif';
         ctx.textAlign = 'right';
-        ctx.fillText(Math.round(maxVal - (maxVal / 4) * i) + '分', padding.left - 5, y + 4);
+        ctx.fillText(tt((maxVal - step * i) + '分'), padding.left - 5, y + 4);
     }
 
     // 绘制柱状图
@@ -21543,8 +23816,8 @@ function drawTummytimeChart(records) {
 
         // 柱子
         const gradient = ctx.createLinearGradient(x, y, x, y + barH);
-        gradient.addColorStop(0, '#6366f1');
-        gradient.addColorStop(1, '#a5b4fc');
+        gradient.addColorStop(0, '#C2451D');
+        gradient.addColorStop(1, '#F2C4B2');
         ctx.fillStyle = gradient;
         ctx.beginPath();
         ctx.roundRect(x, y, barW, barH, [4, 4, 0, 0]);
@@ -21552,7 +23825,7 @@ function drawTummytimeChart(records) {
 
         // 数值标签
         if (val > 0) {
-            ctx.fillStyle = '#374151';
+            ctx.fillStyle = nxMainTextColor();
             ctx.font = 'bold 11px sans-serif';
             ctx.textAlign = 'center';
             ctx.fillText(val, x + barW / 2, y - 5);
@@ -21560,7 +23833,7 @@ function drawTummytimeChart(records) {
 
         // X轴标签（月-日）
         const dayLabel = days[i].slice(5);
-        ctx.fillStyle = '#6b7280';
+        ctx.fillStyle = nxTickColor();
         ctx.font = '10px sans-serif';
         ctx.textAlign = 'center';
         ctx.fillText(dayLabel, x + barW / 2, h - 10);
@@ -21614,24 +23887,50 @@ function renderTummytimeMilestones(records) {
     const container = document.getElementById('tummytimeMilestoneGrid');
     if (!container) return;
 
+    // 「保持 N 分钟」这类成就是**可观测的时长事实**，不该让用户每条记录手动勾一遍：
+    // 真机反馈「计时器生成的那条没法添加成就」，根子上就是成就只认手填的 milestone 字段，
+    // 于是计时器练出 5 分钟也永远停留在未达成。现在按时长自动判定。
     const milestones = [
         { key: '首次抬头', icon: '🎉', label: '首次抬头' },
-        { key: '保持30秒', icon: '⏱', label: '保持30秒' },
-        { key: '保持1分钟', icon: '💪', label: '保持1分钟' },
-        { key: '保持3分钟', icon: '🔥', label: '保持3分钟' },
-        { key: '保持5分钟', icon: '⭐', label: '保持5分钟' },
+        { key: '保持30秒', icon: '⏱', label: '保持30秒', seconds: 30 },
+        { key: '保持1分钟', icon: '💪', label: '保持1分钟', seconds: 60 },
+        { key: '保持3分钟', icon: '🔥', label: '保持3分钟', seconds: 180 },
+        { key: '保持5分钟', icon: '⭐', label: '保持5分钟', seconds: 300 },
         { key: '伸手够物', icon: '🤲', label: '伸手够物' },
         { key: '翻身尝试', icon: '🔄', label: '翻身尝试' },
         { key: '独自支撑', icon: '🏆', label: '独自支撑' },
     ];
 
-    const achieved = new Set(records.filter(r => r.milestone).map(r => r.milestone));
-    container.innerHTML = milestones.map(m => `
-        <div class="tummytime-milestone-item ${achieved.has(m.key) ? 'achieved' : ''}">
+    const manual = new Map();   // milestone -> 最早一条的时间
+    (records || []).forEach(r => {
+        if (!r.milestone) return;
+        // 时长类成就只认时长：旧记录里手填的「保持5分钟」哪怕字段写着，也不据此点亮
+        if (TUMMY_DURATION_MILESTONES.some(d => d.key === r.milestone)) return;
+        const t = r.start_time || '';
+        if (!manual.has(r.milestone) || t < manual.get(r.milestone)) manual.set(r.milestone, t);
+    });
+    // 每条记录的真实秒数：优先用起止时间（计时器记录准到秒），没有就按时长分钟算
+    const secs = (records || []).map(r => ({ sec: tummyRecordSeconds(r), at: r.start_time || '' }))
+        .filter(x => x.sec > 0);
+    const derivedAt = (need) => {
+        const hit = secs.filter(x => x.sec >= need).map(x => x.at).sort();
+        return hit.length ? hit[0] : '';
+    };
+    const dateLabel = (ts) => (/^\d{4}-\d{2}-\d{2}/.test(ts || '') ? ts.slice(5, 10) : '');
+
+    container.innerHTML = milestones.map(m => {
+        const byManual = manual.has(m.key);
+        const byDuration = m.seconds ? derivedAt(m.seconds) : '';
+        const done = byManual || !!byDuration;
+        const at = byManual ? dateLabel(manual.get(m.key)) : dateLabel(byDuration);
+        const why = byManual ? '手动记录' : (byDuration ? '按时长自动达成' : '');
+        return `
+        <div class="tummytime-milestone-item ${done ? 'achieved' : ''}"${done ? ` title="${escapeHtml((m.label || '') + '：' + why + (at ? '（' + at + '）' : ''))}"` : ''}>
             <div class="tummytime-milestone-icon">${m.icon}</div>
-            <div class="tummytime-milestone-label">${m.label}</div>
+            <div class="tummytime-milestone-label">${m.label}${done && at ? `<span class="tummytime-milestone-at"> · ${at}</span>` : ''}</div>
         </div>
-    `).join('');
+    `;
+    }).join('');
 }
 
 // ==================== 辅食过敏测试 ====================
@@ -21718,21 +24017,28 @@ function submitAllergyTest() {
         symptoms: document.getElementById('allergySymptoms')?.value || '',
         note: document.getElementById('allergyNote')?.value || '',
     };
-    if (!data.food_name) { alert('请输入食物名称'); return; }
+    if (!data.food_name) { showToast.error('请输入食物名称'); return; }
     
     api(`/api/babies/${App.currentBaby}/allergy-tests`, { method: 'POST', body: JSON.stringify(data) }).then(res => {
         if (res.success) {
             hideModal('allergyModal');
             loadAllergyTests();
-        }
+        } else {
+    showToast.error(res.message || '保存失败，请稍后重试');
+}
     });
 }
 
 function deleteAllergyTest(id) {
     if (!confirm('确定要删除这条过敏测试记录吗？')) return;
     api(`/api/babies/${App.currentBaby}/allergy-tests/${id}`, { method: 'DELETE' }).then(res => {
-        if (res.success) loadAllergyTests();
-    });
+        if (res.success) {
+            showToast.success('已删除');
+            loadAllergyTests();
+        } else {
+            showToast.error(res.message || '删除失败，请稍后重试');
+        }
+    }).catch(err => showToast.error('删除失败: ' + (err && err.message ? err.message : '网络异常')));
 }
 
 // ==================== 比价记账（多品类用品比价 + 支出记账） ====================
@@ -22068,7 +24374,9 @@ function deletePriceRecord(id) {
         if (res.success) {
             showToast('已删除');
             loadProductPrices();
-        }
+        } else {
+    showToast.error(res.message || '删除失败，请稍后重试');
+}
     });
 }
 
@@ -22313,7 +24621,9 @@ function deleteExpenseRecord(id) {
         if (res.success) {
             showToast('已删除');
             loadLedger();
-        }
+        } else {
+    showToast.error(res.message || '删除失败，请稍后重试');
+}
     });
 }
 
@@ -22361,7 +24671,7 @@ function renderMedReminders(records) {
 }
 
 function renderMedReminderCard(r) {
-    const nextTime = r.next_dose_time ? new Date(r.next_dose_time).toLocaleString('zh-CN') : '未设置';
+    const nextTime = r.next_dose_time ? new Date(r.next_dose_time).toLocaleString(localeTag()) : '未设置';
     return `
         <div class="med-reminder-item-card ${r.is_active ? '' : 'inactive'}">
             <button class="med-reminder-delete" onclick="deleteMedReminder(${r.id})">✕</button>
@@ -22446,23 +24756,23 @@ function showAddMedReminderModal() {
     const formHtml = `
         <div class="form-group">
             <label>药物名称</label>
-            <input type="text" id="medName" placeholder="如: 布洛芬混悬液">
+            <input type="text" id="medReminderName" placeholder="如: 布洛芬混悬液">
         </div>
         <div class="form-group">
             <label>剂量</label>
-            <input type="text" id="medDosage" placeholder="如: 5ml">
+            <input type="text" id="medReminderDosage" placeholder="如: 5ml">
         </div>
         <div class="form-group">
             <label>用药频率</label>
-            <input type="text" id="medFrequency" placeholder="如: 每8小时一次">
+            <input type="text" id="medReminderFrequency" placeholder="如: 每8小时一次">
         </div>
         <div class="form-group">
             <label>下次用药时间</label>
-            <input type="datetime-local" id="medNextTime">
+            <input type="datetime-local" id="medReminderNextTime">
         </div>
         <div class="form-group">
             <label>备注</label>
-            <textarea id="medNote" rows="2" placeholder="其他备注"></textarea>
+            <textarea id="medReminderNote" rows="2" placeholder="其他备注"></textarea>
         </div>
     `;
     showModal('medReminderModal');
@@ -22472,19 +24782,21 @@ function showAddMedReminderModal() {
 
 function submitMedReminder() {
     const data = {
-        medication_name: document.getElementById('medName')?.value,
-        dosage: document.getElementById('medDosage')?.value || '',
-        frequency: document.getElementById('medFrequency')?.value || '',
-        next_dose_time: document.getElementById('medNextTime')?.value,
-        note: document.getElementById('medNote')?.value || '',
+        medication_name: document.getElementById('medReminderName')?.value,
+        dosage: document.getElementById('medReminderDosage')?.value || '',
+        frequency: document.getElementById('medReminderFrequency')?.value || '',
+        next_dose_time: document.getElementById('medReminderNextTime')?.value,
+        note: document.getElementById('medReminderNote')?.value || '',
     };
-    if (!data.medication_name) { alert('请输入药物名称'); return; }
+    if (!data.medication_name) { showToast.error('请输入药物名称'); return; }
     
     api(`/api/babies/${App.currentBaby}/medication-reminders`, { method: 'POST', body: JSON.stringify(data) }).then(res => {
         if (res.success) {
             hideModal('medReminderModal');
             loadMedReminders();
-        }
+        } else {
+    showToast.error(res.message || '保存失败，请稍后重试');
+}
     });
 }
 
@@ -22498,6 +24810,7 @@ function toggleMedReminder(id, isActive) {
             is_active: isActive
         })
     }).then(res => {
+        if (!res.success) { showToast.error(res.message || '切换用药提醒失败，请稍后重试'); return; }
         if (res.success) loadMedReminders();
     });
 }
@@ -22536,8 +24849,13 @@ function takeMedNow(id) {
 function deleteMedReminder(id) {
     if (!confirm('确定要删除这条用药提醒吗？')) return;
     api(`/api/babies/${App.currentBaby}/medication-reminders/${id}`, { method: 'DELETE' }).then(res => {
-        if (res.success) loadMedReminders();
-    });
+        if (res.success) {
+            showToast.success('已删除');
+            loadMedReminders();
+        } else {
+            showToast.error(res.message || '删除失败，请稍后重试');
+        }
+    }).catch(err => showToast.error('删除失败: ' + (err && err.message ? err.message : '网络异常')));
 }
 
 // ==================== 周报 / 月报 ====================
@@ -22545,6 +24863,7 @@ function deleteMedReminder(id) {
 // 数字全部来自后端按周期统计 + 与上一周期环比，这里只负责排版。
 let _periodicPeriod = 'week';
 let _periodicBound = false;
+let _periodicReportData = null;   // 最近一次成功加载的报告体，分享长图从这里取数
 
 /** 一张卡的 HTML。higherIsWorse 用于「涨了不是好事」的场景（发热次数）。 */
 function periodicCardHtml(label, value, unit, delta, higherIsWorse) {
@@ -22577,9 +24896,15 @@ async function loadPeriodicReport(period) {
     const res = await api(`/api/babies/${App.currentBaby}/periodic-report?period=${encodeURIComponent(_periodicPeriod)}`);
     if (!res || !res.success) {
         box.innerHTML = '<p class="empty-tip">周期报告加载失败</p>';
+        _periodicReportData = null;
+        const shareBtn = document.getElementById('shareReportBtn');
+        if (shareBtn) shareBtn.disabled = true;
         return;
     }
     const d = res.data;
+    _periodicReportData = d;
+    const shareBtn = document.getElementById('shareReportBtn');
+    if (shareBtn) shareBtn.disabled = false;
     const cur = d.current || {};
     const delta = d.delta || {};
     if (rangeEl) {
@@ -22625,26 +24950,32 @@ function renderPeriodicTrend(daily) {
     ctx.clearRect(0, 0, W, H);
 
     const isDark = document.documentElement.getAttribute('data-theme') === 'dark';
-    const textColor = isDark ? '#B5A8A0' : '#888';
-    const gridColor = isDark ? '#4A3A37' : '#eee';
-    const milkColor = isDark ? '#e0a458' : '#e67e22';
-    const sleepColor = isDark ? '#7aa5d8' : '#3498db';
+    const textColor = isDark ? '#B5A8A0' : nxTickColor();
+    const gridColor = isDark ? '#4A3A37' : nxGridColor();
+    const milkColor = isDark ? '#E8A08A' : '#C2451D';
+    const sleepColor = isDark ? '#9C8CC9' : '#5B4B8A';
 
     const maxMilk = Math.max(1, ...rows.map(r => r.feeding_ml || 0));
     const maxSleep = Math.max(1, ...rows.map(r => r.sleep_minutes || 0));
-    const padL = 34, padR = 8, padT = 10, padB = 26;
+    const padL = 40, padR = 34, padT = 30, padB = 26;
     const plotW = Math.max(1, W - padL - padR);
     const plotH = Math.max(1, H - padT - padB);
 
-    // 三条横向参考线
+    // 三条横向参考线 + 左右双轴刻度
+    // ⚠️ 两条序列各按自己的最大值归一，不标刻度就是「看起来很专业但读不出数」。
     ctx.strokeStyle = gridColor;
     ctx.fillStyle = textColor;
     ctx.font = '10px sans-serif';
-    ctx.textAlign = 'right';
     for (let i = 0; i <= 2; i++) {
         const y = padT + plotH * i / 2;
         ctx.beginPath();
         ctx.moveTo(padL, y); ctx.lineTo(W - padR, y); ctx.stroke();
+        // 左轴：奶量 ml
+        ctx.textAlign = 'right';
+        ctx.fillText(Math.round(maxMilk * (2 - i) / 2), padL - 5, y + 3);
+        // 右轴：睡眠小时
+        ctx.textAlign = 'left';
+        ctx.fillText((maxSleep * (2 - i) / 2 / 60).toFixed(1) + 'h', W - padR + 5, y + 3);
     }
 
     const n = rows.length;
@@ -22668,10 +24999,14 @@ function renderPeriodicTrend(daily) {
         }
     });
 
-    // 图例
+    // 图例（放在绘图区之上的留白里，别压在网格线上）
     ctx.textAlign = 'left';
-    ctx.fillStyle = milkColor; ctx.fillText('奶量', padL, 9);
-    ctx.fillStyle = sleepColor; ctx.fillText('睡眠', padL + 36, 9);
+    ctx.fillStyle = milkColor;
+    ctx.fillRect(padL, 8, 8, 8);
+    ctx.fillStyle = textColor; ctx.fillText(tt('奶量 ml'), padL + 12, 16);
+    ctx.fillStyle = sleepColor;
+    ctx.fillRect(padL + 68, 8, 8, 8);
+    ctx.fillStyle = textColor; ctx.fillText(tt('睡眠 小时'), padL + 80, 16);
 }
 
 function initPeriodicReport() {
@@ -22687,6 +25022,258 @@ function initPeriodicReport() {
         document.getElementById('periodicMonthBtn')?.classList.add('active');
         loadPeriodicReport('month');
     });
+    // 分享长图：弹窗 + 离线 canvas 绘制（详见 renderReportShareCard）。
+    // 生成失败必须把原因说出来 —— 弹窗里只留「正在生成...」会让人以为卡死了。
+    document.getElementById('shareReportBtn')?.addEventListener('click', () => {
+        if (!_periodicReportData) {
+            showToast.warning('报告还没加载好，稍等一下再试');
+            return;
+        }
+        showModal('reportShareModal');
+        renderReportShareCard();
+    });
+    document.getElementById('closeReportShareModal')?.addEventListener('click', () => hideModal('reportShareModal'));
+    document.getElementById('downloadReportBtn')?.addEventListener('click', downloadReportCard);
+}
+
+/** 周报 / 月报分享长图：离线 canvas 自绘（750 宽，微信可读），不引第三方库、零联网。
+ *  数据一律取 _periodicReportData（与页面所见同一份），空数据画占位版而不是全零图。
+ *
+ *  画布高度按内容算，不写死：空周期只留占位块，有数据时按趋势图实际底边收尾，
+ *  否则底部会拖出一大片空白（发到群里像图没加载完）。 */
+function renderReportShareCard() {
+    const img = document.getElementById('reportShareImg');
+    const tip = document.getElementById('reportShareTip');
+    if (!img || !tip) return;
+    const fail = (msg) => {
+        tip.textContent = msg;
+        tip.style.display = '';
+        img.style.display = 'none';
+    };
+    const d = _periodicReportData;
+    if (!d) { fail('报告还没加载，请关闭弹窗稍后再试'); return; }
+
+    try {
+        const baby = App.babies.find(b => b.id === App.currentBaby);
+        const babyName = (d.baby && d.baby.name) || (baby && baby.name) || '宝宝';
+        const cur = d.current || {};
+        const delta = d.delta || {};
+        const periodLabel = d.period === 'month' ? '月报' : '周报';
+
+        const hasAny = (cur.feeding_count || cur.feeding_ml || cur.sleep_minutes ||
+                        cur.diaper_count || cur.early_items || cur.supplement_count ||
+                        cur.fever_count || d.milestone_count ||
+                        (d.daily || []).some(r => (r.feeding_ml || 0) > 0 || (r.sleep_minutes || 0) > 0));
+        const isEmpty = !hasAny;
+
+        const W = 750;
+        const isDark = document.documentElement.getAttribute('data-theme') === 'dark';
+        const ink = '#2d3436';
+        const sub = '#636e72';
+        const faint = '#b2bec3';
+        const accent = '#e85a8f';
+        const milkColor = isDark ? '#E8A08A' : '#C2451D';
+        const sleepColor = isDark ? '#9C8CC9' : '#5B4B8A';
+        const FONT = '"PingFang SC", "Microsoft YaHei", sans-serif';
+
+        const rows = (d.daily || []).filter(Boolean);
+        const hasTrend = rows.some(r => (r.feeding_ml || 0) > 0 || (r.sleep_minutes || 0) > 0);
+
+        // 先算版式，再建画布：高度跟着内容走
+        const gridTop = 210;
+        const rowH = 112;
+        const cells = isEmpty ? [] : [
+            { label: '喂奶', value: cur.feeding_count || 0, unit: '次', delta: 'feeding_count' },
+            { label: '奶量', value: cur.feeding_ml || 0, unit: 'ml', delta: 'feeding_ml', pct: true },
+            { label: '睡眠', value: Math.round((cur.sleep_minutes || 0) / 6) / 10, unit: '小时',
+              delta: 'sleep_minutes', fmt: v => `${Math.round(v / 6) / 10}h` },
+            { label: '换尿布', value: cur.diaper_count || 0, unit: '次', delta: 'diaper_count' },
+            { label: '早教', value: cur.early_items || 0, unit: '项', delta: 'early_items' },
+            { label: '补剂', value: cur.supplement_count || 0, unit: '次', delta: 'supplement_count' },
+            { label: '发热', value: cur.fever_count || 0, unit: '次', delta: 'fever_count' },
+            { label: '里程碑', value: d.milestone_count || 0, unit: '个', delta: null }];
+        // 每项环比文案：null 键 = 没有可比的口径（里程碑），写破折号而不是 0%
+        const deltaText = (cell) => {
+            if (!cell.delta) return '—';
+            const v = delta[cell.delta];
+            if (v === null || v === undefined) return '上期无数据';
+            if (v === 0) return '与上期持平';
+            const sign = v > 0 ? '+' : '';
+            return `较上期 ${sign}${cell.fmt ? cell.fmt(v) : v}${cell.pct ? '%' : ''}`;
+        };
+
+        const gridBottom = isEmpty ? 300 : gridTop + rowH * 2 - 40;
+        const trendTitleY = gridBottom + 56;
+        const plotTop = trendTitleY + 58;
+        const plotH = rows.length > 14 ? 340 : 300;
+        const plotBottom = hasTrend ? plotTop + plotH + 40 : trendTitleY + 50;
+        // 空周期只留一块占位，不跟着趋势图高度走（否则底部一大片空白，像图没加载完）
+        const H = isEmpty ? 620 : Math.round(plotBottom + 118);
+
+        const canvas = document.createElement('canvas');
+        canvas.width = W; canvas.height = H;
+        const ctx = canvas.getContext('2d');
+
+        // 背景与卡片（与「成长卡片」同一套视觉：渐变底 + 白卡）
+        const bgGrad = ctx.createLinearGradient(0, 0, W, H);
+        bgGrad.addColorStop(0, '#ff9a9e');
+        bgGrad.addColorStop(0.5, '#fad0c4');
+        bgGrad.addColorStop(1, '#a18cd1');
+        ctx.fillStyle = bgGrad;
+        ctx.fillRect(0, 0, W, H);
+        ctx.fillStyle = 'rgba(255, 255, 255, 0.95)';
+        roundRect(ctx, 30, 30, W - 60, H - 60, 20);
+        ctx.fill();
+
+        // 标题区
+        ctx.textAlign = 'center';
+        ctx.fillStyle = ink;
+        ctx.font = `bold 34px ${FONT}`;
+        ctx.fillText(tt(`${babyName}的${periodLabel}`), W / 2, 108);
+        ctx.font = `16px ${FONT}`;
+        ctx.fillStyle = sub;
+        ctx.fillText(tt(`${d.start_date} ~ ${d.end_date}（共 ${d.days} 天）`), W / 2, 142);
+        ctx.strokeStyle = '#eee';
+        ctx.lineWidth = 1;
+        ctx.beginPath(); ctx.moveTo(60, 168); ctx.lineTo(W - 60, 168); ctx.stroke();
+
+        // 千分位：10010 ml 读起来费劲，10,010 一眼能看出量级
+        const grp = (v) => String(v).replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+
+        if (isEmpty) {
+            // 空数据占位版：不画全零图冒充「都很少」（铁律：无数据别编结论）
+            ctx.fillStyle = sub;
+            ctx.font = `20px ${FONT}`;
+            ctx.textAlign = 'center';
+            ctx.fillText(tt('这个周期还没有记录'), W / 2, 372);
+            ctx.font = `15px ${FONT}`;
+            ctx.fillStyle = faint;
+            ctx.fillText(tt('记录喂奶、睡眠、换尿布后，这里会生成一份看得懂的报告'), W / 2, 412);
+        } else {
+            // 指标网格 2 行 × 4 列。x 必须按 i % 4 归位——
+            // 直接用 i 会让第二行从 x≈770 起画，整行落在 750 宽的画布外（真机上就是「第二行凭空消失」）。
+            const colW = (W - 120) / 4;
+            cells.forEach((cell, i) => {
+                const cx = 60 + colW * (i % 4) + colW / 2;
+                const cy = gridTop + Math.floor(i / 4) * rowH + 30;
+                const vText = grp(cell.value);
+                ctx.textAlign = 'center';
+                ctx.font = `13px ${FONT}`;
+                ctx.fillStyle = sub;
+                ctx.fillText(cell.label, cx, cy);
+
+                // 数值 + 单位画成一组：两段宽度各自按自己的字号量，整组水平居中。
+                // 之前按「数值宽度」去顶单位，数字越宽偏得越多，10010 的 ml 直接压到隔壁卡上。
+                ctx.font = `bold 30px ${FONT}`;
+                const vW = ctx.measureText(vText).width;
+                ctx.font = `12px ${FONT}`;
+                const uW = ctx.measureText(cell.unit).width;
+                const gap = 6;
+                const startX = cx - (vW + gap + uW) / 2;
+                ctx.textAlign = 'left';
+                ctx.fillStyle = accent;
+                ctx.font = `bold 30px ${FONT}`;
+                ctx.fillText(vText, startX, cy + 42);
+                ctx.font = `12px ${FONT}`;
+                ctx.fillStyle = sub;
+                ctx.fillText(cell.unit, startX + vW + gap, cy + 42);
+
+                ctx.textAlign = 'center';
+                ctx.font = `11px ${FONT}`;
+                ctx.fillStyle = faint;
+                ctx.fillText(deltaText(cell), cx, cy + 68);
+            });
+
+            // 逐日趋势（奶量 + 睡眠双序列，逻辑与页面上的 renderPeriodicTrend 同口径）
+            ctx.fillStyle = ink;
+            ctx.font = `bold 18px ${FONT}`;
+            ctx.textAlign = 'center';
+            ctx.fillText(tt('每日趋势（柱高：奶量 ml / 睡眠小时）'), W / 2, trendTitleY);
+            if (hasTrend) {
+                // padR 要留够「10.2h」这种最宽标签，否则右轴刻度会溢出白卡压到渐变底上
+                const padL = 74, padR = 104;
+                const plotW = W - padL - padR;
+                const maxMilk = Math.max(1, ...rows.map(r => r.feeding_ml || 0));
+                const maxSleep = Math.max(1, ...rows.map(r => r.sleep_minutes || 0));
+                // 图例放在标题下方的独立一行，不压第一根网格线
+                ctx.textAlign = 'left';
+                ctx.font = `12px ${FONT}`;
+                ctx.fillStyle = milkColor;
+                ctx.fillRect(padL, trendTitleY + 16, 10, 10);
+                ctx.fillStyle = sub;
+                ctx.fillText(tt('奶量 ml'), padL + 16, trendTitleY + 26);
+                ctx.fillStyle = sleepColor;
+                ctx.fillRect(padL + 96, trendTitleY + 16, 10, 10);
+                ctx.fillStyle = sub;
+                ctx.fillText(tt('睡眠 小时'), padL + 112, trendTitleY + 26);
+
+                ctx.strokeStyle = '#eee';
+                ctx.font = `10px ${FONT}`;
+                for (let i = 0; i <= 2; i++) {
+                    const y = plotTop + plotH * i / 2;
+                    ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(W - padR, y); ctx.stroke();
+                    ctx.fillStyle = sub;
+                    ctx.textAlign = 'right';
+                    ctx.fillText(grp(Math.round(maxMilk * (2 - i) / 2)), padL - 8, y + 3);
+                    ctx.textAlign = 'left';
+                    ctx.fillText((maxSleep * (2 - i) / 2 / 60).toFixed(1) + 'h', W - padR + 8, y + 3);
+                }
+                const n = rows.length;
+                const slot = plotW / n;
+                const barW = Math.max(2, Math.min(16, slot / 3));
+                rows.forEach((r, i) => {
+                    const x0 = padL + slot * i + slot / 2;
+                    const mh = Math.max(0, (r.feeding_ml || 0) / maxMilk) * plotH;
+                    ctx.fillStyle = milkColor;
+                    ctx.fillRect(x0 - barW - 1, plotTop + plotH - mh, barW, mh);
+                    const sh = Math.max(0, (r.sleep_minutes || 0) / maxSleep) * plotH;
+                    ctx.fillStyle = sleepColor;
+                    ctx.fillRect(x0 + 1, plotTop + plotH - sh, barW, sh);
+                    if (n <= 10 || i % Math.ceil(n / 8) === 0) {
+                        ctx.fillStyle = sub;
+                        ctx.textAlign = 'center';
+                        ctx.font = `10px ${FONT}`;
+                        ctx.fillText(String(r.date || '').slice(5), x0, plotTop + plotH + 18);
+                    }
+                });
+            } else {
+                ctx.font = `15px ${FONT}`;
+                ctx.fillStyle = faint;
+                ctx.textAlign = 'center';
+                ctx.fillText(tt('（暂无逐日数据）'), W / 2, trendTitleY + 40);
+            }
+        }
+
+        // 底部：品牌 + 生成日期
+        ctx.textAlign = 'center';
+        ctx.fillStyle = faint;
+        ctx.font = `13px ${FONT}`;
+        ctx.fillText(tt('育儿宝 · 数据保存在你自己的 NAS'), W / 2, H - 66);
+        ctx.font = `12px ${FONT}`;
+        ctx.fillText(tt(`生成于 ${getToday()}`), W / 2, H - 42);
+
+        // canvas → dataURL 塞进 <img>（img 才能长按保存；canvas 上长按无菜单）
+        img.src = canvas.toDataURL('image/png');
+        img.style.display = '';
+        tip.style.display = 'none';
+    } catch (err) {
+        console.error('[reportShare] 生成失败', err);
+        fail('生成失败：' + (err && err.message ? err.message : '未知错误'));
+    }
+}
+
+function downloadReportCard() {
+    const img = document.getElementById('reportShareImg');
+    if (!img || !img.src || img.style.display === 'none') {
+        showToast.warning('还没有生成图片');
+        return;
+    }
+    const period = _periodicPeriod === 'month' ? '月报' : '周报';
+    const link = document.createElement('a');
+    link.download = `育儿宝_${period}_${getToday()}.png`;
+    link.href = img.src;
+    link.click();
+    showToast('图片已保存');
 }
 
 // ==================== 入站 Webhook Token ====================

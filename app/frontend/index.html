@@ -8,7 +8,9 @@
     <!-- 关键内联兜底样式：即使外部 main.css 因路径/前缀/打包问题未能加载，也强制隐藏非激活页面与弹窗，避免出现"纯文本堆叠、无法点击" -->
     <style>
       html,body{margin:0;background:var(--bg-color);color:var(--text-primary);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif;line-height:1.6}
-      #app{display:flex;flex-direction:column;min-height:100vh}
+      #app{display:flex;flex-direction:column;height:100vh}
+      .app-sidebar{display:none}
+      .app-main{flex:1;min-height:0;display:flex;flex-direction:column}
       .page:not(.active){display:none!important}
       .modal-overlay:not(.show){display:none!important}
       .app-nav{position:fixed;bottom:0;left:0;right:0;z-index:1000;background:var(--card-bg);border-top:1px solid var(--border-color)}
@@ -22,7 +24,8 @@
       .nav-groups{display:flex;height:56px;border-top:1px solid #F0E4DC}
       .nav-tab{flex:1;border:none;background:transparent;color:var(--text-light);font-size:11px;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:2px}
       .nav-tab.active{color:var(--primary-strong-text);font-weight:600}
-      .app-header{display:flex;align-items:center;justify-content:space-between;height:56px;padding:0 16px;background:linear-gradient(135deg,#FFAD7A,#FF86A1);color:#fff}
+      .app-header{display:flex;align-items:center;justify-content:space-between;height:56px;padding:0 16px;background:var(--card-bg);color:var(--text-primary);border-bottom:1px solid var(--border-color)}
+      .app-crumbs{display:none}
     .record-page-header{display:flex;align-items:center;justify-content:space-between;padding:16px 16px 8px}
     .record-header-actions{display:flex;gap:8px}
     .record-stats-bar{display:flex;gap:8px;padding:0 16px 12px;flex-wrap:wrap}
@@ -35,12 +38,12 @@
     .skin-btn.active{background:#FF86A1;color:#fff;border-color:#FF86A1}
     </style>
         <!-- 网页/手机端图标：收藏、主屏、微信内打开。文件都在 images/ 下 -->
-    <link rel="icon" href="images/favicon.ico" sizes="any">
-    <link rel="icon" type="image/png" sizes="32x32" href="images/favicon-32.png">
-    <link rel="icon" type="image/png" sizes="48x48" href="images/favicon-48.png">
-    <link rel="icon" type="image/svg+xml" href="images/icon.svg">
-    <link rel="apple-touch-icon" sizes="180x180" href="images/apple-touch-icon.png">
-    <link rel="apple-touch-icon" sizes="192x192" href="images/icon-192.png">
+    <link rel="icon" href="/app/babycare-fpk/images/favicon.ico?v=0.0.18" sizes="any">
+    <link rel="icon" type="image/png" sizes="32x32" href="/app/babycare-fpk/images/favicon-32.png?v=0.0.18">
+    <link rel="icon" type="image/png" sizes="48x48" href="/app/babycare-fpk/images/favicon-48.png?v=0.0.18">
+    <link rel="icon" type="image/svg+xml" href="/app/babycare-fpk/images/icon.svg?v=0.0.18">
+    <link rel="apple-touch-icon" sizes="180x180" href="/app/babycare-fpk/images/apple-touch-icon.png?v=0.0.18">
+    <link rel="apple-touch-icon" sizes="192x192" href="/app/babycare-fpk/images/icon-192.png?v=0.0.18">
     <meta name="theme-color" content="#FFAD7A">
     <meta name="apple-mobile-web-app-capable" content="yes">
     <meta name="apple-mobile-web-app-title" content="育儿宝">
@@ -56,7 +59,30 @@
             } catch (e) { /* 隐私模式下 localStorage 可能不可用，忽略即可 */ }
         })();
     </script>
-<link rel="stylesheet" href="/app/babycare-fpk/css/main.css">
+    <script>
+        // 平板识别：不能只看视口宽度——横屏平板 / 高分辨率平板 CSS 宽度常到 1180~1366，
+        // 纯宽度会掉进桌面版式（和电脑一样、没放大）。触控主指针或平板 UA 时提前打标，
+        // 交给 shell.css 统一套用平板版式（图标侧栏 + 3 列快捷入口 + 2×2 概览）。
+        (function () {
+            try {
+                var ua = navigator.userAgent || '';
+                var touch = navigator.maxTouchPoints || 0;
+                var tabletUA = /iPad/i.test(ua)
+                    || (/Macintosh/i.test(ua) && touch > 1)
+                    || (/Android/i.test(ua) && !/Mobile/i.test(ua))
+                    || /Tablet/i.test(ua);
+                var coarse = false;
+                try {
+                    coarse = !!(window.matchMedia && window.matchMedia('(pointer: coarse)').matches);
+                } catch (e) { coarse = false; }
+                var bigScreen = Math.min(screen.width || 0, screen.height || 0) >= 600;
+                if (tabletUA || (coarse && bigScreen)) document.documentElement.setAttribute('data-device', 'tablet');
+            } catch (e) { /* 识别失败保持默认宽度断点即可 */ }
+        })();
+    </script>
+<link rel="stylesheet" href="/app/babycare-fpk/css/main.css?v=0.0.18">
+    <!-- 外壳与首页的新版式（UI 重构第一步）：必须排在 main.css 之后 -->
+    <link rel="stylesheet" href="/app/babycare-fpk/css/shell.css?v=0.0.18">
     <script>
         // 网关前缀：优先从 URL 路径自动提取 /app/<应用名>，兜底为 /app/babycare-fpk
         (function() {
@@ -65,10 +91,27 @@
             window.GATEWAY_PREFIX = match ? match[1] : '/app/babycare-fpk';
         })();
     </script>
-<svg width="0" height="0" style="position:absolute" aria-hidden="true"><symbol id="icon-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5"/><circle cx="12" cy="7.7" r="1.05" fill="currentColor" stroke="none"/></symbol><symbol id="icon-home" viewBox="0 0 24 24"><path d="M3.6 11.4 12 4.2l8.4 7.2"/><path d="M5.8 10.2v8.8a1.8 1.8 0 0 0 1.8 1.8h8.8a1.8 1.8 0 0 0 1.8-1.8v-8.8"/><path d="M9.6 20.8v-5.2a.9.9 0 0 1 .9-.9h3a.9.9 0 0 1 .9.9v5.2"/></symbol><symbol id="icon-mascot" viewBox="0 0 24 24"><circle cx="12" cy="12.4" r="8.2" fill="currentColor" opacity=".12" stroke="none"/><circle cx="12" cy="12" r="6.6"/><path d="M8.7 11.2c.35-.7 1.15-.7 1.5 0"/><path d="M13.8 11.2c.35-.7 1.15-.7 1.5 0"/><path d="M10.1 13.8c.8 1 3 1 3.8 0"/><circle cx="7.9" cy="13.6" r="1.1" fill="currentColor" opacity=".28" stroke="none"/><circle cx="16.1" cy="13.6" r="1.1" fill="currentColor" opacity=".28" stroke="none"/></symbol><symbol id="icon-arrow-left" viewBox="0 0 24 24"><path d="M14.2 6.2 8 12l6.2 5.8"/></symbol><symbol id="icon-list" viewBox="0 0 24 24"><rect x="4.4" y="3.4" width="15.2" height="17.2" rx="2.8"/><path d="M8.4 9h7.2M8.4 12.5h7.2M8.4 16h4.6"/></symbol><symbol id="icon-chart" viewBox="0 0 24 24"><path d="M4.2 4.8v14.4a.8.8 0 0 0 .8.8h14.2"/><path d="M7 16.5c1.8-2.8 3-6.8 5.2-6.8 1.8 0 2.6 2.2 4.8 3.8"/><circle cx="12.2" cy="9.7" r="1.15" fill="currentColor" stroke="none"/></symbol><symbol id="icon-book-open" viewBox="0 0 24 24"><path d="M12 6.8C10.5 5.5 8 5.1 4.2 5.6v12.2c3.8-.5 6.3-.1 7.8 1.2 1.5-1.3 4-1.7 7.8-1.2V5.6C16 5.1 13.5 5.5 12 6.8z"/><path d="M12 6.8v12.2"/></symbol><symbol id="icon-gear" viewBox="0 0 24 24"><path d="M9.7 3.6h4.6l.4 1.9c.5.2 1 .5 1.4.8l1.9-.6 2.3 4-1.4 1.3c.1.5.1 1.1 0 1.6l1.4 1.3-2.3 4-1.9-.6c-.4.3-.9.6-1.4.8l-.4 1.9H9.7l-.4-1.9a6.4 6.4 0 0 1-1.4-.8l-1.9.6-2.3-4 1.4-1.3a6.5 6.5 0 0 1 0-1.6L3.7 9.7l2.3-4 1.9.6c.4-.3.9-.6 1.4-.8z"/><circle cx="12" cy="12" r="2.6"/></symbol><symbol id="icon-heart" viewBox="0 0 24 24"><path d="M12 20.2s-7.4-4.3-8.8-8.3C2.2 9 3.4 5.8 6.4 5.2c2-.4 4 .5 5.6 2.2 1.6-1.7 3.6-2.6 5.6-2.2 3 .6 4.2 3.8 3.2 6.7-1.4 4-8.8 8.3-8.8 8.3z"/></symbol><symbol id="icon-baby" viewBox="0 0 24 24"><circle cx="12" cy="8.2" r="4"/><path d="M5.8 20.5c.55-3.4 2.95-5.6 6.2-5.6s5.65 2.2 6.2 5.6"/><path d="M9.8 8.2c.28.38 1.05.38 1.32 0M12.88 8.2c.28.38 1.05.38 1.32 0"/><path d="M10.4 10.3c.7.7 2.5.7 3.2 0"/></symbol><symbol id="icon-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.3"/><path d="M12 7.6V12l3.1 2"/></symbol><symbol id="icon-hourglass" viewBox="0 0 24 24"><path d="M6.8 3.4h10.4M6.8 20.6h10.4"/><path d="M8 3.4v2.9c0 1.5 1.1 2.4 2.5 3.3.7.5 1.5 1.1 1.5 2.4s-.8 1.9-1.5 2.4C9.1 15.3 8 16.2 8 17.7v2.9"/><path d="M16 3.4v2.9c0 1.5-1.1 2.4-2.5 3.3-.7.5-1.5 1.1-1.5 2.4s.8 1.9 1.5 2.4c1.4.9 2.5 1.8 2.5 3.3v2.9"/></symbol><symbol id="icon-clipboard" viewBox="0 0 24 24"><rect x="5" y="4.6" width="14" height="16" rx="2.6"/><path d="M9 3.4h6a1.2 1.2 0 0 1 1.2 1.2v1.6A1.2 1.2 0 0 1 15 7.4H9a1.2 1.2 0 0 1-1.2-1.2V4.6A1.2 1.2 0 0 1 9 3.4z"/><path d="M9 12h6M9 15.5h4"/></symbol><symbol id="icon-moon" viewBox="0 0 24 24"><path d="M19.6 14.1A7.9 7.9 0 0 1 9.9 4.4 7.6 7.6 0 1 0 19.6 14.1z"/></symbol><symbol id="icon-thermometer" viewBox="0 0 24 24"><path d="M14 14.3V5.4a2 2 0 1 0-4 0v8.9a3.85 3.85 0 1 0 4 0z"/><path d="M12 10.2v5.2"/></symbol><symbol id="icon-pill" viewBox="0 0 24 24"><rect x="3.2" y="8.7" width="17.6" height="6.6" rx="3.3"/><path d="M12 8.7v6.6"/></symbol><symbol id="icon-activity" viewBox="0 0 24 24"><path d="M3.4 12.6h3.3l2.2 5.4 3.8-10.8 2.1 5.4H20.6"/></symbol><symbol id="icon-syringe" viewBox="0 0 24 24"><path d="M15.2 4.8 19.2 8.8"/><path d="m16.9 3.4 3.7 3.7-1.7 1.7-3.7-3.7z"/><path d="m14.2 7.5-7.1 7.1"/><path d="m4.6 19.4 3.1-1"/><path d="m8.3 11.3 1.7 1.7M10.4 13.4l1.7 1.7"/></symbol><symbol id="icon-shield" viewBox="0 0 24 24"><path d="M12 3.4 19.1 6v5.7c0 4.35-2.85 7.55-7.1 8.9-4.25-1.35-7.1-4.55-7.1-8.9V6z"/></symbol><symbol id="icon-tag" viewBox="0 0 24 24"><path d="M3.7 12.4 11.4 4.7a2 2 0 0 1 1.4-.6h5.7a2 2 0 0 1 2 2v5.7c0 .5-.2 1-.6 1.4l-7.7 7.7a2 2 0 0 1-2.8 0l-5.9-5.9a2 2 0 0 1 0-2.8z"/><circle cx="15.7" cy="8.3" r="1.25"/></symbol><symbol id="icon-bell" viewBox="0 0 24 24"><path d="M6.4 16V10.4a5.6 5.6 0 0 1 11.2 0V16l1.8 2.3H4.6z"/><path d="M10 20.3a2.2 2.2 0 0 0 4 0"/></symbol><symbol id="icon-book" viewBox="0 0 24 24"><path d="M5 4.6A1.6 1.6 0 0 1 6.6 3H12v17.2H6.6A1.6 1.6 0 0 0 5 21.8z"/><path d="M19 4.6A1.6 1.6 0 0 0 17.4 3H12v17.2h5.4a1.6 1.6 0 0 1 1.6 1.6z"/></symbol><symbol id="icon-image" viewBox="0 0 24 24"><rect x="3.5" y="5" width="17" height="14" rx="2.6"/><circle cx="9" cy="10" r="1.5"/><path d="m5.2 16.6 4.3-4.3 3 3 3-3.5 3.3 3.8"/></symbol><symbol id="icon-bowl" viewBox="0 0 24 24"><path d="M4 11.2h16c0 4.4-3.6 7.9-8 7.9s-8-3.5-8-7.9z"/><path d="M9 8.6c0-1.2.7-2.1 1.3-2.9M12 8.2c0-1.5 1-2.5 1.5-3.5M15 8.6c0-1.2.7-2.1 1.3-2.9"/></symbol><symbol id="icon-rocket" viewBox="0 0 24 24"><path d="M12 3.2c2.9 2.3 4.7 6.3 4.7 9.9L12 17.4 7.3 13.1c0-3.6 1.8-7.6 4.7-9.9z"/><circle cx="12" cy="10.2" r="1.6"/><path d="M9.1 15.2 6.8 19.4l2.9-1.1M14.9 15.2l2.3 4.2-2.9-1.1"/><path d="M12 17.4v2.4"/></symbol><symbol id="icon-circle" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/></symbol><symbol id="icon-tooth" viewBox="0 0 24 24"><path d="M8.3 3.4C6.3 3.4 5.1 5.5 5.1 8c0 3.5 1 5.6 1.8 8.3.2.8.5 1.3 1.2 1.3H10c.7 0 .95-1.05 1.2-3.25.2-1.2.5-1.85 1-1.85s.8.65 1 1.85c.25 2.2.5 3.25 1.2 3.25h1.9c.7 0 1-.5 1.2-1.3.8-2.7 1.8-4.8 1.8-8.3 0-2.5-1.2-4.6-3.2-4.6-1.5 0-2.35 1.2-2.9 1.2S12 3.4 12 3.4s-1 0-1.75 0-1.4-1.2-1.95-1.2z"/></symbol><symbol id="icon-heart2" viewBox="0 0 24 24"><path d="M12 20.2s-7.4-4.3-8.8-8.3C2.2 9 3.4 5.8 6.4 5.2c2-.4 4 .5 5.6 2.2 1.6-1.7 3.6-2.6 5.6-2.2 3 .6 4.2 3.8 3.2 6.7-1.4 4-8.8 8.3-8.8 8.3z"/></symbol><symbol id="icon-hospital" viewBox="0 0 24 24"><rect x="5" y="4.5" width="14" height="16" rx="2.6"/><path d="M12 8.4v7.2M8.4 12h7.2"/></symbol><symbol id="icon-stethoscope" viewBox="0 0 24 24"><path d="M6 3.4v5a4 4 0 0 0 8 0v-5"/><path d="M4.2 3.4h2.6M13.2 3.4h2.6"/><path d="M10 13.4v1.6a4 4 0 0 0 8 0v-1.4"/><circle cx="18" cy="11.1" r="2"/></symbol><symbol id="icon-trophy" viewBox="0 0 24 24"><path d="M8 4.4h8v4.3a4 4 0 0 1-8 0z"/><path d="M8 5.6H5.3v1.7a3 3 0 0 0 3 3M16 5.6h2.7v1.7a3 3 0 0 1-3 3"/><path d="M12 12.7v3.6"/><path d="M8.8 20.6h6.4"/><path d="M10 20.6c0-1.1.9-2 2-2s2 .9 2 2"/></symbol><symbol id="icon-star" viewBox="0 0 24 24"><path d="M12 3.5c.4 0 .78.22.98.58l2.15 4.45 4.88.72c.76.11 1.06 1.05.5 1.6l-3.52 3.48.84 4.93c.13.75-.66 1.32-1.33.96L12 17.35l-4.38 2.87c-.67.36-1.46-.21-1.33-.96l.84-4.93-3.52-3.48c-.56-.55-.26-1.49.5-1.6l4.88-.72 2.15-4.45A1.1 1.1 0 0 1 12 3.5z"/></symbol><symbol id="icon-scale" viewBox="0 0 24 24"><path d="M4.5 20.2h15"/><path d="M6.8 20.2 8.4 7.8h7.2l1.6 12.4"/><path d="M9.4 13.2h5.2"/><circle cx="12" cy="5.6" r="1.7"/><path d="M12 7.3v.5"/></symbol><symbol id="icon-eye" viewBox="0 0 24 24"><path d="M2.5 12s3.8-6.6 9.5-6.6S21.5 12 21.5 12 17.7 18.6 12 18.6 2.5 12 2.5 12z"/><circle cx="12" cy="12" r="3"/></symbol><symbol id="icon-wave" viewBox="0 0 24 24"><path d="M3.2 12.5h3.1l2 5.2 3.7-10.4 2 6.3 2-3.4h4"/></symbol><symbol id="icon-compare" viewBox="0 0 24 24"><path d="M6 19.6v-7.2M12 19.6V6.4M18 19.6v-4.6"/></symbol><symbol id="icon-doc" viewBox="0 0 24 24"><path d="M6.5 3.4h7.1l4.5 4.5v12.2a1.5 1.5 0 0 1-1.5 1.5H6.5A1.5 1.5 0 0 1 5 20.1V4.9a1.5 1.5 0 0 1 1.5-1.5z"/><path d="M13.5 3.4v4.6h4.6"/><path d="M8.5 12.6h7M8.5 16h5"/></symbol><symbol id="icon-bar" viewBox="0 0 24 24"><path d="M4.5 20V4.5"/><path d="M4.5 20h15"/><rect x="7" y="11" width="3.4" height="6" rx="1.2"/><rect x="11.8" y="7" width="3.4" height="10" rx="1.2"/><rect x="16.6" y="13" width="3.4" height="4" rx="1.2"/></symbol><symbol id="icon-chef" viewBox="0 0 24 24"><path d="M7.4 14.6h9.2v2.3a2.3 2.3 0 0 1-2.3 2.3H9.7a2.3 2.3 0 0 1-2.3-2.3z"/><path d="M8.4 14.6c-1.9 0-3.4-1.4-3.4-3.2 0-1.5 1-2.7 2.4-3.1.1-2.1 1.9-3.7 4.1-3.7 1.9 0 3.5 1.2 4 3 .5-.3 1.1-.5 1.8-.5 1.9 0 3.4 1.5 3.4 3.3 0 1.8-1.5 3.2-3.4 3.2"/></symbol><symbol id="icon-game" viewBox="0 0 24 24"><rect x="3.5" y="7.4" width="17" height="10" rx="4"/><path d="M8.2 10.4v4M6.2 12.4h4"/><circle cx="15" cy="11.4" r="1" fill="currentColor" stroke="none"/><circle cx="17.5" cy="13.4" r="1" fill="currentColor" stroke="none"/></symbol><symbol id="icon-wrench" viewBox="0 0 24 24"><path d="M14.5 6.4a4.05 4.05 0 0 0-5.25 5.25l-5 5 3.1 3.1 5-5A4.05 4.05 0 0 0 17.6 9.5l-3 3-2.1-2.1z"/></symbol><symbol id="icon-robot" viewBox="0 0 24 24"><rect x="5.5" y="8.5" width="13" height="10" rx="3"/><circle cx="9.5" cy="13" r="1" fill="currentColor" stroke="none"/><circle cx="14.5" cy="13" r="1" fill="currentColor" stroke="none"/><path d="M12 4.8v3.7M9.1 6.4h5.8"/><path d="M8.6 18.5v1.6M15.4 18.5v1.6"/></symbol><symbol id="icon-bottle" viewBox="0 0 24 24"><path d="M10.3 2.6h3.4c.55 0 1 .45 1 1v1.6h-5.4V3.6c0-.55.45-1 1-1z"/><path d="M8.3 5.2h7.4"/><path d="M8.6 5.2c0 2.2-.4 3.2-1.2 5.2-.5 1.3-.4 2.2.2 3.5.8 1.7 1.2 3.2 1.2 5.2 0 1.3 1 2.3 2.3 2.3h2.6c1.3 0 2.3-1 2.3-2.3 0-2 .4-3.5 1.2-5.2.6-1.3.7-2.2.2-3.5-.8-2-1.2-3-1.2-5.2"/><path d="M10.3 10.5h3.4M10.3 14h3.4"/></symbol><symbol id="icon-diaper" viewBox="0 0 24 24"><path d="M4.2 7.5h15.6"/><path d="M5.5 7.5c.3 1.8 1.2 2.8 2.8 3.4 1.3.5 2.4 1.3 3.7 1.3s2.4-.8 3.7-1.3c1.6-.6 2.5-1.6 2.8-3.4"/><path d="M6.2 10.2c.2 3.8 1.8 7.2 5.8 9.8 4-2.6 5.6-6 5.8-9.8"/><path d="M9.2 15.4c1.8 1 3.8 1 5.6 0"/></symbol><symbol id="icon-pumping" viewBox="0 0 24 24"><path d="M9.8 2.6h4.4v2.2H9.8z"/><path d="M12 4.8v1.8"/><path d="M8.2 6.6h7.6"/><path d="M8.2 6.6v2.2c-1.2.6-2 1.8-2 3.2 0 1.5.9 2.8 2.2 3.3v5.2c0 1.1.9 2 2 2h3.2c1.1 0 2-.9 2-2v-5.2c1.3-.5 2.2-1.8 2.2-3.3 0-1.4-.8-2.6-2-3.2V6.6"/><path d="M10 15.2h4"/><path d="M9.5 3.7h5"/></symbol><symbol id="icon-text" viewBox="0 0 24 24"><path d="M5 6.5V5h14v1.5"/><path d="M12 5v14"/><path d="M8.5 19h7"/></symbol><symbol id="icon-search" viewBox="0 0 24 24"><circle cx="10.8" cy="10.8" r="6.3"/><path d="m15.4 15.4 4.2 4.2"/></symbol><symbol id="icon-care" viewBox="0 0 24 24"><path d="M12 3.4c3.2 3.9 5.6 6.9 5.6 9.7a5.6 5.6 0 1 1-11.2 0c0-2.8 2.4-5.8 5.6-9.7z"/><path d="M9.8 13.6c.2 1.6 1.2 2.6 2.8 2.8"/></symbol></svg>
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><symbol id="icon-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v5"/><circle cx="12" cy="7.7" r="1.05" fill="currentColor" stroke="none"/></symbol><symbol id="icon-home" viewBox="0 0 24 24"><path d="M3.6 11.4 12 4.2l8.4 7.2"/><path d="M5.8 10.2v8.8a1.8 1.8 0 0 0 1.8 1.8h8.8a1.8 1.8 0 0 0 1.8-1.8v-8.8"/><path d="M9.6 20.8v-5.2a.9.9 0 0 1 .9-.9h3a.9.9 0 0 1 .9.9v5.2"/></symbol><symbol id="icon-mascot" viewBox="0 0 24 24"><circle cx="12" cy="12.4" r="8.2" fill="currentColor" opacity=".12" stroke="none"/><circle cx="12" cy="12" r="6.6"/><path d="M8.7 11.2c.35-.7 1.15-.7 1.5 0"/><path d="M13.8 11.2c.35-.7 1.15-.7 1.5 0"/><path d="M10.1 13.8c.8 1 3 1 3.8 0"/><circle cx="7.9" cy="13.6" r="1.1" fill="currentColor" opacity=".28" stroke="none"/><circle cx="16.1" cy="13.6" r="1.1" fill="currentColor" opacity=".28" stroke="none"/></symbol><symbol id="icon-arrow-left" viewBox="0 0 24 24"><path d="M14.2 6.2 8 12l6.2 5.8"/></symbol><symbol id="icon-list" viewBox="0 0 24 24"><rect x="4.4" y="3.4" width="15.2" height="17.2" rx="2.8"/><path d="M8.4 9h7.2M8.4 12.5h7.2M8.4 16h4.6"/></symbol><symbol id="icon-chart" viewBox="0 0 24 24"><path d="M4.2 4.8v14.4a.8.8 0 0 0 .8.8h14.2"/><path d="M7 16.5c1.8-2.8 3-6.8 5.2-6.8 1.8 0 2.6 2.2 4.8 3.8"/><circle cx="12.2" cy="9.7" r="1.15" fill="currentColor" stroke="none"/></symbol><symbol id="icon-book-open" viewBox="0 0 24 24"><path d="M12 6.8C10.5 5.5 8 5.1 4.2 5.6v12.2c3.8-.5 6.3-.1 7.8 1.2 1.5-1.3 4-1.7 7.8-1.2V5.6C16 5.1 13.5 5.5 12 6.8z"/><path d="M12 6.8v12.2"/></symbol><symbol id="icon-gear" viewBox="0 0 24 24"><path d="M9.7 3.6h4.6l.4 1.9c.5.2 1 .5 1.4.8l1.9-.6 2.3 4-1.4 1.3c.1.5.1 1.1 0 1.6l1.4 1.3-2.3 4-1.9-.6c-.4.3-.9.6-1.4.8l-.4 1.9H9.7l-.4-1.9a6.4 6.4 0 0 1-1.4-.8l-1.9.6-2.3-4 1.4-1.3a6.5 6.5 0 0 1 0-1.6L3.7 9.7l2.3-4 1.9.6c.4-.3.9-.6 1.4-.8z"/><circle cx="12" cy="12" r="2.6"/></symbol><symbol id="icon-heart" viewBox="0 0 24 24"><path d="M12 20.2s-7.4-4.3-8.8-8.3C2.2 9 3.4 5.8 6.4 5.2c2-.4 4 .5 5.6 2.2 1.6-1.7 3.6-2.6 5.6-2.2 3 .6 4.2 3.8 3.2 6.7-1.4 4-8.8 8.3-8.8 8.3z"/></symbol><symbol id="icon-baby" viewBox="0 0 24 24"><circle cx="12" cy="8.2" r="4"/><path d="M5.8 20.5c.55-3.4 2.95-5.6 6.2-5.6s5.65 2.2 6.2 5.6"/><path d="M9.8 8.2c.28.38 1.05.38 1.32 0M12.88 8.2c.28.38 1.05.38 1.32 0"/><path d="M10.4 10.3c.7.7 2.5.7 3.2 0"/></symbol><symbol id="icon-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8.3"/><path d="M12 7.6V12l3.1 2"/></symbol><symbol id="icon-hourglass" viewBox="0 0 24 24"><path d="M6.8 3.4h10.4M6.8 20.6h10.4"/><path d="M8 3.4v2.9c0 1.5 1.1 2.4 2.5 3.3.7.5 1.5 1.1 1.5 2.4s-.8 1.9-1.5 2.4C9.1 15.3 8 16.2 8 17.7v2.9"/><path d="M16 3.4v2.9c0 1.5-1.1 2.4-2.5 3.3-.7.5-1.5 1.1-1.5 2.4s.8 1.9 1.5 2.4c1.4.9 2.5 1.8 2.5 3.3v2.9"/></symbol><symbol id="icon-clipboard" viewBox="0 0 24 24"><rect x="5" y="4.6" width="14" height="16" rx="2.6"/><path d="M9 3.4h6a1.2 1.2 0 0 1 1.2 1.2v1.6A1.2 1.2 0 0 1 15 7.4H9a1.2 1.2 0 0 1-1.2-1.2V4.6A1.2 1.2 0 0 1 9 3.4z"/><path d="M9 12h6M9 15.5h4"/></symbol><symbol id="icon-moon" viewBox="0 0 24 24"><path d="M19.6 14.1A7.9 7.9 0 0 1 9.9 4.4 7.6 7.6 0 1 0 19.6 14.1z"/></symbol><symbol id="icon-thermometer" viewBox="0 0 24 24"><path d="M14 14.3V5.4a2 2 0 1 0-4 0v8.9a3.85 3.85 0 1 0 4 0z"/><path d="M12 10.2v5.2"/></symbol><symbol id="icon-pill" viewBox="0 0 24 24"><rect x="3.2" y="8.7" width="17.6" height="6.6" rx="3.3"/><path d="M12 8.7v6.6"/></symbol><symbol id="icon-activity" viewBox="0 0 24 24"><path d="M3.4 12.6h3.3l2.2 5.4 3.8-10.8 2.1 5.4H20.6"/></symbol><symbol id="icon-syringe" viewBox="0 0 24 24"><path d="M15.2 4.8 19.2 8.8"/><path d="m16.9 3.4 3.7 3.7-1.7 1.7-3.7-3.7z"/><path d="m14.2 7.5-7.1 7.1"/><path d="m4.6 19.4 3.1-1"/><path d="m8.3 11.3 1.7 1.7M10.4 13.4l1.7 1.7"/></symbol><symbol id="icon-shield" viewBox="0 0 24 24"><path d="M12 3.4 19.1 6v5.7c0 4.35-2.85 7.55-7.1 8.9-4.25-1.35-7.1-4.55-7.1-8.9V6z"/></symbol><symbol id="icon-tag" viewBox="0 0 24 24"><path d="M3.7 12.4 11.4 4.7a2 2 0 0 1 1.4-.6h5.7a2 2 0 0 1 2 2v5.7c0 .5-.2 1-.6 1.4l-7.7 7.7a2 2 0 0 1-2.8 0l-5.9-5.9a2 2 0 0 1 0-2.8z"/><circle cx="15.7" cy="8.3" r="1.25"/></symbol><symbol id="icon-bell" viewBox="0 0 24 24"><path d="M6.4 16V10.4a5.6 5.6 0 0 1 11.2 0V16l1.8 2.3H4.6z"/><path d="M10 20.3a2.2 2.2 0 0 0 4 0"/></symbol><symbol id="icon-book" viewBox="0 0 24 24"><path d="M5 4.6A1.6 1.6 0 0 1 6.6 3H12v17.2H6.6A1.6 1.6 0 0 0 5 21.8z"/><path d="M19 4.6A1.6 1.6 0 0 0 17.4 3H12v17.2h5.4a1.6 1.6 0 0 1 1.6 1.6z"/></symbol><symbol id="icon-image" viewBox="0 0 24 24"><rect x="3.5" y="5" width="17" height="14" rx="2.6"/><circle cx="9" cy="10" r="1.5"/><path d="m5.2 16.6 4.3-4.3 3 3 3-3.5 3.3 3.8"/></symbol><symbol id="icon-bowl" viewBox="0 0 24 24"><path d="M4 11.2h16c0 4.4-3.6 7.9-8 7.9s-8-3.5-8-7.9z"/><path d="M9 8.6c0-1.2.7-2.1 1.3-2.9M12 8.2c0-1.5 1-2.5 1.5-3.5M15 8.6c0-1.2.7-2.1 1.3-2.9"/></symbol><symbol id="icon-rocket" viewBox="0 0 24 24"><path d="M12 3.2c2.9 2.3 4.7 6.3 4.7 9.9L12 17.4 7.3 13.1c0-3.6 1.8-7.6 4.7-9.9z"/><circle cx="12" cy="10.2" r="1.6"/><path d="M9.1 15.2 6.8 19.4l2.9-1.1M14.9 15.2l2.3 4.2-2.9-1.1"/><path d="M12 17.4v2.4"/></symbol><symbol id="icon-circle" viewBox="0 0 24 24"><circle cx="12" cy="12" r="8"/></symbol><symbol id="icon-tooth" viewBox="0 0 24 24"><path d="M8.3 3.4C6.3 3.4 5.1 5.5 5.1 8c0 3.5 1 5.6 1.8 8.3.2.8.5 1.3 1.2 1.3H10c.7 0 .95-1.05 1.2-3.25.2-1.2.5-1.85 1-1.85s.8.65 1 1.85c.25 2.2.5 3.25 1.2 3.25h1.9c.7 0 1-.5 1.2-1.3.8-2.7 1.8-4.8 1.8-8.3 0-2.5-1.2-4.6-3.2-4.6-1.5 0-2.35 1.2-2.9 1.2S12 3.4 12 3.4s-1 0-1.75 0-1.4-1.2-1.95-1.2z"/></symbol><symbol id="icon-heart2" viewBox="0 0 24 24"><path d="M12 20.2s-7.4-4.3-8.8-8.3C2.2 9 3.4 5.8 6.4 5.2c2-.4 4 .5 5.6 2.2 1.6-1.7 3.6-2.6 5.6-2.2 3 .6 4.2 3.8 3.2 6.7-1.4 4-8.8 8.3-8.8 8.3z"/></symbol><symbol id="icon-hospital" viewBox="0 0 24 24"><rect x="5" y="4.5" width="14" height="16" rx="2.6"/><path d="M12 8.4v7.2M8.4 12h7.2"/></symbol><symbol id="icon-stethoscope" viewBox="0 0 24 24"><path d="M6 3.4v5a4 4 0 0 0 8 0v-5"/><path d="M4.2 3.4h2.6M13.2 3.4h2.6"/><path d="M10 13.4v1.6a4 4 0 0 0 8 0v-1.4"/><circle cx="18" cy="11.1" r="2"/></symbol><symbol id="icon-trophy" viewBox="0 0 24 24"><path d="M8 4.4h8v4.3a4 4 0 0 1-8 0z"/><path d="M8 5.6H5.3v1.7a3 3 0 0 0 3 3M16 5.6h2.7v1.7a3 3 0 0 1-3 3"/><path d="M12 12.7v3.6"/><path d="M8.8 20.6h6.4"/><path d="M10 20.6c0-1.1.9-2 2-2s2 .9 2 2"/></symbol><symbol id="icon-star" viewBox="0 0 24 24"><path d="M12 3.5c.4 0 .78.22.98.58l2.15 4.45 4.88.72c.76.11 1.06 1.05.5 1.6l-3.52 3.48.84 4.93c.13.75-.66 1.32-1.33.96L12 17.35l-4.38 2.87c-.67.36-1.46-.21-1.33-.96l.84-4.93-3.52-3.48c-.56-.55-.26-1.49.5-1.6l4.88-.72 2.15-4.45A1.1 1.1 0 0 1 12 3.5z"/></symbol><symbol id="icon-scale" viewBox="0 0 24 24"><path d="M4.5 20.2h15"/><path d="M6.8 20.2 8.4 7.8h7.2l1.6 12.4"/><path d="M9.4 13.2h5.2"/><circle cx="12" cy="5.6" r="1.7"/><path d="M12 7.3v.5"/></symbol><symbol id="icon-eye" viewBox="0 0 24 24"><path d="M2.5 12s3.8-6.6 9.5-6.6S21.5 12 21.5 12 17.7 18.6 12 18.6 2.5 12 2.5 12z"/><circle cx="12" cy="12" r="3"/></symbol><symbol id="icon-wave" viewBox="0 0 24 24"><path d="M3.2 12.5h3.1l2 5.2 3.7-10.4 2 6.3 2-3.4h4"/></symbol><symbol id="icon-compare" viewBox="0 0 24 24"><path d="M6 19.6v-7.2M12 19.6V6.4M18 19.6v-4.6"/></symbol><symbol id="icon-doc" viewBox="0 0 24 24"><path d="M6.5 3.4h7.1l4.5 4.5v12.2a1.5 1.5 0 0 1-1.5 1.5H6.5A1.5 1.5 0 0 1 5 20.1V4.9a1.5 1.5 0 0 1 1.5-1.5z"/><path d="M13.5 3.4v4.6h4.6"/><path d="M8.5 12.6h7M8.5 16h5"/></symbol><symbol id="icon-bar" viewBox="0 0 24 24"><path d="M4.5 20V4.5"/><path d="M4.5 20h15"/><rect x="7" y="11" width="3.4" height="6" rx="1.2"/><rect x="11.8" y="7" width="3.4" height="10" rx="1.2"/><rect x="16.6" y="13" width="3.4" height="4" rx="1.2"/></symbol><symbol id="icon-chef" viewBox="0 0 24 24"><path d="M7.4 14.6h9.2v2.3a2.3 2.3 0 0 1-2.3 2.3H9.7a2.3 2.3 0 0 1-2.3-2.3z"/><path d="M8.4 14.6c-1.9 0-3.4-1.4-3.4-3.2 0-1.5 1-2.7 2.4-3.1.1-2.1 1.9-3.7 4.1-3.7 1.9 0 3.5 1.2 4 3 .5-.3 1.1-.5 1.8-.5 1.9 0 3.4 1.5 3.4 3.3 0 1.8-1.5 3.2-3.4 3.2"/></symbol><symbol id="icon-game" viewBox="0 0 24 24"><rect x="3.5" y="7.4" width="17" height="10" rx="4"/><path d="M8.2 10.4v4M6.2 12.4h4"/><circle cx="15" cy="11.4" r="1" fill="currentColor" stroke="none"/><circle cx="17.5" cy="13.4" r="1" fill="currentColor" stroke="none"/></symbol><symbol id="icon-wrench" viewBox="0 0 24 24"><path d="M14.5 6.4a4.05 4.05 0 0 0-5.25 5.25l-5 5 3.1 3.1 5-5A4.05 4.05 0 0 0 17.6 9.5l-3 3-2.1-2.1z"/></symbol><symbol id="icon-robot" viewBox="0 0 24 24"><rect x="5.5" y="8.5" width="13" height="10" rx="3"/><circle cx="9.5" cy="13" r="1" fill="currentColor" stroke="none"/><circle cx="14.5" cy="13" r="1" fill="currentColor" stroke="none"/><path d="M12 4.8v3.7M9.1 6.4h5.8"/><path d="M8.6 18.5v1.6M15.4 18.5v1.6"/></symbol><symbol id="icon-bottle" viewBox="0 0 24 24"><path d="M10.3 2.6h3.4c.55 0 1 .45 1 1v1.6h-5.4V3.6c0-.55.45-1 1-1z"/><path d="M8.3 5.2h7.4"/><path d="M8.6 5.2c0 2.2-.4 3.2-1.2 5.2-.5 1.3-.4 2.2.2 3.5.8 1.7 1.2 3.2 1.2 5.2 0 1.3 1 2.3 2.3 2.3h2.6c1.3 0 2.3-1 2.3-2.3 0-2 .4-3.5 1.2-5.2.6-1.3.7-2.2.2-3.5-.8-2-1.2-3-1.2-5.2"/><path d="M10.3 10.5h3.4M10.3 14h3.4"/></symbol><symbol id="icon-diaper" viewBox="0 0 24 24"><path d="M4.2 7.5h15.6"/><path d="M5.5 7.5c.3 1.8 1.2 2.8 2.8 3.4 1.3.5 2.4 1.3 3.7 1.3s2.4-.8 3.7-1.3c1.6-.6 2.5-1.6 2.8-3.4"/><path d="M6.2 10.2c.2 3.8 1.8 7.2 5.8 9.8 4-2.6 5.6-6 5.8-9.8"/><path d="M9.2 15.4c1.8 1 3.8 1 5.6 0"/></symbol><symbol id="icon-pumping" viewBox="0 0 24 24"><path d="M9.8 2.6h4.4v2.2H9.8z"/><path d="M12 4.8v1.8"/><path d="M8.2 6.6h7.6"/><path d="M8.2 6.6v2.2c-1.2.6-2 1.8-2 3.2 0 1.5.9 2.8 2.2 3.3v5.2c0 1.1.9 2 2 2h3.2c1.1 0 2-.9 2-2v-5.2c1.3-.5 2.2-1.8 2.2-3.3 0-1.4-.8-2.6-2-3.2V6.6"/><path d="M10 15.2h4"/><path d="M9.5 3.7h5"/></symbol><symbol id="icon-text" viewBox="0 0 24 24"><path d="M5 6.5V5h14v1.5"/><path d="M12 5v14"/><path d="M8.5 19h7"/></symbol><symbol id="icon-search" viewBox="0 0 24 24"><circle cx="10.8" cy="10.8" r="6.3"/><path d="m15.4 15.4 4.2 4.2"/></symbol><symbol id="icon-care" viewBox="0 0 24 24"><path d="M12 3.4c3.2 3.9 5.6 6.9 5.6 9.7a5.6 5.6 0 1 1-11.2 0c0-2.8 2.4-5.8 5.6-9.7z"/><path d="M9.8 13.6c.2 1.6 1.2 2.6 2.8 2.8"/></symbol><symbol id="icon-chev-down" viewBox="0 0 24 24"><path d="M6.5 9.5 12 15l5.5-5.5"/></symbol><symbol id="icon-chev-right" viewBox="0 0 24 24"><path d="M9.5 6.5 15 12l-5.5 5.5"/></symbol></svg>
 </head>
 <body>
     <div id="app">
+        <!-- 侧边栏（平板 / 桌面）：条目由 app.js 按 NAV_HUBS 生成 -->
+        <aside class="app-sidebar" id="appSidebar" aria-label="主导航">
+            <div class="side-brand">
+                <span class="side-brand__mark"><svg class="ic-svg" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-baby"/></svg></span>
+                <span class="side-brand__name">育儿宝</span>
+            </div>
+            <button class="side-baby" id="sideBaby" type="button" title="切换或管理宝宝">
+                <span class="side-baby__avatar" id="sideBabyInitial">宝</span>
+                <span class="side-baby__body">
+                    <span class="side-baby__name" id="sideBabyName">请选择宝宝</span>
+                    <span class="side-baby__meta" id="sideBabyMeta">--</span>
+                </span>
+            </button>
+            <nav class="side-nav" id="sideNav"></nav>
+        </aside>
+
+        <div class="app-main">
         <!-- 顶部导航 -->
         <header class="app-header">
             <div class="header-left">
@@ -77,6 +120,7 @@
                 </button>
                 <span class="app-logo"><svg class="ic-svg " viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-baby"/></svg></span>
                 <h1 class="app-title" id="appTitle">育儿宝</h1>
+                <nav class="app-crumbs" id="appCrumbs" aria-label="面包屑"></nav>
             </div>
             <div class="header-right">
                 <div class="baby-selector" id="babySelector">
@@ -101,28 +145,12 @@
         <main class="app-content">
             <!-- 仪表盘页面 -->
             <section class="page active" id="page-dashboard">
-                <div class="home-header">
-                    <div class="home-greeting">
+                <!-- 标题行：问候 + 日期切换（默认看今天，可回看任意一天；回看时本页转只读） -->
+                <div class="nx-pagehead">
+                    <div class="nx-pagehead__title">
                         <div class="home-greeting-label" id="homeGreetingLabel">早安，</div>
                         <h2 class="home-greeting-title"><span id="homeBabyName">宝宝</span>的今日</h2>
-                    </div>
-                    <div class="home-baby-card" id="homeBabyCard">
-                        <div class="home-baby-avatar"><span id="homeBabyInitial">宝</span></div>
-                        <div class="home-baby-info">
-                            <div class="home-baby-name" id="homeProfileName">--</div>
-                            <div class="home-baby-meta" id="homeBabyMeta">-- · -- · --</div>
-                        </div>
-                    </div>
-                </div>
-
-                <!-- 全局控件：搜索 + 日期切换（默认看今天，可回看任意一天；回看时本页转只读） -->
-                <div class="home-toolbar">
-                    <!-- 全局搜索：一次检索日记/里程碑/体检/用药/过敏/疫苗等 -->
-                    <div class="home-search-bar" id="homeSearchBar">
-                        <svg class="ic-svg home-search-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-search"/></svg>
-                        <input type="search" id="homeSearchInput" class="home-search-input"
-                               placeholder="搜日记、里程碑、体检、用药…" aria-label="搜索记录">
-                        <button type="button" class="home-search-btn" id="homeSearchBtn">搜索</button>
+                        <p class="nx-pagehead__sub" id="homeSub"></p>
                     </div>
                     <div class="home-date-bar" id="homeDateBar">
                         <div class="care-tabs home-date-tabs">
@@ -136,119 +164,177 @@
                     </div>
                 </div>
 
-                <!-- 快捷记录：5 个按钮等分一行（手机竖排图标在上，桌面横排） -->
+                <!-- 全局控件：搜索 + 日期切换（默认看今天，可回看任意一天；回看时本页转只读） -->
+                <div class="home-toolbar">
+                    <!-- 全局搜索：一次检索日记/里程碑/体检/用药/过敏/疫苗等 -->
+                    <div class="home-search-bar" id="homeSearchBar">
+                        <svg class="ic-svg home-search-icon" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-search"/></svg>
+                        <input type="search" id="homeSearchInput" class="home-search-input"
+                               placeholder="搜日记、里程碑、体检、用药…" aria-label="搜索记录">
+                        <button type="button" class="home-search-btn" id="homeSearchBtn">搜索</button>
+                    </div>
+                </div>
+
+                <!-- 快捷记录：6 个按钮等分一行（手机 3 列两行、桌面横排带说明） -->
                 <div class="home-quick-actions" id="homeQuickActions">
-                    <button class="home-quick-btn" data-action="feeding" type="button">
+                    <button class="home-quick-btn nx-tone-feeding" data-action="feeding" type="button">
                         <span class="home-quick-icon"><svg class="ic-svg" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-bottle"/></svg></span>
-                        <span class="home-quick-label">喂奶</span>
+                        <span class="home-quick-body"><span class="home-quick-label">喂奶</span><span class="home-quick-sub">母乳 / 配方奶</span></span>
                     </button>
-                    <button class="home-quick-btn" data-action="sleep" type="button">
+                    <button class="home-quick-btn nx-tone-sleep" data-action="sleep" type="button">
                         <span class="home-quick-icon"><svg class="ic-svg" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-moon"/></svg></span>
-                        <span class="home-quick-label">睡眠</span>
+                        <span class="home-quick-body"><span class="home-quick-label">睡眠</span><span class="home-quick-sub">小睡 / 夜觉</span></span>
                     </button>
-                    <button class="home-quick-btn" data-action="diaper" type="button">
+                    <button class="home-quick-btn nx-tone-diaper" data-action="diaper" type="button">
                         <span class="home-quick-icon"><svg class="ic-svg" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-diaper"/></svg></span>
-                        <span class="home-quick-label">尿布</span>
+                        <span class="home-quick-body"><span class="home-quick-label">尿布</span><span class="home-quick-sub">小便 / 大便</span></span>
                     </button>
-                    <button class="home-quick-btn" data-action="growth" type="button">
+                    <button class="home-quick-btn nx-tone-growth" data-action="growth" type="button">
                         <span class="home-quick-icon"><svg class="ic-svg" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-chart"/></svg></span>
-                        <span class="home-quick-label">成长</span>
+                        <span class="home-quick-body"><span class="home-quick-label">成长</span><span class="home-quick-sub">身高 / 体重</span></span>
                     </button>
                     <!-- 照护：洗澡/抚触按摩/玩耍/游泳/户外/喝水/补剂/其他，一个入口选类型 -->
-                    <button class="home-quick-btn" data-action="care" type="button">
+                    <button class="home-quick-btn nx-tone-care" data-action="care" type="button">
                         <span class="home-quick-icon"><svg class="ic-svg" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-care"/></svg></span>
-                        <span class="home-quick-label">照护</span>
+                        <span class="home-quick-body"><span class="home-quick-label">照护</span><span class="home-quick-sub"><span class="home-quick-sub-full">洗澡 / 抚触 / 户外</span><span class="home-quick-sub-compact">洗澡 · 抚触</span></span></span>
                     </button>
-                    <button class="home-quick-btn" id="batchRecordBtn" type="button">
+                    <button class="home-quick-btn nx-tone-tool" id="batchRecordBtn" type="button">
                         <span class="home-quick-icon"><svg class="ic-svg" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-list"/></svg></span>
-                        <span class="home-quick-label">批量</span>
+                        <span class="home-quick-body"><span class="home-quick-label">批量</span><span class="home-quick-sub">一次补录多条</span></span>
                     </button>
                 </div>
 
-                <!-- 那年今天：往年同月同日发生过什么。没有往年记录时整块不出现 -->
-                <div class="home-memories" id="homeMemories" style="display:none">
-                    <div class="memories-head">
-                        <span class="memories-title" id="memoriesTitle">那年今天</span>
-                        <span class="memories-sub" id="memoriesSub"></span>
-                    </div>
-                    <div class="memories-list" id="memoriesList"></div>
-                </div>
-
-                <!-- 一行两块：今日概览 + 今日奶量（奶量估算不可用时整块隐藏，概览自动撑满） -->
-                <div class="home-row">
-                    <div class="home-block">
-                        <h3 class="home-section-title" id="homeStatsTitle">今日概览</h3>
-                        <div class="home-stats">
-                            <div class="home-stat-card feeding">
-                                <div class="home-stat-icon"><svg class="ic-svg" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-bottle"/></svg></div>
-                                <div class="home-stat-value" id="homeFeedingCount">0</div>
-                                <div class="home-stat-label">喂奶</div>
-                            </div>
-                            <div class="home-stat-card sleep">
-                                <div class="home-stat-icon"><svg class="ic-svg" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-moon"/></svg></div>
-                                <div class="home-stat-value" id="homeSleepTime">0m</div>
-                                <div class="home-stat-label">睡眠</div>
-                            </div>
-                            <div class="home-stat-card diaper">
-                                <div class="home-stat-icon"><svg class="ic-svg" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-diaper"/></svg></div>
-                                <div class="home-stat-value" id="homeDiaperCount">0</div>
-                                <div class="home-stat-label">换尿布</div>
-                            </div>
+                <!-- 今日概览：3 张统计卡 + 今日奶量（奶量估算不可用时整块隐藏，3 张卡自动撑满） -->
+                <h3 class="home-section-title" id="homeStatsTitle">今日概览</h3>
+                <div class="nx-kpis">
+                    <div class="home-stats">
+                        <div class="home-stat-card feeding nx-tone-feeding">
+                            <div class="home-stat-icon"><svg class="ic-svg" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-bottle"/></svg></div>
+                            <div class="home-stat-value" id="homeFeedingCount">0</div>
+                            <div class="home-stat-label">喂奶</div>
+                            <div class="nx-kpi__meta" id="homeFeedingMl"></div>
+                        </div>
+                        <div class="home-stat-card sleep nx-tone-sleep">
+                            <div class="home-stat-icon"><svg class="ic-svg" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-moon"/></svg></div>
+                            <div class="home-stat-value" id="homeSleepTime">0m</div>
+                            <div class="home-stat-label">睡眠</div>
+                            <div class="nx-kpi__meta"></div>
+                        </div>
+                        <div class="home-stat-card diaper nx-tone-diaper">
+                            <div class="home-stat-icon"><svg class="ic-svg" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-diaper"/></svg></div>
+                            <div class="home-stat-value" id="homeDiaperCount">0</div>
+                            <div class="home-stat-label">换尿布</div>
+                            <div class="nx-kpi__meta"></div>
                         </div>
                     </div>
-                    <!-- 今日奶量目标卡：估算不可用时整块隐藏，不硬编 -->
-                    <div class="home-milk-card" id="homeMilkCard" style="display:none">
+                    <!-- 奶量参考区间卡：估算不可用时整块隐藏，不硬编；
+                         标题文字随首页顶部所选日期变（今日奶量 / 8月15日奶量），
+                         所以文字单独包一层 span，只换文字不动图标和信息按钮 -->
+                    <div class="home-milk-card nx-tone-feeding" id="homeMilkCard" style="display:none">
                         <div class="home-milk-head">
-                            <span class="home-milk-title">今日奶量</span>
-                            <span class="home-milk-edit">
-                                <button type="button" class="btn-link" id="milkTargetEditBtn">目标</button>
-                                <span class="home-milk-percent" id="homeMilkPercent">0%</span>
-                            </span>
+                            <span class="home-milk-title"><span class="home-stat-icon"><svg class="ic-svg" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-bottle"/></svg></span><span id="homeMilkTitleText">今日奶量</span><button type="button" class="home-milk-info-btn" id="milkInfoBtn" aria-label="查看参考依据和免责声明" aria-haspopup="dialog" title="参考依据与免责声明"><svg class="ic-svg" viewBox="0 0 24 24" aria-hidden="true"><use href="#icon-info"/></svg></button></span>
+                            <span class="home-milk-status" id="homeMilkPercent">--</span>
                         </div>
-                        <div class="home-milk-bar"><div class="home-milk-bar-fill" id="homeMilkBar"></div></div>
-                        <div class="home-milk-nums"><b id="homeMilkNow">0</b> / 目标 <span id="homeMilkTarget">--</span> ml</div>
-                        <div class="home-milk-detail" id="homeMilkDetail"></div>
+                        <div class="home-milk-nums">
+                            <span class="home-milk-now"><b id="homeMilkNow">0</b><span class="home-milk-unit"> ml</span></span>
+                            <span class="home-milk-ref">/ <span id="homeMilkRefLabel">参考</span> <span id="homeMilkTarget">--</span> ml</span>
+                        </div>
+                        <div class="home-milk-bar">
+                            <span class="home-milk-bar-range" id="homeMilkBarRange"></span>
+                            <span class="home-milk-bar-fill" id="homeMilkBar"></span>
+                        </div>
+                        <div class="home-milk-foot">
+                            <div class="home-milk-detail" id="homeMilkDetail"></div>
+                            <button type="button" class="btn-link home-milk-edit" id="milkTargetEditBtn" aria-haspopup="dialog">调整</button>
+                        </div>
                     </div>
                 </div>
 
-                <!-- 一行两块：最近一次身体数据 + 即将到来的倒计时 -->
-                <div class="home-row">
-                    <!-- 身体数据：显示最新一次测量值（不是「今日」数据，单独一块） -->
-                    <div class="home-body" id="homeBodySection">
-                        <h3 class="home-section-title">身体数据</h3>
-                        <div class="home-body-card" id="homeBodyCard">
-                            <div class="home-body-item">
-                                <span class="home-body-value" id="homeLatestHeight">--</span>
-                                <span class="home-body-label">身高 (cm)</span>
-                            </div>
-                            <div class="home-body-item">
-                                <span class="home-body-value" id="homeLatestWeight">--</span>
-                                <span class="home-body-label">体重 (kg)</span>
-                            </div>
-                            <div class="home-body-item">
-                                <span class="home-body-value" id="homeLatestBmi">--</span>
-                                <span class="home-body-label">BMI</span>
-                            </div>
-                            <div class="home-body-item">
-                                <span class="home-body-value" id="homeLatestHead">--</span>
-                                <span class="home-body-label">头围 (cm)</span>
-                            </div>
-                        </div>
-                        <div class="home-body-foot">
-                            <span class="home-body-date" id="homeBodyDate">还没有测量记录</span>
-                            <button class="home-body-record-btn" id="homeBodyRecordBtn" type="button">记一次</button>
+                <!-- 记录月历：当月每天一格，色深=记录密度（喂奶+尿布+照护），
+                     点某天跳时间线看那天。全月无记录时整个卡收起，
+                     不画一张全空格子冒充「每天都记了」。 -->
+                <div class="home-month-wrap" id="homeMonthWrap" style="display:none">
+                    <div class="home-month-head">
+                        <h3 class="home-section-title">记录月历</h3>
+                        <div class="home-month-nav">
+                            <button type="button" class="nx-chip" id="homeMonthPrev" aria-label="上一个月">‹</button>
+                            <span class="home-month-label" id="homeMonthLabel"></span>
+                            <button type="button" class="nx-chip" id="homeMonthNext" aria-label="下一个月">›</button>
                         </div>
                     </div>
-                    <!-- 即将到来的倒计时（自定义事件，点进看诊摘要页管理） -->
-                    <div class="home-countdowns" id="homeCountdowns" style="display:none"></div>
+                    <div class="home-month-grid" id="homeMonthGrid"></div>
+                    <p class="settings-tip" style="margin-top:6px">点某一天可跳到时间线回看；颜色越深当天记录越多</p>
                 </div>
 
-                <!-- 最近记录（回看某天时变成「那天的记录」） -->
-                <div class="home-recent">
-                    <h3 class="home-section-title" id="homeRecentTitle">最近记录</h3>
-                    <div class="home-recent-list" id="homeRecentList">
-                        <p class="empty-tip">暂无记录</p>
+                <!-- 主体两栏：左「最近记录」，右「即将到来 / 身体数据 / 那年今天」 -->
+                <div class="nx-dash">
+                    <div class="nx-dash__main">
+                        <!-- 最近记录（回看某天时变成「那天的记录」） -->
+                        <section class="nx-card">
+                            <div class="nx-card__head">
+                                <h3 class="home-section-title" id="homeRecentTitle">最近记录</h3>
+                                <div class="nx-chips" id="homeRecentFilters">
+                                    <button type="button" class="nx-chip is-active" onclick="filterHomeRecent('all', this)">全部</button>
+                                    <button type="button" class="nx-chip" onclick="filterHomeRecent('feeding', this)">喂奶</button>
+                                    <button type="button" class="nx-chip" onclick="filterHomeRecent('sleep', this)">睡眠</button>
+                                    <button type="button" class="nx-chip" onclick="filterHomeRecent('diaper', this)">尿布</button>
+                                    <button type="button" class="nx-chip" onclick="filterHomeRecent('care', this)">照护</button>
+                                </div>
+                            </div>
+                            <div class="nx-card__body">
+                                <div class="home-recent">
+                                    <div class="home-recent-list" id="homeRecentList">
+                                        <p class="empty-tip">暂无记录</p>
+                                    </div>
+                                </div>
+                            </div>
+                        </section>
                     </div>
+                    <aside class="nx-dash__rail">
+                        <!-- 即将到来：下次随访 + 自定义倒计时；没有条目时整张卡隐藏 -->
+                        <section class="nx-card nx-upcoming" id="homeUpcoming" style="display:none">
+                            <div class="nx-card__head"><h3 class="nx-card__title">即将到来</h3></div>
+                            <div class="nx-card__body">
+                                <div class="home-countdowns" id="homeCountdowns"></div>
+                            </div>
+                        </section>
+                        <!-- 身体数据：显示最新一次测量值（不是「今日」数据，单独一块） -->
+                        <section class="nx-card home-body" id="homeBodySection">
+                            <div class="nx-card__head"><h3 class="nx-card__title">身体数据</h3></div>
+                            <div class="nx-card__body">
+                                <div class="home-body-card" id="homeBodyCard">
+                                    <div class="home-body-item">
+                                        <span class="home-body-value" id="homeLatestHeight">--</span>
+                                        <span class="home-body-label">身高 (cm)</span>
+                                    </div>
+                                    <div class="home-body-item">
+                                        <span class="home-body-value" id="homeLatestWeight">--</span>
+                                        <span class="home-body-label">体重 (kg)</span>
+                                    </div>
+                                    <div class="home-body-item">
+                                        <span class="home-body-value" id="homeLatestBmi">--</span>
+                                        <span class="home-body-label">BMI</span>
+                                    </div>
+                                    <div class="home-body-item">
+                                        <span class="home-body-value" id="homeLatestHead">--</span>
+                                        <span class="home-body-label">头围 (cm)</span>
+                                    </div>
+                                </div>
+                            </div>
+                            <div class="home-body-foot nx-card__foot">
+                                <span class="home-body-date" id="homeBodyDate">还没有测量记录</span>
+                                <button class="home-body-record-btn" id="homeBodyRecordBtn" type="button">记一次</button>
+                            </div>
+                        </section>
+                        <!-- 那年今天：往年同月同日发生过什么。没有往年记录时整块不出现 -->
+                        <section class="nx-card home-memories" id="homeMemories" style="display:none">
+                            <div class="memories-head">
+                                <span class="memories-title" id="memoriesTitle">那年今天</span>
+                                <span class="memories-sub" id="memoriesSub"></span>
+                            </div>
+                            <div class="memories-list" id="memoriesList"></div>
+                        </section>
+                    </aside>
                 </div>
             </section>
 
@@ -303,7 +389,7 @@
                     <div class="stat-chip">今日 <strong id="feedingTodayCount">0</strong> 次</div>
                     <div class="stat-chip">瓶喂 <strong id="feedingTodayAmount">0</strong> ml</div>
                     <div class="stat-chip">亲喂 <strong id="feedingTodayBreast">0</strong> 分</div>
-                    <div class="stat-chip">上次 <strong id="feedingLastTime">--</strong></div>
+                    <div class="stat-chip stat-chip--last">上次 <strong id="feedingLastTime">--</strong><span class="stat-chip-ago" id="feedingLastAgo"></span></div>
                 </div>
                 <!-- 快捷操作：一键记「现在」的喂奶，复制上次按上一条同款再来一份 -->
                 <div class="quick-actions" id="feedingQuickActions">
@@ -373,12 +459,13 @@
                     </div>
                 </div>
                 <div class="record-stats-bar" id="sleepStatsBar">
-                    <div class="stat-chip">今日 <strong id="sleepTodayCount">0</strong> 次</div>
-                    <div class="stat-chip">总时长 <strong id="sleepTodayDuration">0</strong> 小时</div>
-                    <div class="stat-chip">昨夜 <strong id="sleepTodayNight">0</strong> 小时</div>
-                    <div class="stat-chip">小憩 <strong id="sleepTodayNap">0</strong> 分钟</div>
-                    <div class="stat-chip">上次 <strong id="sleepLastTime">--</strong></div>
+                    <div class="stat-chip">本睡眠日 <strong id="sleepTodayCount">0</strong> 次</div>
+                    <div class="stat-chip">合计 <strong id="sleepTodayDuration">0</strong> 小时</div>
+                    <div class="stat-chip">夜间长觉 <strong id="sleepTodayNight">0</strong> 小时</div>
+                    <div class="stat-chip">白天小憩 <strong id="sleepTodayNap">0</strong> 分钟</div>
+                    <div class="stat-chip stat-chip--last">上次 <strong id="sleepLastTime">--</strong><span class="stat-chip-ago" id="sleepLastAgo"></span></div>
                 </div>
+                <p class="sleep-day-note">睡眠日按「醒来日」归属：昨夜跨零点的整觉计入「今天」，记录仍显示实际入睡时间；「夜间长觉」已包含在合计里，不重复相加。</p>
                 <!-- 快捷操作 -->
                 <div class="quick-actions" id="sleepQuickActions">
                     <button class="quick-btn" data-duration="30" data-nap="1">😴 小憩30分</button>
@@ -421,7 +508,7 @@
                     <div class="stat-chip">今日 <strong id="diaperTodayCount">0</strong> 次</div>
                     <div class="stat-chip">小便 <strong id="diaperTodayWet">0</strong> 次</div>
                     <div class="stat-chip">大便 <strong id="diaperTodayDirty">0</strong> 次</div>
-                    <div class="stat-chip">上次 <strong id="diaperLastTime">--</strong></div>
+                    <div class="stat-chip stat-chip--last">上次 <strong id="diaperLastTime">--</strong><span class="stat-chip-ago" id="diaperLastAgo"></span></div>
                 </div>
                 <!-- 快捷操作 -->
                 <div class="quick-actions" id="diaperQuickActions">
@@ -683,6 +770,7 @@
                         </div>
                     </div>
                     <div class="sleep-analysis-stats" id="sleepAnalysisStats"></div>
+                    <p class="sleep-day-note">本页按「睡眠日（醒来日）」统计：昨夜跨零点的整觉计入今天。</p>
                     <!-- 睡眠目标对比：按月龄建议时长看达不达标（数据由后端 reference 给） -->
                     <div class="sleep-goal-card" id="sleepGoalCard" style="display:none">
                         <div class="sleep-goal-head">
@@ -696,7 +784,18 @@
                         </div>
                         <div class="sleep-goal-text" id="sleepGoalText"></div>
                     </div>
+                    <!-- 下次睡眠预测（独立卡片：此前与下方「睡眠分析」共用 #sleepPredictionContent，
+                         两个请求谁后回来谁覆盖对方 —— 预测把质量分布/筛查覆盖掉，或反之） -->
                     <div class="sleep-prediction-card" id="sleepPredictionCard">
+                        <div class="prediction-header">
+                            <span class="prediction-icon">⏰</span>
+                            <span class="prediction-title">下次睡眠预测</span>
+                        </div>
+                        <div class="prediction-content" id="sleepPredictionResult">
+                            <p class="prediction-loading">分析中...</p>
+                        </div>
+                    </div>
+                    <div class="sleep-prediction-card" id="sleepAnalysisCard">
                         <div class="prediction-header">
                             <span class="prediction-icon"></span>
                             <span class="prediction-title">睡眠分析</span>
@@ -1193,6 +1292,10 @@
             <!-- 以下三个按钮来自原「疫苗追踪」独立页：时间线 / 导出 / 生成计划 -->
             <button class="btn btn-outline btn-sm" id="showTimelineBtn">时间线</button>
             <button class="btn btn-outline btn-sm" id="exportVaccinesBtn">导出记录</button>
+            <!-- 打印接种记录：入托入园要交的是「接种记录单」而不是 CSV，
+                 打印件走 body 直下的 #vaccinePrintSheet（屏幕隐藏、打印时显示），
+                 与看诊摘要打印互不影响 -->
+            <button class="btn btn-outline btn-sm" id="printVaccineBtn">打印接种记录</button>
             <button class="btn btn-outline btn-sm" id="initVaccinesBtn">生成接种计划</button>
             <div class="health-filter">
                 <select id="vaccineStatusFilter">
@@ -1357,6 +1460,12 @@
                 <button class="periodic-tab" id="periodicMonthBtn" data-period="month">本月</button>
             </div>
             <span class="periodic-range" id="periodicRange"></span>
+            <!-- 生成分享图：把当前周报/月报自绘成一张长图（离线 canvas，不联网、
+                 不引第三方库），下载或长按保存后可直接发家人群。
+                 报告页加载失败时按钮由 JS 置灰，防止拿旧数据生成图。
+                 用独立 class 而不是 periodic-tab：和「本周/本月」同款会让人以为
+                 点它是切第三个视图，实际上它是个动作按钮。 -->
+            <button class="periodic-share" id="shareReportBtn" type="button" title="把当前报告生成长图分享">分享图</button>
         </div>
         <div class="periodic-cards" id="periodicCards">
             <p class="empty-tip">加载中...</p>
@@ -1376,6 +1485,18 @@
         <button class="report-tab" data-tab="growth">成长</button>
     </div>
     <div class="report-content">
+        <!-- 统计区间：由接口返回的 start/end 填充。放在卡片之前，
+             避免家长看半天数字才发现「这其实是最近 30 天」。
+             天数可切 7 / 30 / 90 —— 只影响睡眠/喂养/排泄/照护四个按天聚合的 tab，
+             成长是全部记录的趋势线，切区间没意义，切到成长时这一行会藏起来。 -->
+        <div class="report-range-bar" id="reportRangeBar">
+            <div class="report-range" id="reportRange"></div>
+            <div class="report-days" id="reportDays" role="group" aria-label="统计区间天数">
+                <button class="report-day" type="button" data-days="7">7 天</button>
+                <button class="report-day active" type="button" data-days="30">30 天</button>
+                <button class="report-day" type="button" data-days="90">90 天</button>
+            </div>
+        </div>
         <div class="report-summary-cards" id="reportSummaryCards"></div>
         <div class="report-chart-container">
             <h4 class="report-chart-title" id="reportChartTitle">睡眠趋势</h4>
@@ -1388,8 +1509,9 @@
 <section class="page" id="page-asq">
     <div class="asq-header">
         <h3 class="section-title">发育筛查趋势</h3>
+        <button class="btn btn-primary btn-sm" type="button" onclick="showAsqModal()">＋ 记录筛查</button>
     </div>
-    <p class="only-view-hint" style="display:block;margin:0 0 12px;">这是回顾视图。要新建或修改筛查，请到「记录 → 健康档案 → ASQ筛查」。</p>
+    <p class="only-view-hint" style="display:block;margin:0 0 12px;">这是回顾视图。点右上角「＋ 记录筛查」可直接新增；要修改或删除，请到「记录 → 健康档案 → ASQ筛查」。</p>
 
     <!-- 免责声明：放在最显眼处，不能折叠、不能默认隐藏 -->
     <div class="asq-disclaimer">
@@ -1425,8 +1547,14 @@
             <!-- 设置页面 -->
             <section class="page" id="page-settings">
     <div class="settings-header">
-        <h3 class="section-title">应用设置</h3>
+        <h3 class="section-title">系统设置</h3>
+        <p class="hub-desc">偏好、数据备份、AI 与设备接入</p>
     </div>
+
+    <!-- 宽屏：左边分区导航 + 右边单列表单（对齐设计稿 07）；手机/平板导航隐藏，卡片顺排 -->
+    <div class="settings-body">
+        <nav class="settings-nav" id="settingsNav" aria-label="设置分区"></nav>
+        <div class="settings-panes">
 
     <div class="settings-col settings-col-left">
         <!-- 通用偏好 -->
@@ -1480,6 +1608,17 @@
                         <option value="50">50 条</option>
                     </select>
                 </div>
+                <!-- 界面语言：整页翻译走 i18n.js，切换后刷新一次页面（留在当前页） -->
+                <div class="settings-row">
+                    <div>
+                        <label class="settings-row-label" for="settingsLanguage">界面语言</label>
+                        <div class="settings-row-hint">切换后立即生效，只影响这台设备</div>
+                    </div>
+                    <select id="settingsLanguage" class="settings-select">
+                        <option value="zh">中文</option>
+                        <option value="en">English</option>
+                    </select>
+                </div>
                 <div class="settings-row">
                     <label class="settings-row-label" for="darkModeToggle">深色模式</label>
                     <label class="toggle-switch">
@@ -1527,6 +1666,21 @@
                         <p class="settings-tip">还没有家庭成员</p>
                     </div>
                     <p class="settings-tip" id="familyMemberTip"></p>
+                </div>
+
+                <!-- 家庭成员访问模式：fnOS 家庭里其它成员账号（网关非管理员）的写权限档位。
+                     full = 与历史行为一致（可看可写，默认不改体验）；readonly = 只能看不能改。
+                     存 app_settings.family_member_mode，由服务端 before_request 统一拦截。 -->
+                <div class="settings-row settings-row--stack">
+                    <div>
+                        <div class="settings-row-label">家庭成员访问</div>
+                        <div class="settings-row-hint">fnOS 上其它家庭成员账号（非管理员）的写权限</div>
+                    </div>
+                    <select id="familyMemberMode" class="settings-input">
+                        <option value="full">完全可写（默认）—— 和管理员一样能记能改</option>
+                        <option value="readonly">只读 —— 只能查看记录，不能新增 / 修改 / 删除</option>
+                    </select>
+                    <p class="settings-tip">切到「只读」后，其它家庭成员保存记录会提示联系管理员；Home Assistant 等外部集成的权限不受此开关影响</p>
                 </div>
 
                 <button class="btn btn-primary settings-save-btn" id="saveSettingsBtn">保存设置</button>
@@ -1888,7 +2042,7 @@
                         <button class="btn btn-outline" id="importDataBtn">导入数据</button>
                         <button class="btn btn-outline" id="triggerAutoBackupBtn">立即自动备份</button>
                     </div>
-                    <p class="data-mgmt-tip">JSON 备份包含全部数据，自动保留最近 N 个；升级前亦自动做热备份</p>
+                    <p class="data-mgmt-tip">备份为 ZIP 包（含全部数据与相册），手动 / 自动分开保留；自动备份存到共享目录 backups 文件夹，失败会显示原因；升级前亦自动做热备份</p>
                     <input type="file" id="importFileInput" accept=".json" style="display:none">
                     <input type="file" id="importBackupInput" accept=".json" style="display:none">
                     <button class="btn btn-sm btn-link" onclick="document.getElementById('importBackupInput').click()" style="margin-top:4px;font-size:11px;color:var(--text-light)">
@@ -2077,6 +2231,50 @@
                     <input type="number" id="notifyHealthReminderDays" class="settings-input" value="1" min="1" max="60" step="1">
                 </div>
 
+                <!-- 周报 / 月报定时推送：后端 notifier/report_push.py 一直在跑，
+                     但设置页没有入口 —— 报表做得再细，家长也只能自己打开 App 看。
+                     默认关：会把宝宝数据发往第三方渠道，必须由家长主动打开。 -->
+                <div class="settings-row">
+                    <label class="settings-row-label" for="notifyReportPushEnabled">周报 / 月报推送</label>
+                    <label class="toggle-switch">
+                        <input type="checkbox" id="notifyReportPushEnabled">
+                        <span class="toggle-slider"></span>
+                    </label>
+                </div>
+                <div class="settings-field">
+                    <label class="settings-field-label" for="notifyReportPushPeriod">推送周期</label>
+                    <select id="notifyReportPushPeriod" class="settings-input">
+                        <option value="week">每周一（上周周报）</option>
+                        <option value="month">每月 1 日（上月月报）</option>
+                        <option value="both">周报 + 月报都推</option>
+                    </select>
+                </div>
+                <!-- 后端 report_push_hour 是 0-23，与 _INT_RANGES 一致。
+                     用数字输入而不是下拉：下拉只列几个整点，用户若用接口设过 15 点，
+                     这里的 value 会落空，一保存就被悄悄改成默认 8 点。 -->
+                <div class="settings-field">
+                    <label class="settings-field-label" for="notifyReportPushHour">推送时间（0–23 点）</label>
+                    <input type="number" id="notifyReportPushHour" class="settings-input" value="8" min="0" max="23" step="1">
+                </div>
+
+                <!-- 出站事件 Webhook：每记一笔就 POST 一条 JSON 到用户自填地址（notifier/event_outbox）。
+                     默认关；密钥按凭据对待，前端不回显明文。 -->
+                <div class="settings-row">
+                    <label class="settings-row-label" for="notifyEventWebhookEnabled">记录事件 Webhook</label>
+                    <label class="toggle-switch">
+                        <input type="checkbox" id="notifyEventWebhookEnabled">
+                        <span class="toggle-slider"></span>
+                    </label>
+                </div>
+                <div class="settings-field">
+                    <label class="settings-field-label" for="notifyEventWebhookUrl">事件推送地址</label>
+                    <input type="text" id="notifyEventWebhookUrl" class="settings-input" placeholder="https://your-server/babycare/events">
+                </div>
+                <div class="settings-field">
+                    <label class="settings-field-label" for="notifyEventWebhookSecret">签名密钥（可选）</label>
+                    <input type="text" id="notifyEventWebhookSecret" class="settings-input" placeholder="留空则不签名；用于校验来源">
+                </div>
+
                 <div class="settings-actions">
                     <button type="button" class="btn btn-primary" id="saveNotifyBtn">保存推送设置</button>
                     <button type="button" class="btn btn-outline" id="testNotifyBtn">发送测试</button>
@@ -2117,6 +2315,8 @@
                 <button class="btn btn-outline btn-sm" id="withdrawConsentBtn">撤回</button>
             </div>
             <p class="settings-tip">撤回后将停用 AI 数据外发功能，下次启动需重新确认。</p>
+        </div>
+    </div>
         </div>
     </div>
 </section>
@@ -2271,7 +2471,7 @@
             <div class="fontanelle-milestone"><span class="milestone-dot anterior"></span>前囟 12-18个月闭合</div>
         </div>
     </div>
-    <div class="fontanelle-chart-container">
+    <div class="fontanelle-chart-container" id="fontanelleChartBox">
         <h4 class="fontanelle-chart-title">前囟大小变化趋势</h4>
         <canvas id="fontanelleChart" width="700" height="200"></canvas>
     </div>
@@ -2351,6 +2551,91 @@
             <div class="sound-status">点击播放</div>
         </div>
     </div>
+    <div class="music-section-title">
+        <span>育儿音乐</span>
+        <small>CC0 公有领域 · 随应用本地播放</small>
+    </div>
+    <div class="music-filters" id="musicFilters">
+        <button class="music-filter-btn active" type="button" data-music-filter="all">全部</button>
+        <button class="music-filter-btn" type="button" data-music-filter="sleep">哄睡轻柔</button>
+        <button class="music-filter-btn" type="button" data-music-filter="rhyme">经典童谣</button>
+        <button class="music-filter-btn" type="button" data-music-filter="play">白天互动</button>
+        <button class="music-filter-btn" type="button" data-music-filter="classic">古典轻音乐</button>
+    </div>
+    <div class="sounds-grid music-grid" id="musicGrid">
+        <div class="sound-card music-card" data-music="hush_a_by_lady.mp3" data-category="sleep">
+            <div class="sound-icon">♪</div>
+            <div class="sound-name">摇篮曲</div>
+            <div class="sound-desc">轻柔慢调，伴宝宝入睡</div>
+            <div class="sound-status">点击播放</div>
+        </div>
+        <div class="sound-card music-card" data-music="quiet_night.mp3" data-category="sleep">
+            <div class="sound-icon">♪</div>
+            <div class="sound-name">安静的夜</div>
+            <div class="sound-desc">舒缓夜色，睡前放松</div>
+            <div class="sound-status">点击播放</div>
+        </div>
+        <div class="sound-card music-card" data-music="downy_feathers.mp3" data-category="sleep">
+            <div class="sound-icon">♪</div>
+            <div class="sound-name">柔软羽毛</div>
+            <div class="sound-desc">轻盈柔和，安抚情绪</div>
+            <div class="sound-status">点击播放</div>
+        </div>
+        <div class="sound-card music-card" data-music="twinkle_little_bat.mp3" data-category="rhyme">
+            <div class="sound-icon">♫</div>
+            <div class="sound-name">小星星变奏</div>
+            <div class="sound-desc">熟悉旋律，轻快改编</div>
+            <div class="sound-status">点击播放</div>
+        </div>
+        <div class="sound-card music-card" data-music="mary_little_lamb.mp3" data-category="rhyme">
+            <div class="sound-icon">♫</div>
+            <div class="sound-name">玛丽的小羊羔</div>
+            <div class="sound-desc">经典童谣，跟着哼唱</div>
+            <div class="sound-status">点击播放</div>
+        </div>
+        <div class="sound-card music-card" data-music="humpty_dumpty.mp3" data-category="rhyme">
+            <div class="sound-icon">♫</div>
+            <div class="sound-name">蛋先生童谣</div>
+            <div class="sound-desc">鹅妈妈童谣，韵律活泼</div>
+            <div class="sound-status">点击播放</div>
+        </div>
+        <div class="sound-card music-card" data-music="three_blind_mice.mp3" data-category="rhyme">
+            <div class="sound-icon">♫</div>
+            <div class="sound-name">三只小老鼠</div>
+            <div class="sound-desc">朗朗上口，亲子互动</div>
+            <div class="sound-status">点击播放</div>
+        </div>
+        <div class="sound-card music-card" data-music="jingled_bells.mp3" data-category="play">
+            <div class="sound-icon">♬</div>
+            <div class="sound-name">叮当铃声</div>
+            <div class="sound-desc">清脆铃音，吸引注意</div>
+            <div class="sound-status">点击播放</div>
+        </div>
+        <div class="sound-card music-card" data-music="plum_fairy_dance.mp3" data-category="play">
+            <div class="sound-icon">♬</div>
+            <div class="sound-name">仙女舞曲</div>
+            <div class="sound-desc">俏皮舞步，陪玩好搭档</div>
+            <div class="sound-status">点击播放</div>
+        </div>
+        <div class="sound-card music-card" data-music="ice_cream_truck.mp3" data-category="play">
+            <div class="sound-icon">♬</div>
+            <div class="sound-name">冰淇淋车</div>
+            <div class="sound-desc">轻快旋律，活跃气氛</div>
+            <div class="sound-status">点击播放</div>
+        </div>
+        <div class="sound-card music-card" data-music="piano_magic_motive.mp3" data-category="classic">
+            <div class="sound-icon">♩</div>
+            <div class="sound-name">钢琴小动机</div>
+            <div class="sound-desc">温润琴声，安静陪伴</div>
+            <div class="sound-status">点击播放</div>
+        </div>
+        <div class="sound-card music-card" data-music="bach_sinfonia.mp3" data-category="classic">
+            <div class="sound-icon">♩</div>
+            <div class="sound-name">巴赫序曲</div>
+            <div class="sound-desc">古典慢板，柔和熏陶</div>
+            <div class="sound-status">点击播放</div>
+        </div>
+    </div>
     <div class="sounds-player" id="soundsPlayer" style="display:none;">
         <div class="player-info">
             <span class="player-icon" id="playerIcon"></span>
@@ -2372,9 +2657,10 @@
 <section class="page" id="page-bmi">
         <div class="bmi-header">
             <h3 class="section-title">BMI 追踪</h3>
+            <button class="btn btn-primary btn-sm" type="button" onclick="openGrowthRecordFromBmi()">＋ 记录身高体重</button>
         </div>
         <!-- BMI 由身高体重算出；录入入口在记录栏，这里只看结果 -->
-        <p class="only-view-hint" style="display:block;margin:0 0 12px;">要录入身高体重，请到「记录 → 身高体重」。</p>
+        <p class="only-view-hint" style="display:block;margin:0 0 12px;">BMI 由身高、体重自动计算，和「身高体重」页共用同一份记录。</p>
     <div class="bmi-summary" id="bmiSummary">
         <div class="bmi-current">
             <span class="bmi-value" id="bmiCurrentValue">--</span>
@@ -2710,9 +2996,11 @@
         <div class="tummytime-timer" id="tummyTimer">00:00</div>
         <div class="tummytime-timer-controls">
             <button class="btn btn-primary" id="tummyPlayBtn">▶ 开始</button>
-            <button class="btn btn-outline" id="tummyPauseBtn">⏸ 暂停</button>
-            <button class="btn btn-outline" id="tummyStopBtn">⏹ 保存</button>
+            <button class="btn btn-outline" id="tummyPauseBtn" disabled>⏸ 暂停</button>
+            <button class="btn btn-outline" id="tummyStopBtn" disabled>⏹ 保存</button>
+            <button class="btn btn-outline" id="tummyResetBtn" disabled>↺ 清零</button>
         </div>
+        <p class="tummytime-timer-hint">宝宝趴下去点「开始」，抬起来休息点「暂停」，练完点「保存」存一条记录；点「清零」只清数字，不存记录。</p>
     </div>
     <!-- 里程碑成就 -->
     <div class="tummytime-milestones" id="tummytimeMilestones">
@@ -2744,6 +3032,9 @@
     <div class="solidfood-stats" id="solidfoodStats">
         <p class="empty-tip">加载中...</p>
     </div>
+    <!-- 食材观察状态：新食材记入后 3 天观察期实时派生（观察中 / 已安全 / 已过敏）。
+         数据来自 solid-food/overview，空数据时整个区块隐藏 —— 没记辅食就不摆空架子。 -->
+    <div class="food-watch" id="foodWatchBox" style="display:none"></div>
     <div class="solidfood-categories">
         <button class="sf-cat-btn active" data-cat="all">全部</button>
         <button class="sf-cat-btn" data-cat="vegetable">蔬菜</button>
@@ -2824,6 +3115,7 @@
 <!-- 用药提醒页面 -->
 
 </main>
+        </div><!-- /.app-main -->
 
 <!-- 底部导航 -->
         <!-- 底部导航：首页/记录/成长/知识/系统 5 个 tab -->
@@ -2922,24 +3214,64 @@
     </div>
 
     <!-- 快捷记录弹窗 -->
-    <div class="modal-overlay" id="milkTargetModal">
-        <div class="modal">
+    <div class="modal-overlay" id="milkTargetModal" aria-hidden="true">
+        <div class="modal" role="dialog" aria-modal="true" aria-labelledby="milkTargetTitle">
             <div class="modal-header">
-                <h2>今日奶量目标</h2>
-                <button class="modal-close" id="closeMilkTargetModal">X</button>
+                <h2 id="milkTargetTitle">奶量目标设置</h2>
+                <button class="modal-close" id="closeMilkTargetModal" aria-label="关闭">X</button>
             </div>
             <div class="modal-body">
                 <div class="form-group">
-                    <label for="milkTargetInput">每日奶量目标 (ml)</label>
+                    <label for="milkTargetInput">自定义每日奶量目标 (ml)</label>
                     <input type="number" id="milkTargetInput" min="30" max="3000" step="10"
-                           placeholder="留空则按月龄体重自动估算">
-                    <p style="margin:4px 0 0;font-size:12px;color:var(--text-light);">
-                        医生给了定制方案（早产追重、医嘱加奶）时手动填写；填写后优先于自动估算。
+                           aria-describedby="milkTargetDisclaimer"
+                           placeholder="留空则按国家卫健委指南参考区间显示">
+                    <p id="milkTargetDisclaimer" style="margin:4px 0 0;font-size:12px;color:var(--text-light);line-height:1.5;">
+                        仅用于记录提醒，不构成医疗建议、诊断或喂养处方。医生或临床营养师给出具体方案（如早产追重、医嘱加奶）时填写；填写后只覆盖首页显示目标，不替代专业建议。
+                    </p>
+                    <p style="margin:6px 0 0;font-size:12px;">
+                        <button type="button" class="btn-link milk-target-basis-link" id="milkTargetBasisLink">查看参考依据与免责声明</button>
                     </p>
                 </div>
                 <div class="form-actions">
                     <button type="button" class="btn btn-cancel" id="clearMilkTargetBtn">恢复自动估算</button>
                     <button type="button" class="btn btn-primary" id="saveMilkTargetBtn">保存</button>
+                </div>
+            </div>
+        </div>
+    </div>
+    <div class="modal-overlay" id="milkInfoModal" aria-hidden="true">
+        <div class="modal modal-milk-info" role="dialog" aria-modal="true" aria-labelledby="milkInfoTitle">
+            <div class="modal-header">
+                <h2 id="milkInfoTitle">奶量参考说明</h2>
+                <button class="modal-close" id="closeMilkInfoModal" aria-label="关闭">X</button>
+            </div>
+            <div class="modal-body">
+                <div class="milk-info-block">
+                    <div class="milk-info-label">参考依据</div>
+                    <p id="milkInfoBasis"></p>
+                </div>
+                <p class="milk-info-link-wrap">
+                    <a id="milkInfoSourceLink" href="#" target="_blank" rel="noopener noreferrer">查看国家卫健委原文</a>
+                </p>
+                <div class="milk-info-block">
+                    <div class="milk-info-label">计算口径</div>
+                    <p id="milkInfoMethod"></p>
+                </div>
+                <div class="milk-info-block">
+                    <div class="milk-info-label" id="milkInfoTodayLabel">今日统计</div>
+                    <p id="milkInfoTodayNote"></p>
+                </div>
+                <div class="milk-info-block milk-info-caution" id="milkInfoCautionBlock" style="display:none">
+                    <div class="milk-info-label">特别提示</div>
+                    <p id="milkInfoCaution"></p>
+                </div>
+                <div class="milk-info-block milk-info-disclaimer">
+                    <div class="milk-info-label">重要提示</div>
+                    <p id="milkInfoDisclaimer"></p>
+                </div>
+                <div class="form-actions">
+                    <button type="button" class="btn btn-primary" id="milkInfoOkBtn">知道了</button>
                 </div>
             </div>
         </div>
@@ -3386,6 +3718,28 @@
         </div>
     </div>
 
+    <!-- 周报 / 月报分享长图弹窗：canvas 离线绘好后转 dataURL 塞进 <img> ——
+         用 img 而不是裸 canvas，手机上才能长按保存（canvas 上长按无菜单）。
+         iOS Safari 对 a[download] 支持不稳，底部常驻「长按图片保存」提示兜底。 -->
+    <div class="modal-overlay" id="reportShareModal">
+        <div class="modal modal-large">
+            <div class="modal-header">
+                <h2>报告分享图</h2>
+                <button class="modal-close" id="closeReportShareModal">X</button>
+            </div>
+            <div class="modal-body share-card-body">
+                <div class="share-card-preview" id="reportSharePreview">
+                    <img id="reportShareImg" alt="报告分享图" style="display:none">
+                    <p class="empty-tip" id="reportShareTip">正在生成...</p>
+                </div>
+                <div class="share-card-actions">
+                    <button class="btn btn-primary" id="downloadReportBtn">保存图片</button>
+                </div>
+                <p class="settings-tip">手机浏览器若不弹出下载，可长按上方图片选择「保存到相册」</p>
+            </div>
+        </div>
+    </div>
+
     <!-- 批量记录弹窗 -->
     <div class="modal-overlay" id="batchRecordModal">
         <div class="modal modal-large">
@@ -3814,21 +4168,19 @@
             </div>
             <div class="form-group">
                 <label>时长 (分钟)</label>
-                <input type="number" id="tummytimeDuration" placeholder="如: 5" min="1" max="120">
+                <input type="number" id="tummytimeDuration" placeholder="如: 5" min="1" max="120" oninput="updateTummytimeAutoMilestone()">
+                <div class="form-hint" id="tummytimeAutoMilestone">保持类成就按本次时长自动点亮，不用手选</div>
             </div>
             <div class="form-group">
                 <label>训练里程碑</label>
                 <select id="tummytimeMilestone">
                     <option value="">选择里程碑（可选）</option>
                     <option value="首次抬头">🎉 首次抬头</option>
-                    <option value="保持30秒">⏱ 保持30秒</option>
-                    <option value="保持1分钟">💪 保持1分钟</option>
-                    <option value="保持3分钟">🔥 保持3分钟</option>
-                    <option value="保持5分钟">⭐ 保持5分钟</option>
                     <option value="伸手够物">🤲 伸手够物</option>
                     <option value="翻身尝试">🔄 翻身尝试</option>
                     <option value="独自支撑">🏆 独自支撑</option>
                 </select>
+                <div class="form-hint">这里只放「看到了什么」这类只有家长知道的事；保持 30 秒 / 1 / 3 / 5 分钟按时长自动算</div>
             </div>
             <div class="form-group">
                 <label>训练备注</label>
@@ -3838,6 +4190,28 @@
         <div class="modal-footer">
             <button class="btn btn-secondary" onclick="hideModal('tummytimeModal')">取消</button>
             <button class="btn btn-primary" onclick="submitTummytimeRecord()">保存</button>
+        </div>
+    </div>
+</div>
+
+<!-- 趴睡每日目标：0.0.9 已经把出牙日期这类原生 prompt 换成站内弹窗，
+     这里当初漏了 —— 平板/手机上调出系统输入框体验很差，还会被外壳键盘顶掉 -->
+<div class="modal-overlay" id="tummytimeGoalModal">
+    <div class="modal modal-small">
+        <div class="modal-header">
+            <h2>每日训练目标</h2>
+            <button class="modal-close" onclick="hideModal('tummytimeGoalModal')">✕</button>
+        </div>
+        <div class="modal-body">
+            <div class="form-group">
+                <label>每天趴睡训练目标（分钟）</label>
+                <input type="number" id="tummytimeGoalInput" min="1" max="120" step="1" placeholder="如: 10">
+                <p class="form-hint">建议从 10 分钟起步，分几次练完也算；目标只影响进度条，不改记录。</p>
+            </div>
+        </div>
+        <div class="modal-footer">
+            <button class="btn btn-secondary" onclick="hideModal('tummytimeGoalModal')">取消</button>
+            <button class="btn btn-primary" onclick="saveTummytimeGoal()">保存目标</button>
         </div>
     </div>
 </div>
@@ -4014,7 +4388,8 @@
     })();
 </script>
 
-<script src="/app/babycare-fpk/js/app.js"></script>
+<script src="/app/babycare-fpk/js/i18n.js?v=0.0.18"></script>
+<script src="/app/babycare-fpk/js/app.js?v=0.0.18"></script>
 
 <!-- 首次启动同意门禁：处理不满十四周岁未成年人信息，须取得监护人同意。
      刻意不用通用 modal —— 那个能被 ESC / 点遮罩关掉，等于可以绕过；
@@ -4044,6 +4419,10 @@
     </div>
 </div>
 
+<!-- 疫苗接种记录打印单：挂在 body 直下（不在任何 .page 里），
+     屏幕上 display:none；打印时由 @media print 显示——
+     这样「打印疫苗单」与「打印看诊摘要」（#page-clinic 白名单）互不影响。 -->
+<div class="vaccine-print-sheet" id="vaccinePrintSheet" style="display:none"></div>
 </body>
 </html>
 
