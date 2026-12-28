@@ -1,0 +1,98 @@
+[
+  {
+    "file": "hush_a_by_lady.mp3",
+    "source": "Zoned/Hush-a-by, Lady.mp3",
+    "category": "哄睡",
+    "title": "摇篮曲",
+    "bytes": 878448,
+    "sha256": "6f7caf0337d947e74debea331d9e391b40a513aa4392223303cd0c08e5223b12"
+  },
+  {
+    "file": "quiet_night.mp3",
+    "source": "Zoned/Quiet NIght.mp3",
+    "category": "哄睡",
+    "title": "安静的夜",
+    "bytes": 2326905,
+    "sha256": "502828987b4cbddf492c5f110578d9f764dedca0eeafac5956a02de6663c7829"
+  },
+  {
+    "file": "downy_feathers.mp3",
+    "source": "Zoned/Downy Feathers.mp3",
+    "category": "哄睡",
+    "title": "柔软羽毛",
+    "bytes": 2388756,
+    "sha256": "070be8edc624138ef9bf2fe0496a261354f9930b069944866ded468edaa303da"
+  },
+  {
+    "file": "twinkle_little_bat.mp3",
+    "source": "Zoned/Twinkle, Twinkle, Little Bat!.mp3",
+    "category": "童谣",
+    "title": "小星星变奏",
+    "bytes": 707053,
+    "sha256": "482b8d16b5061661e74eb5e6dc9b76ee571c1f3b64d787f7e323f6b7c941dbb7"
+  },
+  {
+    "file": "mary_little_lamb.mp3",
+    "source": "Zoned/Marty Had A Little Lamb.mp3",
+    "category": "童谣",
+    "title": "玛丽的小羊羔",
+    "bytes": 397289,
+    "sha256": "b6f11fed20b836ee7d5cd8088d3324c108d259a36cd818f7cde4e684f6984e1d"
+  },
+  {
+    "file": "humpty_dumpty.mp3",
+    "source": "Zoned/Humpty Dumpty.mp3",
+    "category": "童谣",
+    "title": "蛋先生童谣",
+    "bytes": 901084,
+    "sha256": "c28107a6547b6c429641875353fb400b381292870ff7f0bec394a9af5f1a07ce"
+  },
+  {
+    "file": "three_blind_mice.mp3",
+    "source": "Zoned/Tree Blind Mice.mp3",
+    "category": "童谣",
+    "title": "三只小老鼠",
+    "bytes": 680665,
+    "sha256": "5d1564dd61545963bb2009616d42670f3229c6c0fbe23d3f5ca7cbb7d2cbe162"
+  },
+  {
+    "file": "jingled_bells.mp3",
+    "source": "Zoned/Jingled Bells.mp3",
+    "category": "互动",
+    "title": "叮当铃声",
+    "bytes": 921410,
+    "sha256": "6b5cbee463f2a0c3338e0034f064276a97ae1a572ff526ec7a89173a4c571d4c"
+  },
+  {
+    "file": "plum_fairy_dance.mp3",
+    "source": "Comedy/Dance of the Tuba Plum Fairy.mp3",
+    "category": "互动",
+    "title": "仙女舞曲",
+    "bytes": 1277502,
+    "sha256": "7a3edc322288d1eca3196e41d7f3ee4d9b303c60bb399e4bb0b748894902ff7d"
+  },
+  {
+    "file": "ice_cream_truck.mp3",
+    "source": "Miscellaneous/Improved Ice Cream Truck.mp3",
+    "category": "互动",
+    "title": "冰淇淋车",
+    "bytes": 813554,
+    "sha256": "e431ea5e36c8b355585e6b71823b6ebd6c73ec0a8f4a1d6687d9373eaa700e66"
+  },
+  {
+    "file": "piano_magic_motive.mp3",
+    "source": "Romance/Piano Magic Motive.mp3",
+    "category": "古典",
+    "title": "钢琴小动机",
+    "bytes": 1561359,
+    "sha256": "2ccf89173ff9a8bd057d200c5b9e81728556dbb06ac5f64546c262f0e438698b"
+  },
+  {
+    "file": "bach_sinfonia.mp3",
+    "source": "Zoned/Sinfonia to Cantata 29.mp3",
+    "category": "古典",
+    "title": "巴赫序曲",
+    "bytes": 3256320,
+    "sha256": "861aaa77b72fd37b2fe8a9b62d5b8486899d0a565fc7c0c7e6360aba4f604745"
+  }
+]
