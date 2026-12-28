@@ -62,3 +62,12 @@ secret_key
 # 布局诊断截图（_shot_layout.py 的产物，不入库）
 outputs/shots/
 _*.mjs
+
+# 中间构建目录与门禁历史输出（一次性，不入库）
+_buildtmp/
+gates_report_*.txt
+gate_logs/
+
+# 发布校验和与临时页面（包本体已忽略，校验和跟着一起忽略）
+*.fpk.sha256
+app/frontend/_tmp_sharecard_*.html
