@@ -3,7 +3,10 @@ from __future__ import annotations
 
 from typing import Any
 
+from datetime import datetime
+
 from homeassistant.components.sensor import (
+    SensorDeviceClass,
     SensorEntity,
     SensorStateClass,
 )
@@ -49,24 +52,29 @@ async def async_setup_entry(
 class BabyCareLastSensor(CoordinatorEntity[BabyCareCoordinator], SensorEntity):
     """最近一次记录的时间 + 明细。
 
-    ⚠ **刻意不设 device_class: TIMESTAMP**（曾经想加，后按文档核实后放弃）。
-    HA 官方对 `SensorDeviceClass.TIMESTAMP` 的要求是：
-    「Requires `native_value` to return a Python `datetime.datetime` object,
-    **with time zone information**, or `None`」。
+    2026-12-27 起支持 device_class: TIMESTAMP：后端列表接口每行补了
+    `*_iso`（带时区 ISO8601，naive 本地时间按 NAS 时区换算，utils.to_local_iso），
+    命中时 native_value 返回带时区 datetime（HA 官方对 TIMESTAMP 的硬性要求）；
+    老版本后端没有 `*_iso` 时**自动回退**成原来的 naive 字符串展示 ——
+    集成对后端版本双向兼容，实体 ID 不变。
 
-    而后端返回的是 **naive 本地时间字符串**（实测确认）：
-      feeding `start_time` = '2026-10-03 10:00:00'
-      diaper  `change_time` = '2026-10-03 11:00:00'
-      growth  `record_date`  = '2026-10-03'   ← 这个还是**纯日期**
-    三者都不带时区，硬加 device_class 会让 HA 按 UTC 解释、算出错的时间，
-    而界面看不出异常 —— 反而比不加更糟。
-    等后端改成带时区的 ISO8601（末尾 +08:00）再改，那时才是真收益。
-
-    此外 TIMESTAMP 与 state_class 互斥（文档：MEASUREMENT 的 device_class
-    不得为 TIMESTAMP），别两个一起加。
+    naive 字符串（feeding '2026-10-03 10:00:00'、growth 甚至纯日期）硬加
+    device_class 会被 HA 按 UTC 解释、算出错的时间 —— 所以只有在确认拿到
+    带时区的 iso 才升 TIMESTAMP。TIMESTAMP 与 state_class 互斥（文档：
+    MEASUREMENT 的 device_class 不得为 TIMESTAMP），因此本实体从不设
+    state_class。
     """
 
     _attr_has_entity_name = True
+
+    # 各 kind 的时间列名：native_value 按它找 `*_iso`
+    _TIME_FIELD = {
+        "feeding": "start_time",
+        "sleep": "start_time",
+        "diaper": "change_time",
+        "growth": "record_date",
+        "pumping": "pump_time",
+    }
 
     def __init__(
         self,
@@ -86,10 +94,21 @@ class BabyCareLastSensor(CoordinatorEntity[BabyCareCoordinator], SensorEntity):
         self._attr_device_info = baby_device_info(baby)
 
     @property
-    def native_value(self) -> str | None:
+    def native_value(self) -> datetime | str | None:
         last = (self.coordinator.data.get("last") or {}).get(self._bid, {}).get(self._kind)
         if not last:
             return None
+        field = self._TIME_FIELD.get(self._kind)
+        iso = last.get(f"{field}_iso") if field else None
+        if iso:
+            # 带时区的 ISO8601 → datetime（with tz）→ 真 TIMESTAMP 传感器
+            try:
+                dt = datetime.fromisoformat(str(iso))
+                if dt.tzinfo is not None:
+                    return dt
+            except ValueError:
+                pass
+        # 回退：老版本后端没有 *_iso，维持 naive 字符串展示（不带 device_class）
         return str(
             last.get("start_time")
             or last.get("change_time")
@@ -97,6 +116,14 @@ class BabyCareLastSensor(CoordinatorEntity[BabyCareCoordinator], SensorEntity):
             or last.get("pump_time")
             or ""
         ) or None
+
+    @property
+    def device_class(self) -> SensorDeviceClass | None:
+        # 动态判定：只有当前值真的是带时区 datetime 才升 TIMESTAMP；
+        # 回退成字符串时返回 None，避免 HA 按 UTC 解释 naive 值
+        if isinstance(self.native_value, datetime):
+            return SensorDeviceClass.TIMESTAMP
+        return None
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:

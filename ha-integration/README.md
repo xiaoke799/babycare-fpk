@@ -107,10 +107,10 @@ Token 仅存哈希；泄露后请在育儿宝重新生成或吊销。
 | 数值传感器带 `native_unit_of_measurement` | `core/entity/sensor.md` | ✅ 奶量用 `mL` |
 | `state_class: MEASUREMENT` | 同上：累计增量才用 `TOTAL_INCREASING` | ✅ 今日次数每天归零，是统计量不是单调计数器 |
 
-### 刻意**不**设 `device_class: timestamp` 的原因
+### `device_class: timestamp` 的启用条件（2026-12-27 已满足）
 
 「最近喂奶 / 睡眠 / 尿布」四个实体显示的是时间，官方对 `TIMESTAMP` 的要求是
-「`native_value` 必须返回**带时区**的 `datetime`」。而后端返回的是
+「`native_value` 必须返回**带时区**的 `datetime`」。而后端一直返回的是
 **naive 本地时间字符串**（实测）：
 
 ```
@@ -121,8 +121,20 @@ growth.record_date  = '2026-10-03'      ← 还是纯日期
 
 三者都不带时区。硬加 `TIMESTAMP` 会让 HA 按 UTC 解释、算出错的时间，
 而界面上看不出任何异常 —— 反而比不加更糟。
-等后端改成带时区的 ISO8601（末尾 `+08:00`）再改，那时才是真收益。
-（另外 `TIMESTAMP` 与 `state_class` 互斥，别两个一起加。）
+
+**2026-12-27 起条件已满足**：后端列表接口每行补了 `*_iso` 字段
+（带时区 ISO8601，`utils.to_local_iso` 把 naive 本地时间按 NAS 时区换算，
+如 `'2026-10-03T10:00:00+08:00'`）。集成侧 `BabyCareLastSensor` 改为
+**动态判定**：
+
+- 命中 `*_iso` 且解析出带时区 datetime → `device_class: TIMESTAMP`，
+  HA 里显示为真正的相对时间（「3 分钟前」）并参与自动化模板比较；
+- 老版本后端没有 `*_iso` → 自动回退成原来的字符串展示，`device_class` 为
+  `None` —— 集成对后端版本双向兼容，实体 ID 不变。
+
+`TIMESTAMP` 与 `state_class` 仍互斥，本实体从不设 `state_class`。
+以上约束写进了 `verify_ha_integration.py` 的断言（静态挂 TIMESTAMP 判红、
+动态判定必须校验 tzinfo），改坏了会立刻红。
 
 以上几条都写进了 `verify_ha_integration.py` 的断言，改坏了会立刻红。
 

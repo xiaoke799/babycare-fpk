@@ -175,11 +175,19 @@ chk('native_unit_of_measurement = "mL"' in sensor_text,
 # state_class：今日次数是每天归零的统计量，不是单调递增计数器。
 chk("SensorStateClass.MEASUREMENT" in sensor_text,
     "今日次数用 state_class MEASUREMENT（不是 TOTAL_INCREASING）")
-# device_class: TIMESTAMP 要求带时区的 datetime，而后端给的是 naive 本地时间串
-# （实测 feeding.start_time='2026-10-03 10:00:00'，growth.record_date='2026-10-03'）。
-# 硬加会让HA 按 UTC 解释、算出错时间且界面无异常 ⇒ 明确断言「没加」。
-chk("SensorDeviceClass.TIMESTAMP" not in sensor_code,
-    "未误加 device_class TIMESTAMP（后端无时区，硬加会算错时间）")
+# device_class: TIMESTAMP 要求带时区的 datetime。后端 2026-12-27 起在列表接口
+# 每行补了带时区的 `*_iso`（utils.to_local_iso），sensor.py 据此**动态**升级：
+# native_value 拿到带时区 datetime 时 device_class 才返回 TIMESTAMP，
+# 老后端没有 *_iso 时回退 naive 字符串、device_class 返回 None。
+# 判据升级：① 不得把 TIMESTAMP **静态**挂到实体上（_attr_device_class）——
+# 那会让回退路径也被按 UTC 解释；② 动态判定必须先验证 tzinfo 存在，
+# naive datetime 照样不许通过。
+chk("_attr_device_class = SensorDeviceClass.TIMESTAMP" not in sensor_code
+    and "_attr_device_class: SensorDeviceClass = SensorDeviceClass.TIMESTAMP" not in sensor_code,
+    "TIMESTAMP 不得静态挂在实体上（回退路径会被按 UTC 解释）")
+chk("isinstance(self.native_value, datetime)" in sensor_code
+    and "tzinfo is not None" in sensor_code,
+    "TIMESTAMP 动态判定存在且校验带时区（isinstance(datetime) + tzinfo）")
 
 manifest = json.loads((COMP / "manifest.json").read_text(encoding="utf-8"))
 # integration_type：官方定义 hub =「provides a hub integration, with multiple
