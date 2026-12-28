@@ -1,2 +1,2 @@
 # CD 部署机依赖（GitHub Actions / 本地发布机执行 deploy_nas.py 时安装）
-paramiko==3.5.1
+paramiko==5.1.0
