@@ -5415,7 +5415,9 @@ function renderFeedingList(records) {
     if (!container) return;
 
     if (!records.length) {
-        container.innerHTML = '<p class="empty-tip">暂无喂奶记录<br><small>点击上方按钮或快捷按钮添加记录</small></p>';
+        container.innerHTML = '<div class="empty-illus">' +
+            '<img class="empty-illus-img" src="' + (window.GATEWAY_PREFIX || '') + '/images/empty-feeding.png" alt="" aria-hidden="true">' +
+            '<p class="empty-tip">暂无喂奶记录<br><small>点击上方按钮或快捷按钮添加记录</small></p></div>';
         return;
     }
 
@@ -5824,7 +5826,9 @@ function renderSleepList(records) {
     if (!container) return;
 
     if (!records.length) {
-        container.innerHTML = '<p class="empty-tip">暂无睡眠记录<br><small>点击上方按钮或快捷按钮添加记录</small></p>';
+        container.innerHTML = '<div class="empty-illus">' +
+            '<img class="empty-illus-img" src="' + (window.GATEWAY_PREFIX || '') + '/images/empty-sleep.png" alt="" aria-hidden="true">' +
+            '<p class="empty-tip">暂无睡眠记录<br><small>点击上方按钮或快捷按钮添加记录</small></p></div>';
         return;
     }
 
@@ -6287,7 +6291,9 @@ function loadDiaperPage(append) {
         if (dirtyEl) dirtyEl.textContent = dirtyCount;
 
         if (merged.length === 0) {
-            container.innerHTML = '<p class="empty-tip">暂无换尿布记录<br><small>点击快捷按钮快速记录</small></p>';
+            container.innerHTML = '<div class="empty-illus">' +
+                '<img class="empty-illus-img" src="' + (window.GATEWAY_PREFIX || '') + '/images/empty-diaper.png" alt="" aria-hidden="true">' +
+                '<p class="empty-tip">暂无换尿布记录<br><small>点击快捷按钮快速记录</small></p></div>';
         } else {
             container.innerHTML = merged.map(renderDiaperItems).join('');
         }

@@ -932,6 +932,35 @@
     color: var(--nx-ink-3);
 }
 .page .empty-tip small { color: var(--nx-ink-3); font-size: 12px; }
+/* 记录页空状态：吉祥物插画 + 引导文案（喂养 / 睡眠 / 尿布）。插画是透明 PNG，
+   与暖橙奶油配色一致；文字仍走 .empty-tip，不另造一套配色。 */
+.empty-illus {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 8px;
+    padding: 26px 20px 28px;
+    text-align: center;
+}
+.empty-illus-img {
+    width: 132px;
+    height: 132px;
+    object-fit: contain;
+    margin-bottom: 4px;
+    filter: drop-shadow(0 6px 14px rgba(255, 173, 122, .22));
+}
+.empty-illus .empty-tip {
+    padding: 0;
+    font-size: 14px;
+    font-weight: 600;
+    color: var(--nx-ink);
+}
+.empty-illus .empty-tip small {
+    display: block;
+    margin-top: 4px;
+    font-weight: 400;
+    color: var(--nx-ink-3);
+}
 /* 空状态落在列表卡里时，卡本身不画边框，避免「空的框」 */
 .page .care-list > .empty-tip:only-child,
 .page .knowledge-list > .empty-tip:only-child,
